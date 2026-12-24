@@ -182,9 +182,9 @@ def ours(fn, obj, name, va=0):
                 raw = bytearray(g.raw)
                 for k, sz, rtyp, sym, add in g.relocs:
                     a = _sym_addr(sym) if rtyp == 11 and sym is not None else None
-                    base = rcpe.image().section_start(a) if a is not None else None
-                    if base is not None:
-                        raw[k:k + sz] = ((a + add - base) & ((1 << (8 * sz)) - 1)).to_bytes(sz, "little")
+                    tls = rcpe.image().section_start(a) if a is not None else None
+                    if tls is not None:
+                        raw[k:k + sz] = ((a + add - tls) & ((1 << (8 * sz)) - 1)).to_bytes(sz, "little")
                 for i2 in MD.disasm(bytes(raw), g.addr):
                     g.key = "%s %s" % (i2.mnemonic, _RIP.sub("[rip]", i2.op_str))
                     break

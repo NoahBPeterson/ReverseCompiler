@@ -1,6 +1,6 @@
 # How the reverse compiler is built
 
-Every module with its purpose: `docs/MODULES.md` (made by `scripts/modlist.py` from the first sentence of each file, run it again after changes).
+Every module with its purpose: `docs/MODULES.md` (made by `modlist` from the first sentence of each file, run it again after changes).
 
 ## The idea
 
@@ -10,10 +10,10 @@ The compiler back end turns the front end's first instruction list into machine 
 
 | Stage | From -> to | Modules |
 |---|---|---|
-| C | bytes -> a list the optimizer could have ended with | `rclow.py` (class `Lift`) with `rcsem rcflow rcfn rcvar rckeep rcloop rcmem rcsub rcszo`; functions with exception tables: `rceh rcobj rcscope rcdtor rcjoin` |
-| B | the optimizer's list -> a list the front end could have made | `rcun.py` (`rcun.undo`), checked by the fixed-point test `rcfix.py` |
-| A | first list -> C++ | `rcil2c.py`, `rcprint.py` |
-| Reader | all three, then a search over what the bytes leave open, judged by the real compiler | `rcread.py`, `rcbatch.py`; alternatives `rcalt rcsched rctype rcways rccall` |
+| C | bytes -> a list the optimizer could have ended with | `rclow` (class `Lift`) with `rcsem rcflow rcfn rcvar rckeep rcloop rcmem rcsub rcszo`; functions with exception tables: `rceh rcobj rcscope rcdtor rcjoin` |
+| B | the optimizer's list -> a list the front end could have made | `rcun` (`rcun.undo`), checked by the fixed-point test `rcfix` |
+| A | first list -> C++ | `rcil2c`, `rcprint` |
+| Reader | all three, then a search over what the bytes leave open, judged by the real compiler | `rcread`, `rcbatch`; alternatives `rcalt rcsched rctype rcways rccall` |
 
 Coverage of the single stages, measured on their own: A prints 330 of 417 first lists so that they compile back to the same list (326 to the same code); B gives 299 of 393 the
 same code with `undo`, three flow forms and `keep`.
@@ -45,15 +45,12 @@ Data
 - After `scan()`: `self.dfn[w]` = [(block, pos, st)], `self.use[w]` = [(block, pos, st, node)].
 - `text(addr, opts, L)`: printer text -> bits -> predicate -> byvalue -> strings -> nameless -> slot -> wayout. Class `Rows` writes the lines for the printer.
 
-Names already taken in `Lift` (a new method or attribute with one of these names breaks something without an error): behind based handed slots states crossed touches uncross crossings crossbacks barred
-meets jumpback rejoined sole nested zerostores cleared covers hold held latedup overwritten unfolded vtab widened PLAIN given reads livein HEADS sunk sinks needs retbyte retbytes consts constat carried
-inreg unordered odds atobj squeezed squeezes topbits tlsleft tlsregs steady byteway wasted overlap slotted fromslot kept_safe slotof udt udtw udtax vanish vanished plain plains everyway goes one bitsof szo
-szos szocmp argbytes argn retlow unsigned2 u2c u2s twob mixed mixs constheld moved1 moved8 compared memcmps below twoload loopguard liveinto goon vtail vtails vweb vmore again again1 agains; from
-`rcvar.Rules`: on pcopy reaches hcopy origin kept_in stands reread bycopy field scaled indvar lastwrite swapped tagged truth4 wide4.
+The class `Lift` is spread over `rclow.cs`, `rclow.b.cs`, `rclow.c.cs`, `rclow.d.cs`, `rcvar.cs` (rules about which variable a value belongs to) and `rcszo.cs` (compares read back from flags). A name defined twice is
+reported by the C# compiler; two rules that write the same field are not.
 
 ## Options and axes of the lifter
 
-Options switch one rule each; the value "0" turns it off. They exist to measure a rule and to find which rule changed a text (`scripts/whichopt.py`, `optcmp.py`, `opttest.py`).
+Options switch one rule each; the value "0" turns it off. They exist to measure a rule and to find which rule changed a text (`whichopt`, `optcmp`, `opttest`).
 
     vol byte lock vt set prior cret small asc npf plain lone ended rknown wide vret vcall idx pred thr rep out byval str cross sink rb sw sqz slot fold0 arg8
     keep early hand zero rank rpast carry exk exo exv exr exw exm exn exb van iv unf inc mset late csel over pcopy stay reread field hcopy indvar truth swaps tags undef fork
@@ -75,14 +72,14 @@ Alternatives (functions text -> texts), by module:
     rcways   dup fork hole into retw
     rccall   top arity comma join differ put twice held
 
-Environment variables for experiments: `RC_LOCK RC_REG RC_FOCUS RC_SCHED RC_CALLS RC_ARITY RC_SUBTOP RCOBJ_<name>`, in `agents/flt` also `RC_FPMODE`; `RC_IMAGE` names another exe, `RC_CODE=base` makes a script of a
-working copy use the unchanged modules, `RCEXT` and `RCEXT_REC` choose an external project (`rcext.use`).
+Environment variables for experiments: `RC_LOCK RC_REG RC_FOCUS RC_SCHED RC_CALLS RC_ARITY RC_SUBTOP RC_FPMODE RCOBJ_<name>`; `RC_IMAGE` names another exe, `RC_RUNS` another folder
+for results, `RC_PROCS` the number of processes, `RC_ROOT` the project folder, `RCEXT` and `RCEXT_REC` choose an external project (`rcext.use`).
 
 ## Oracles: the real compiler as a witness
 
-- `rccl.py` runs it, also with single passes switched off by a byte patch (patched copies in `local/patched/bin`, built when needed).
-- `rcforce.py` turns single yes/no decisions round: a stub in front of 857 routines (`rcforce.py build` makes `local/patched/force`).
-- `rctrace.py` runs it under the debugger with Python hooks at any routine; on top of it `rcil`, `rcil0` (instruction lists at pass boundaries), `rcncol` (register allocator), `rcstack` (frame slots),
+- `rccl` runs it, also with single passes switched off by a byte patch (patched copies in `local/patched/bin`, built when needed).
+- `rcforce` turns single yes/no decisions round: a stub in front of 857 routines (`rcforce build` makes `local/patched/force`).
+- `rctrace` runs it under the debugger with hooks (functions of the reader) at any routine; on top of it `rcil`, `rcil0` (instruction lists at pass boundaries), `rcncol` (register allocator), `rcstack` (frame slots),
   `rcwrap` (late register saves), `rcfire` (which routines act), `rcprov` (which routine made or changed each instruction), `rcfork` (where two compiles part), `rcreg` and `rcord` (first register and
   scheduling decision that differs from the game).
 

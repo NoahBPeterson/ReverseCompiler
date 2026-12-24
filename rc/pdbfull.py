@@ -699,7 +699,7 @@ def skeleton(T, p, main_file=None):
         params = T.args(al)
     lines = p.get("lines") or []
     files = [f for _, f, _ in lines]
-    main = main_file or (max(set(files), key=files.count) if files else None)
+    main = main_file or (max(dict.fromkeys(files), key=files.count) if files else None)
     seq, last = [], None
     for lo, f, ln in lines:
         key = (f, ln)

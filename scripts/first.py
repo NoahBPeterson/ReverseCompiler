@@ -47,7 +47,7 @@ if __name__ == "__main__":
     lo, hi = (int(sys.argv[4]), int(sys.argv[5])) if len(sys.argv) > 5 else (24, 900)
     F = [f for f in F if lo <= f[1] <= hi]; random.Random(int(sys.argv[2])).shuffle(F); F = F[:int(sys.argv[1])]
     t0 = time.time(); C = [F[i:i + 40] for i in range(0, len(F), 40)]
-    with ProcessPoolExecutor(2) as ex: Z = list(ex.map(f, C))
+    with ProcessPoolExecutor(int(_o.environ.get("RC_PROCS", 2))) as ex: Z = list(ex.map(f, C))      # more than 2 only while the owner is away
     R = [r for c, k in Z for r in c]; K = {}
     for c, k in Z: K.update(k)
     json.dump(K, open(in_project("runs/low/%s_skel.json") % sys.argv[3], "w"))

@@ -390,6 +390,20 @@ def tls():
 _IAT = None
 
 
+_FVARS = None
+
+
+def fvars():
+    """read-only float places that are objects of the source: the compiler names the storage of every literal `__real@..` /
+    `__xmm@..`, these have a name of their own (data/flt_fvars.json, made by run/fvars.py from the game's symbols)"""
+    global _FVARS
+    if _FVARS is None:
+        import rcpe
+        p = ROOT / "data" / "flt_fvars.json"
+        _FVARS = {int(a, 16): v for a, v in json.load(open(p, encoding="utf-8")).items()} if rcpe.EXT is None and p.exists() else {}
+    return _FVARS
+
+
 def iat(va):
     """is va a slot of the import table?"""
     global _IAT
@@ -505,7 +519,7 @@ class Lift(rcszo.Rules):
         self.loops1, self.u2c = None, set()                   # u2c: stores of a 2-byte constant the source has unsigned
         self.va = int(addr, 16)
         self.addr = addr
-        self.dec = dec or rcdec.Dec(addr, {"join": 1})
+        self.dec = dec or rcdec.Dec(addr, {"join": 1, "xleft": self.opts.get("xleft", "")})
         self.fn = self.dec.fn
         if self.fn.eh and "esc" not in self.opts:             # an object the cleanup code destroys has an address
             import rceh
@@ -517,6 +531,7 @@ class Lift(rcszo.Rules):
         self.unordered()
         self.B0 = {b.idx: b for b in self.fn.blocks}
         self._vf, self.ranks, self.passon, self.keeps = None, 0, 0, 0
+        self._fast, self.fturned = None, 0
         self.blk = {k: b.idx for b in self.fn.blocks for k in range(b.start, b.end)}
         self.frames()
         self.flagged, self.taken, self.unf = self.flagstore(), set(), set()
@@ -532,6 +547,7 @@ class Lift(rcszo.Rules):
         self.unread()
         self.pcopy()
         self.scan()
+        self.hidden()
         self.promos = self.promoted(self.opts.get("rep", ""))
         self.settle()
         if self.opts.get("sw") != "0":
@@ -587,6 +603,224 @@ class Lift(rcszo.Rules):
         self.cleared()
         self.compared()
         self.truth4()
+        self.fcmps()
+        self.fsubs()
+        self.unsplit()
+        self.structs()
+        self.vecs = self.vecs1 = 0
+        if self.opts.get("vec") != "0":
+            import rcpoint
+            self.vecs = rcpoint.choose(self, self.opts.get("vec", ""))
+
+    @property
+    def fast(self):
+        """is the function built with /fp:fast?  The command line of its object file (rcbench.fpmode)"""
+        if self._fast is None:
+            import rcbench
+            import rcread
+            m = rcbench.fpmode(self.va)
+            self._fast = m == "fast" if m in ("fast", "precise") else any("fp:fast" in f for f in rcread.L0_flags(self.addr)[0])
+        return self._fast
+
+    def fcmps(self):
+        """LoCmp 101860b0 puts the operands of a float compare in the order of the machine.  /fp:fast: exchanged when the first one is
+        read through a pointer (kind 6), or is a literal and the second one is not read through a pointer: of two such reads
+        the RIGHT one is loaded first, `movss r,[X]; comiss r,[Y]` is `Y op' X`.  A relation taken as a value is `<` / `<=` at that
+        point (GoptCanonicalize), so there `X < Y` stands as it is, and setae / seta come from `!`.  /fp:precise:
+        LoCorrectRelativeCCForNanCompare 10186360 exchanges until the test is ja / jae for a jump that an unordered result
+        does not take and jbe / jb for one it takes: the jumps ja / jae are `!(X > Y)`, `!(X >= Y)`"""
+        if self.opts.get("fcmp") == "0":
+            return
+        far = lambda n: n.op == "m" and (n.a[0] is not None or n.a[1] is not None)
+        for i in self.order:
+            for s in self.B[i].S:
+                for n in s.nodes():
+                    if n.op == "cmp" and n.T[0] == 5 and n is s.e and s.kind == "br":
+                        if self.fast and far(n.a[0]) and far(n.a[1]):
+                            n.a[0], n.a[1] = n.a[1], n.a[0]
+                            n.x = {1: 1, 2: 2, 3: 4, 4: 3, 5: 6, 6: 5}[n.x]
+                            self.fturned += 1
+                    elif n.op in ("bool", "sel") and n.a[0].op == "cmp" and n.a[0].T[0] == 5:
+                        c = n.a[0]
+                        if self.fast and c.x in (1, 2) and far(c.a[0]) and far(c.a[1]):
+                            c.a[0], c.a[1] = c.a[1], c.a[0]
+                            self.fturned += 1
+                        elif c.x in ((4, 6) if self.fast else (3, 5)) and (not self.fast or far(c.a[0]) and far(c.a[1])):
+                            v = n.a[1:] if n.op == "sel" else [C(1, n.T[1]), C(0, n.T[1])]
+                            n.set(N("sel", [N("cmp", c.a, c.T, INV[c.x]), v[1], v[0]], n.T))
+                            self.fturned += 1
+
+    def fsubs(self):
+        """opeq_tuple 1004de80 turns `v = v - K` into `v = v + (0 - K)` when the difference goes back into the variable the old
+        value is read from, and /fp:fast folds the constant to -K (`addss v,[-K]`; a variable instead of K becomes `v -= a`
+        again in opeq_optimize 1004cfb0).  `subss v,[K]` on one register there: the difference is a variable of its own that got
+        the register of the old value through the copy on the way that keeps it"""
+        self.fsubd = 0
+        if self.opts.get("fsub") == "0" or not self.fast:
+            return
+        for i in list(self.order):
+            for s in list(self.B[i].S):
+                if s.kind != "def" or s.e.op != "b" or s.e.x != SUB or s.e.T[0] != 5 or s.e.a[1].op != "f" or self.var(s.e.a[0]) != s.d:
+                    continue
+                self.scan()
+                v, P_ = s.d, [q for q in self.order if i in self.goes(q)]
+                if len(P_) != 1 or not self.B[P_[0]].S or self.B[P_[0]].S[-1].kind != "br" or len(self.goes(i)) != 1:
+                    continue
+                kill = {id(x) for _a, _b, x in self.dfn[v] if x is not s}
+                R = self.reached(v, s, kill)
+                U = [(a, b, n) for a, b, _x, n in self.use.get(v, []) if (a, b) in R]
+                S = self.B[P_[0]].S
+                c = St("def", self.new(s.e.T), N("r", (), s.e.T, v), S[-1].k)
+                S.insert(len(S) - 1, c)
+                ok = self.holds({id(c), id(s)}, kill)
+                sh = lambda a, b: (a, b + (a == P_[0] and b >= len(S) - 2))
+                if not U or not all(sh(a, b) in ok for a, b, _n in U):
+                    S.remove(c)
+                    continue
+                s.d = c.d
+                for _a, _b, n in U:
+                    n.x = c.d
+                self.fsubd += 1
+        self.scan()
+
+    def stays_put(self, d, i, p, u, j, q):
+        """could GoptSingleUseCopyPropLegal 1009b880 put the value of statement d (block i, position p) into its only reader u
+        (block j, position q)?  Nothing on the ways between them may change what the value is made from; no loop is entered"""
+        rd = {n.x for n in d.e.walk() if n.op == "r"}
+        ms = [n for n in d.e.walk() if n.op == "m"]
+
+        def stops(s):
+            return s.kind == "def" and s.d in rd or s.kind == "store" and any(self.alias(s.d, m) for m in ms) or \
+                bool(ms) and s.e is not None and self.effect(s.e)
+        if i == j:
+            return p < q and not any(stops(s) for s in self.B[i].S[p + 1:q])
+        go = {a: [b for b in self.goes(a) if b != i] for a in self.order}
+        ahead, todo = set(), list(go[i])
+        while todo:
+            a = todo.pop()
+            if a not in ahead:
+                ahead.add(a)
+                todo += go[a] if a != j else []
+        back, todo = {j}, [j]
+        pred = {}
+        for a in self.order:
+            for b in go[a]:
+                pred.setdefault(b, []).append(a)
+        while todo:
+            for a in pred.get(todo.pop(), ()):
+                if a in ahead and a not in back:
+                    back.add(a)
+                    todo.append(a)
+        for a in back:                                        # a way round that does not pass d: a loop between them
+            seen, todo = set(), list(go[a])
+            while todo:
+                b = todo.pop()
+                if b == a:
+                    return False
+                if b not in seen:
+                    seen.add(b)
+                    todo += go[b]
+        return j in ahead and not any(stops(s) for s in self.B[i].S[p + 1:]) and not any(stops(s) for s in self.B[j].S[:q]) and \
+            not any(stops(s) for a in back if a != j for s in self.B[a].S)
+
+    def unsplit(self):
+        """a branch that became a conditional move (SsaSearchCmovs) left one machine block, and the scheduler mixed what stood in
+        front of the branch with what stood behind it: the block is cut at the cmov, so a value may have its first operations on
+        one side and the last ones on the other.  With several readers it is a statement of its own, and the side is open:
+        behind the branch (as cut) or in front of it ("1").  A value in front with its only reader behind is computed there, or
+        it is a part of the reader's expression ("2")"""
+        self.splits, self.splits2, how = 0, 0, self.opts.get("split", "")
+        if not self.arms or how == "0":
+            return
+        self.scan()
+        for j in list(self.order):
+            for s in list(self.B[j].S):
+                if s.kind not in ("def", "store") or s.e is None or self.effect(s.e) or s.e.op in ("r", "c", "f") or \
+                        s.kind == "def" and len(self.use.get(s.d, [])) < 2:
+                    continue
+                q, mb, H = self.B[j].S.index(s), self.blk.get(s.k), None
+                for n in s.nodes():
+                    D = self.dfn.get(n.x, []) if n.op == "r" else []
+                    if len(D) == 1 and D[0][0] != j and self.blk.get(D[0][2].k) == mb and len(self.use.get(n.x, [])) == 1 and \
+                            D[0][2].e is not None and D[0][2].e.op not in ("r", "c", "f"):
+                        H = D[0][0] if H is None or self.order.index(D[0][0]) > self.order.index(H) else H
+                if H is None or not self.B[H].S or self.B[H].S[-1].kind != "br":
+                    continue
+                rd, ms = {n.x for n in s.nodes() if n.op == "r"}, [n for n in s.nodes() if n.op == "m"] + [s.d] * (s.kind == "store")
+                own = {s.d} if s.kind == "def" else set()
+                seen, todo, ok = set(), self.goes(H), True
+                while todo and ok:                            # the blocks between: the arms, and the pieces of the same machine block
+                    a = todo.pop()
+                    if a not in seen and a != j:
+                        seen.add(a)
+                        ok = a != H and all(self.blk.get(x.k) == mb for x in self.B[a].S)
+                        todo += self.goes(a)
+                T = [x for a in seen for x in self.B[a].S] + self.B[j].S[:q] + self.B[H].S[-1:]
+                for x in T if ok else ():
+                    if x.kind == "def" and x.d in rd | own or any(n.op == "r" and n.x in own for n in x.nodes()) or \
+                            ms and (x.e is not None and self.effect(x.e) or x.kind == "store" and any(self.alias(x.d, m) for m in ms)) or \
+                            s.kind == "store" and any(n.op == "m" and self.alias(n, s.d) for n in x.nodes()):
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                self.splits += 1
+                if how == "1":
+                    self.B[j].S.pop(q)
+                    self.B[H].S.insert(len(self.B[H].S) - 1, s)
+                    self.scan()
+        for v in list(self.dfn):                              # one reader: the value belongs into it (GoptSingleUseCopyProp)
+            D, U = self.dfn.get(v, []), self.use.get(v, [])
+            if len(D) != 1 or len(U) != 1 or self.cls.get(v) != 5 or D[0][2].kind != "def":
+                continue
+            (i, p, d), (j, q, u, n) = D[0], U[0]
+            if i != j and self.blk.get(d.k) is not None and self.blk.get(d.k) == self.blk.get(u.k) and n.T == d.e.T and \
+                    not self.effect(d.e) and self.stays_put(d, i, p, u, j, q):
+                self.splits2 += 1
+                if how == "2":
+                    n.set(d.e)
+                    self.B[i].S.pop(p)
+                    self.scan()
+
+    def structs(self):
+        """GoptSingleUseCopyProp 1010c770 puts the value of a variable with one definition and one reader into the reader, also
+        across blocks, and counts both at the BASE symbol: two members of one local struct are never single.  A float value that
+        is computed ahead of the block of its only reader although nothing stands in the way was such a member (NiPoint2 /
+        NiPoint3 locals).  The members of one struct: the values computed next to each other"""
+        self.fld = {}
+        how = self.opts.get("fld", "")
+        if how == "0":
+            return
+        self.scan()
+        at, F, C_ = {i: k for k, i in enumerate(self.order)}, [], set()
+        for v, D in self.dfn.items():
+            U = self.use.get(v, [])
+            if v in self.pweb or self.cls.get(v) != 5 or self.size.get(v) not in (4, 8) or any(s.kind != "def" for _i, _p, s in D) or \
+                    any(n.T != (5, self.size[v]) for _i, _p, _s, n in U) or not U:
+                continue
+            F.append((at[D[0][0]], D[0][1], v))
+            if len(D) != 1 or len(U) != 1 or D[0][2].e.op in ("r", "c", "f") or self.effect(D[0][2].e):
+                continue
+            (i, p, d), (j, q, u, _n) = D[0], U[0]
+            if i != j and self.blk.get(d.k) == self.blk.get(u.k) and how != "all":
+                continue                                      # only a conditional move between them: the scheduler mixed the two sides
+            if (i != j or how == "all") and self.stays_put(d, i, p, u, j, q):
+                C_.add(v)
+        F.sort()
+        g = 0
+        for k, (a, p, v) in enumerate(F):
+            if v not in C_ or v in self.fld:
+                continue
+            M = [w for b, _q, w in F[k:] if b == a and self.size[w] == self.size[v]]
+            M = M[:next((x for x, w in enumerate(M) if w not in C_), len(M))]
+            if len(M) < 2:                                    # one alone: the value in front of it or behind it is a member too
+                N_ = [w for b, _q, w in F[:k][::-1] if b == a and w not in self.fld and self.size[w] == self.size[v]][:1] or \
+                    [w for b, _q, w in F[k + 1:] if b == a and self.size[w] == self.size[v]][:1]
+                M = N_ + M if N_ else []
+            for x, w in enumerate(M):
+                self.fld[w] = (g, x * self.size[v], len(M) * self.size[v])
+            g += bool(M)
+        self.fldc = len(C_)
 
     # ---- the frame
     def lone(self):
@@ -1184,7 +1418,8 @@ class Lift(rcszo.Rules):
         floor, area, C = rcframe.cells(self)
         if len(C) < 2:
             return False
-        key = (self.va, floor, area)
+        key = (self.va, floor, area, tuple(tuple(getattr(c, k) for k in c.__slots__) for c in C),
+               tuple(sorted((e - floor, z) for e, z in self.said.items() if e < 0)))
         if key not in FITS:
             FITS[key] = rcframe.fit(area, C, {e - floor: z for e, z in self.said.items() if e < 0}, best=5)
         F = FITS[key]
@@ -2324,8 +2559,9 @@ class Lift(rcszo.Rules):
         return self.rd(o.reg, n, 5) if o.k == "r" else self.fload(o, k, n)
 
     def fload(self, o, k, n):
-        """a float operand in memory; from read-only data it is a literal"""
-        if o.base == "rip" and self.dec.sem.in_rdata(o.target):
+        """a float operand in memory; from read-only data it is a literal, unless an object of the source lies there (static or
+        extern const float): that one is a place in memory to the compiler, loaded again behind every store and call"""
+        if o.base == "rip" and self.dec.sem.in_rdata(o.target) and (self.opts.get("flit") == "0" or o.target not in fvars()):
             raw = self.fn.im.read(o.target, n)
             v = struct.unpack("<f" if n == 4 else "<d", raw)[0]
             if v == v and abs(v) != float("inf"):
@@ -2479,6 +2715,10 @@ class Lift(rcszo.Rules):
                 r.T, s.d.size = (5, n), n
                 if e.x == "xorps":
                     s.e = N("u", [r], (5, n), NEG)
+                elif n == 4 and self.opts.get("fabs") != "0" and not self.fast:
+                    # /fp:precise: every library form (fabsf, fabs, abs) goes through double (cvtss2sd, andpd, cvtpd2ps);
+                    # the mask on the float itself is `x < 0 ? -x : x` of one variable (MscQuestionToAbs 1018ed30)
+                    s.e = N("sel", [N("cmp", [r, N("f", (), (5, 4), 0.0)], (5, 4), 3), N("u", [r.copy()], (5, 4), NEG), r.copy()], (5, 4))
                 else:
                     x = r if n == 8 else N("cv", [r], (5, 8))
                     x = N("in", [x], (5, 8), "fabs")
@@ -2739,7 +2979,7 @@ class Lift(rcszo.Rules):
             for s in self.B[i].S:
                 for n in s.nodes():
                     if n.op == "r":
-                        L = [d for d in n.d if d is not UND and d.entry != -1]
+                        L = sorted([d for d in n.d if d is not UND and d.entry != -1], key=lambda d: d.id)
                         for d in L[1:]:
                             up[find(d.id)] = find(L[0].id)
                         n.d = L
@@ -2991,7 +3231,7 @@ class Lift(rcszo.Rules):
         """no return value when all that stands in rax at the returns was made for other readers"""
         how = self.opts.get("ret", "")
         R = [s for i in self.order for s in self.B[i].S if s.kind == "ret" and s.e is not None]
-        self.maybe = self.sure = False
+        self.maybe = self.sure = self.fltret = False
         if R and R[0].e.op == "pair":
             self.floats(R, UND)
             R = [s for s in R if s.e is not None]
@@ -3036,6 +3276,8 @@ class Lift(rcszo.Rules):
         if q == 1 and self.opts.get("vcall") != "0" and any(
                 d.st is not None and d.st.e.op == "in" and use[d.id] == {True} for s in R for d in s.e.d if d is not UND and d.entry is None):
             q = 0                                             # the old value that `lock cmpxchg` leaves in rax: 36 of 37
+        if self.fltret and self.opts.get("fret") != "0":
+            q = 2                                             # floats() has seen a value made in xmm0 for the returns alone
         if q < 2 and any(self.stepped(n) for n in [s.e for s in R]):
             q = 2
         self.sure = q == 2                                    # optimized code computes nothing in vain
@@ -3157,13 +3399,44 @@ class Lift(rcszo.Rules):
         fl = X and not any(made(s.e.a[0]) for s in R) and self.opts.get("ret", "") in ("", "float") or \
             self.opts.get("ret") == "float"
         n = max([d.st.e.T[1] for d in X if d.st.e.T[0] == 5] or [4]) if fl else 0
+        if not X and not n and self.opts.get("ret", "") == "" and self.opts.get("fcall") != "0" and \
+                not any(made(s.e.a[0]) for s in R):               # rax set here for the exits alone: the result is there
+            n = self.passed_on(R, UND)
+            fl = bool(n)
         for s in R:
             known = s.e.x
             s.e = s.e.a[1] if fl else s.e.a[0] if known or self.opts.get("ret") == "value" else None
             if fl:
                 s.e.T = (5, n)
+        self.fltret = (bool(X) or n > 0) and fl
         if fl:
             self.ret = (5, n)
+
+    RESULT = {}
+
+    def passed_on(self, R, UND):
+        """every exit hands on the result of a call: where the called functions make it in xmm0 by their own code, it is a
+        float here too (the exit itself is the same `jmp` or `call` for every type).  Returns its size, 0 = no float"""
+        T = set()
+        for s in R:
+            e = s.e.a[1]
+            D = list(e.d or ()) if e.op == "r" else []
+            if not D or any(d is UND or d.entry is not None or d.st is None or d.st.e.op != "call" or not isinstance(d.st.e.x.get("t"), int) for d in D):
+                return 0
+            T |= {d.st.e.x["t"] for d in D}
+        import rctruth
+        n = set()
+        for t in sorted(T):
+            if t not in Lift.RESULT:
+                Lift.RESULT[t] = 0                               # (a function that calls itself)
+                try:
+                    if 0 < rctruth.size_of("0x%x" % t) <= 2000:
+                        r = Lift("0x%x" % t, {}).ret
+                        Lift.RESULT[t] = r[1] if r and r[0] == 5 else 0
+                except Exception:
+                    pass
+            n.add(Lift.RESULT[t])
+        return n.pop() if len(n) == 1 else 0
 
     def unread(self):
         """a load nobody reads is there because the field is volatile, and so are the other reads of that field"""
@@ -3207,6 +3480,9 @@ class Lift(rcszo.Rules):
                     continue
                 if U or self.fn.sw_ins:
                     continue
+                if self.opts.get("fabs") != "0" and m.a[0] is None and m.a[1] is None and m.x[2] and self.dec.sem.in_rdata(m.x[2]) and \
+                        self.ins[s.k].mn[:4] in ("movs", "mova") and "xmm" in str(self.ins[s.k].ops[0].reg):
+                    continue                                  # the mask of fabs / a negation, loaded in front of a loop: its readers are written
                 r = self.ins[s.k].ops[0].reg if self.ins[s.k].ops[0].k == "r" else None
                 q = next((q for q in S[p + 1:] if q.e is not None and self.effect(q.e)), None)
                 if r in ARG_G + ARG_X and q is not None and q.e.op == "call":
@@ -3216,16 +3492,23 @@ class Lift(rcszo.Rules):
         for s, m in L:
             if (m.x, m.T[1]) in self.vols and m.a[0] is not None and m.a[1] is None or \
                     (m.x, m.T[1]) in self.vols and m.a[0] is None:
-                m.set(N("vol", [m.copy()], m.T))
+                o, k = self.ins[s.k].ops, None
+                if self.opts.get("volk") != "0" and not self.use.get(s.d) and m is s.e and len(o) == 2 and o[0].k == "r" and \
+                        o[0].reg == "rax" and o[1].k == "m" and o[1].base == "rax" and not o[1].index:
+                    k = "k"                                   # a class object: its value was numbered before its address
+                m.set(N("vol", [m.copy()], m.T, k))
 
     def framevol(self):
         """a store into the frame nobody reads: a volatile local (seen in home slots of parameters; elsewhere it may
         be an argument of a call whose prototype is incomplete)"""
+        A = {n.x for i in self.order for s in self.B[i].S for n in s.nodes() if n.op == "sa"} if self.opts.get("fvol") != "0" else ()
         for i in self.order:
             for s in self.B[i].S:
                 if s.kind != "def" or self.use.get(s.d) or self.effect(s.e):
                     continue
                 loc = next((d.loc for d in self.W.get(s.d, ()) if d.st is s), None)
+                if A and isinstance(loc, tuple) and any(a - 8 < loc[1] < a + 8 for a in A if isinstance(loc[1], int)):
+                    continue                                  # its address lives on in a register: an object (__init__ starts again)
                 if not isinstance(loc, tuple) or loc[0] != "s" or not isinstance(loc[1], int) or loc[1] < 8 or \
                         loc[1] in self.homed or self.inobj(loc[1]) is not None:
                     continue
@@ -3789,6 +4072,56 @@ class Lift(rcszo.Rules):
                     del L[p]
                     return
 
+    def hidden(self):
+        """rv: number of the parameter that is the hidden pointer to an object the function returns by value (a0 of a free
+        function, a1 of a member function): every way returns it, nothing sets it and something is stored through it.  The
+        compiler knows that object like one of its own: a store through the pointer hits nothing that is read through a
+        parameter, through a global or, as long as its address goes nowhere else, through any other pointer (probe a7.cpp).
+        rvsure: the debug record says so.  Without a record the bytes do not say it: the axis `rv` tries it, and `slotof` has the rule
+        for the loads and stores"""
+        self.rv, self.rvsure, self.rvout = None, False, False
+        k = self.result()
+        if k is None:
+            return
+        P, w = self.dec.params, self.pweb[k]
+        self.rvsure = bool(self.dec.own_hidden) and k < len(P) and P[k][2] == "result"
+        if not self.rvsure and self.opts.get("rv", "") != "1":
+            return                                            # (a constructor or operator= returns `this` the same way)
+        self.rv = k
+        n = m = 0
+        for i in self.order:
+            for s in self.B[i].S:
+                if s.kind == "ret" or s.kind == "def" and s.e.op == "r":
+                    continue
+                n += sum(self.root(q) == w for q in s.nodes())
+                m += sum(q.op == "m" and self.root(q.a[0]) == w for q in s.nodes())
+        self.rvout = n > m
+
+    def root(self, n):
+        """the variable behind a read that is only a copy of it"""
+        if n is None or n.op != "r":
+            return None
+        w = n.x
+        for _ in range(4):
+            D = self.dfn.get(w, ())
+            if len(D) != 1 or D[0][2].kind != "def" or D[0][2].e.op != "r" or w in self.pweb:
+                break
+            w = D[0][2].e.x
+        return w
+
+    def result(self, any_=False):
+        """number of the parameter (0 or 1) that every way returns, that nothing sets and that something is stored through"""
+        R = [s for i in self.order for s in self.B[i].S if s.kind == "ret"]
+        if self.opts.get("rv") == "0" and not any_ or not R or self.fn.eh or any(s.e is None for s in R) or piece(self.addr) or \
+                any(b.term == "tail" for b in self.fn.blocks):
+            return None
+        w = {self.root(s.e if s.e.op != "cv" else s.e.a[0]) for s in R}
+        k = next((k for k, x in enumerate(self.pweb[:2]) if w == {x} and x not in self.dfn), None)
+        if k is None or not any(s.kind == "store" and s.d.op == "m" and self.root(s.d.a[0]) == self.pweb[k] and s.d.a[1] is None
+                                for i in self.order for s in self.B[i].S):
+            return None
+        return k
+
     @staticmethod
     def overlap(a, b):
         """may two memory nodes overlap?  one base: compare the ranges; two named objects never overlap"""
@@ -3809,10 +4142,18 @@ class Lift(rcszo.Rules):
         return True
 
     def alias(self, a, b):
-        """may two memory nodes overlap?  Nothing else lies in the place for the returned object (slotof)"""
-        if self.udt is not None and self.slotted(a) != self.slotted(b):
+        """may two memory nodes overlap?  Nothing else lies in the place for the returned object (slotof); an object returned by value
+        (`hidden`) is nobody else's either"""
+        if self.udt is not None and self.slotted(a) != self.slotted(b) or not self.overlap(a, b):
             return False
-        return self.overlap(a, b)
+        if self.rv is None:
+            return True
+        w = self.pweb[self.rv]
+        A, B = self.root(a.a[0]) == w, self.root(b.a[0]) == w
+        if A == B:
+            return True
+        o = self.root((b if A else a).a[0])
+        return self.rvout and o is not None and not (o in self.pweb and o not in self.dfn)
 
     def slotted(self, m):
         return any(self.fromslot(x) for x in m.a if x is not None)
@@ -6977,6 +7318,7 @@ class Rows:
     """statements -> the list format of rcil0.capture"""
 
     def __init__(self, L):
+        self._reals = None
         self.L = L
         self.n = 1 << 32
         self.rows, self.syms, self.labels, self.tls = [], {}, {}, set()
@@ -7136,6 +7478,20 @@ class Rows:
             d.update(cls=T[0] or 1, tsize=T[1], size=T[1])
         return self.gsym[va]
 
+    def reals(self):
+        """frame objects of one size that are only read and written as float: `float x; f(&x);`.  A constant goes into such an
+        object through a register (`xorps` / `movss r,[literal]`), into an int as an immediate; and a read of the variable itself
+        is a symbol to the global optimizer, one through a cast pointer is not"""
+        if self._reals is None:
+            C_ = {}
+            for i in self.L.order:
+                for s in self.L.B[i].S:
+                    for n in s.nodes():
+                        if n.op == "m" and n.x[3] is not None:
+                            C_.setdefault(n.x[3], set()).add(n.T[0])
+            self._reals = {o for o, c in C_.items() if c == {5}} if self.L.opts.get("fobj") != "0" else set()
+        return self._reals
+
     def obj(self, off, T=(6, 0)):
         """symbol of a place in a frame object"""
         L = self.L
@@ -7152,7 +7508,7 @@ class Rows:
                     n = L.said.get(e) or (max(a) if a else L.objs[e])
                     a = {n}
                 one = [T for T in [(0, n)] if n in (1, 2, 4, 8) and a == {n}]
-                self.osym[e] = self.sym((1, n) if one else (6, n), 4)
+                self.osym[e] = self.sym((5 if e in self.reals() else 1, n) if one else (6, n), 4)
             b = self.osym[e]
         d = self.syms[b]
         if off == e and (T[1] in (0, d["tsize"])):
@@ -7164,7 +7520,13 @@ class Rows:
 
     def var(self, w):
         if w not in self.wsym:
-            self.wsym[w] = self.sym((self.L.cls[w], self.L.size[w]), self.vkind, ptr=w in self.L.ptr)
+            g = self.L.fld.get(w)
+            if g is not None:                                 # a member of a local struct
+                if ("fld", g[0]) not in self.osym:
+                    self.osym["fld", g[0]] = self.sym((6, g[2]), 4)
+                self.wsym[w] = self.sym((self.L.cls[w], self.L.size[w]), 4, base=self.osym["fld", g[0]], off=g[1])
+            else:
+                self.wsym[w] = self.sym((self.L.cls[w], self.L.size[w]), self.vkind, ptr=w in self.L.ptr)
         return self.wsym[w]
 
     def leaf(self, n):
@@ -7270,8 +7632,12 @@ class Rows:
             self.row(0x553, kind=0x12, src=src, dst=t, ty=ty)["intr"] = d
             return dict(t[0], p=self.fresh()) if t else None
         if n.op == "vol":
-            t = self.temp(T)
-            self.row(0x511, src=self.leaf(n.a[0]), dst=[t], ty=ty)
+            k = n.x == "k" and T[1] in (4, 8)
+            t = self.temp((6, T[1]) if k else T)
+            src = self.leaf(n.a[0])
+            if k:
+                src[0].update(cls=6)
+            self.row(0x527 if k else 0x511, src=src, dst=[t], ty=6 << 12 | T[1] if k else ty)
             return dict(t, p=self.fresh())
         if n.op in ("bits", "unbits"):
             return self.leaf(n.a[0])[0]
@@ -7333,7 +7699,10 @@ class Rows:
                 raise Unsupported("jump on " + c.op)
             q = self.oper(c, c.T)
             back = s.x in self.L.order[:a + 1]
-            r = self.row(0x546, kind=0x11, src=[self.lf(4, (0, 0), label=s.x), q], cc=c.x | (0x20 if back else 0))
+            neg = back
+            if c.T[0] == 5 and c.x > 2 and not self.L.fast and self.L.opts.get("fcmp") != "0":
+                neg = c.x in (4, 6)                           # ja, jae: a jump an unordered result does not take
+            r = self.row(0x546, kind=0x11, src=[self.lf(4, (0, 0), label=s.x), q], cc=c.x | (0x20 if neg else 0))
             if back and self.rotated(i, s):
                 r["fl"] |= 0x80
         elif s.kind == "ret":
@@ -7563,7 +7932,7 @@ FITS = {}                                                      # partitions of t
 AXES = (("exit", ("", "one", "same", "keep")), ("ret", ("", "value", "void", "float")), ("tail", ("1", "0")),
         ("rep", ("", "1", "0")), ("thr", ("", "1", "0")), ("vain", ("", "res", "0", "new", "two", "again")), ("place", ("", "0")), ("cond", ("", "sel")), ("res", ("", "fold")), ("dep", ("", "0")), ("back", ("", "0")), ("vt", ("", "0")), ("split", ("", "1", "0")),
         ("edge", ("", "all", "0")), ("part", ("", "0")), ("vars", ("named", "cse")), ("form", ("", "loops", "flat")), ("lock", ("", "0")))
-PRINT = ("vars", "form", "lock", "van")                                      # the others change the lifted list itself
+PRINT = ("vars", "form", "lock", "van", "mm")                                      # the others change the lifted list itself
 
 
 def cpp(F):
@@ -7601,6 +7970,20 @@ def axes(L):
         A["fold0"] = ("", "0")
     if L.udtax:                                               # the pointer handed back: an object returned by value?
         A["slot"] = L.udtax
+    if L.dec.xlefts:                                          # floats that lie in argument registers with a reader of their own
+        A["xleft"] = ("", "1", "0")
+    if L.splits or L.splits2:                                 # a value computed on both sides of a conditional move
+        A["split"] = ("",) + ("1",) * (L.splits > 0) + ("2",) * (L.splits2 > 0)
+    if L.vecs or L.vecs1:                                     # the operators of points and vectors, each with a result object
+        A["vec"] = ("",) + tuple(v for v in ("-",) + ("1",) * (L.vecs > 0) + ("2", "3") * (L.vecs1 > 0) if v != L.vauto)
+    if L.rv is not None:                                      # an object returned by value, or a pointer that comes back
+        A["rv"] = ("", "0")
+    elif L.result(True) is not None:
+        A["rv"] = ("", "1")
+    if any(x.mn == "movaps" for x in L.ins):
+        import rcagg
+        if rcagg.reused(L.ins):
+            A["mm"] = ("", "0")                                # neighbouring 16-byte copies through one register: intrinsics, or members after all
     if L.sinks:
         A["sink"] = ("", "1", "0")
     if L.retbytes:

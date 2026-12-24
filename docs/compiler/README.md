@@ -13,7 +13,7 @@ Notes written by hand from the decompiled compiler, checked on the running one w
 | `pipeline.md` | the per-function pipeline with the smaller passes | read |
 | `frontend.md` | the front end: what of the source changes the first instruction list | read; rules marked [D] come from notes on another compiler version and were not read again |
 | `decision_tree.md` | the way from the last pass back to the first, one page | overview |
-| `../../data/probes.jsonl` | the small functions the notes name by key (`opt|licm|list_load`); `python rc/cppprobe.py show KEY` prints source and code | compiled |
+| `../../data/probes.jsonl` | the small functions the notes name by key (`opt|licm|list_load`); `bin/rc cppprobe show KEY` prints source and code | compiled |
 | `inverse/*.json` | the same rules in machine-readable form | made with the documents; the reader does not load them |
 
 ## Finding something in `rc_passes.md`
@@ -40,7 +40,7 @@ Notes written by hand from the decompiled compiler, checked on the running one w
 | which rule of the reader inverts which routine (audit) | 43 |
 | other projects as a test | 42 |
 
-Sections 53 (float) and 54 (struct copies) describe rules that are not merged yet (`docs/STATUS.md`).
+Sections 53 (float) and 54 (struct copies) were written by agents that were stopped before their final reports; their rules are in the reader since 2026-12-23.
 
 ## Adding a section
 

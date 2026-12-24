@@ -1,7 +1,7 @@
 # c2.dll 17.00.61030 (x86-hosted, amd64 target): verified pass order and back-end decisions
 
-Everything here was read from the decompiled functions in `local/c2decomp/fn` (reader: `python rc/c2read.py NAME
-[--calls]`) and, where marked [M], measured on the real compiler with one pass switched off (`rc/rccl.py`,
+Everything here was read from the decompiled functions in `local/c2decomp/fn` (reader: `bin/rc c2read NAME
+[--calls]`) and, where marked [M], measured on the real compiler with one pass switched off (`rccl`,
 a byte patch of a copy of c2.dll; nothing is modelled). No third-party tool was used.
 
 Sections 33, 38 to 42 and 50 to 54 came from agents that each had an area. A script they call `run/X.py` is `scripts/X.py` or `archive/agents/NAME/X.py`; their probe files
@@ -43,7 +43,7 @@ optimizer and the final peepholes run on register-allocated machine code.
   flag `0x4000000` is clear, and **`(func+0xe4 & 0xa00000) == 0`**: a function with exception-handling state is
   never scheduled. [M] The 0x141d24ad0 draft compiled with /EHsc: identical output with `Schedule` switched off;
   without EH: 727 of 1,477 instructions change position. In the game image the test is: no C++ EH handler in the
-  function's unwind record (`rc/rcpe.py has_cxx_eh`). Open list 2026-12-21: 134 functions (923 KB) scheduled,
+  function's unwind record (`rcpe has_cxx_eh`). Open list 2026-12-21: 134 functions (923 KB) scheduled,
   81 (8 KB) with C++ EH not scheduled.
 - Unit: a schedule block (`SchBlockTail` 10188910): tuples up to and including a BRANCH (kind 0x11), SWITCH (0x13)
   or LABEL (0x1a), before an EXIT (0x18) or a PRAGMA with opcode 0x597, cut after 0x50 tuples, and at serializing
@@ -78,7 +78,7 @@ Leaves: 1 REG, 2 SYM, 3 DATAADDR, 4 CODEADDR / LABELREF, 5 EA, 6 INDIR, 7 INTCON
 0x1f DOLOOP. Tuple fields used above: +4 next, +8 opcode, +0xc kind, +0xd bit0 = instruction, +0x18 previous,
 +0x20 line (ushort, relative to the function's base line).
 
-## 4. Pass switches on the real compiler (`rc/rccl.py`)
+## 4. Pass switches on the real compiler (`rccl`)
 
 | key | patch | effect |
 |---|---|---|
@@ -140,9 +140,9 @@ register preference range (`NColAddRegPrefRange` 101850c0): the "parameter / cop
 `NColBestCoverage` (splitting), `RegAttrib` bit 0 and the state flag 0x10 (taken as callee-saved and
 already-used from the table shapes; to be confirmed by measurement).
 
-### 6.1 The probes, explained by the allocator's own records (rc/rcncol.py, 2026-12-22)
+### 6.1 The probes, explained by the allocator's own records (rcncol, 2026-12-22)
 The four probes of 2026-12-21 looked unexplained only because I had guessed the instruction order. Read out of the
-running compiler (own tracer, rc/rctrace.py), probe 1 `ext(a); return a->a + b->b + c->c;` is, at NColor entry:
+running compiler (own tracer, rctrace), probe 1 `ext(a); return a->a + b->b + c->c;` is, at NColor entry:
 `c <- r8; b <- rdx; a <- rcx` (parameters are copied in REVERSE order), `rcx <- a; call; t <- [b+4]; t += [c+8];
 t += [a]; eax <- t` (GlobalOptimize reassociated the sum to b, c, a: see section 7). Processing order and choices:
 | # | lifetime | range | priority | offered first | taken |
@@ -185,8 +185,8 @@ Exact rules confirmed or corrected by reading + trace:
   5. nothing free over the whole region: `NColBestCoverage` (partial cover, the rest becomes a new region), or
      folding / memory replacement / `NColTryToImproveAllocation` / `NColMakePhysregAvail` (not read yet).
 
-## 7. Pass boundaries seen from inside (rc/rcil.py, 2026-12-22)
-`rcil.py FILE.cpp` prints the function's tuple list at GlobalOptimize enter / leave, Lower enter / leave, Peeps
+## 7. Pass boundaries seen from inside (rcil, 2026-12-22)
+`rcil FILE.cpp` prints the function's tuple list at GlobalOptimize enter / leave, Lower enter / leave, Peeps
 leave, NColor enter / leave, Schedule enter / leave, EncEmitFunc enter. Tuple and operand layout: the module
 docstring (read from Tuple::CmpLeafs, CmpMemRefFields, FindSrcSym, FindDstSym). Probe 1:
 - as read from the front end: `arg <- a; call ext; t65 <- a+0; t66 <- b+4; t67 <- [t65] + [t66]; t68 <- c+8;
@@ -261,7 +261,7 @@ inlined first) can. Not read yet: the two-operand canonicalisation outside chain
   `S1 = X; S1 = S1 op S2`  ->  `S1 = S2; S1 = S1 op X`. So a commutative op whose FIRST operand was just loaded
   from memory is turned into register copy + op with the memory operand; which operand ends up as the memory
   operand of `add / and / andps ...` is this rule on top of the chain order of section 8.
-- Key model check (rc/rcchain.py check): on probe f1.cpp all 80 operand keys, 40 of 40 node keys and 28 of
+- Key model check (rcchain check): on probe f1.cpp all 80 operand keys, 40 of 40 node keys and 28 of
   28 chain orders recomputed by the model equal the compiler's. Rank rule as implemented: first operand's rank;
   a later operand with a higher rank r gives r + 1, an equal one gives rank + 1 (not yet seen: the r + 1 case).
 
@@ -282,9 +282,9 @@ the call argument are the next functions to read before any register rule is use
 - Factoring: `FactCanonSort` (100ac2c0) carries its own bottom-up merge sort; single exit at 100ac61f (node in ebx, head in eax), then the node key at +0x18. Operand lists are singly linked through +4.
 - Known-answer measurement (MovieImpl::Advance without its 1,025 unused locals, 69 rows): the six lists the model predicts, forced in the expression optimizer's sort alone -> 0 rows; forced in the factoring sort alone -> 69 rows. The emitted operand order is the order left by the LAST expression-optimizer sort of that structure.
 - A forced order holds only when the keys stay with the positions; otherwise the node's hash changes and the parent list turns on its own.
-- Inverse: rc/rcflip.py (oracle) + rc/rcplace.py (unused-local placements; 96,256 settings = 1,737 distinct outcomes for Advance; 69 -> 0 rows in 81 s).
+- Inverse: rcflip (oracle) + rcplace (unused-local placements; 96,256 settings = 1,737 distinct outcomes for Advance; 69 -> 0 rows in 81 s).
 
-## 9. Frame slots of locals (`StackPack`), read 2026-12-22, confirmed live with rc/rcstack.py
+## 9. Frame slots of locals (`StackPack`), read 2026-12-22, confirmed live with rcstack
 Runs in `EmitFunction` after Peeps / Globregs / NColor and before the late flow passes, final lowering and the
 scheduler. Entry `StackPack::StkStackAlloc(func)`:
 - `NeedFreshStack()` (thread data +0xdcdc non-zero: unoptimized code or a GS-buffer mode) -> `StkBuildFreshStack`:
@@ -333,7 +333,7 @@ Not read yet: `ComputeLocalLiveness`, `ComputeLiveOnDef`, `align_base`, `StkAllo
 Measured on 0x140c63ac0's draft: 43 elements, 42 colours, 6 parameter slots, sorted range [6, 41]; model = compiler
 for the list order and the colour order after the sort.
 
-### 9.1 The layout inverted: which cells of the frame are one object (`rc/rcframe.py`, 2026-12-23)
+### 9.1 The layout inverted: which cells of the frame are one object (`rcframe`, 2026-12-23)
 The bytes show cells (offset, width, references, address taken); the source needs objects. The layout rule cuts the
 choice down: without a sort the sizes rise with the offset, with a sort the densities fall; an object ends where the
 next one begins (less that one's alignment), so a hole belongs to the object below it.
@@ -351,7 +351,7 @@ next one begins (less that one's alignment), so a hole belongs to the object bel
 
 ### 6.3 Priority formula of the allocator (`NColPrioritizeCandidates`, `NColBuildInfo`), read 2026-12-22, confirmed exact
 
-Confirmed with `rc/rcncol.py` (`prio_model`): 217 of 217 lifetimes on two versions of one 3.9 KB function.
+Confirmed with `rcncol` (`prio_model`): 217 of 217 lifetimes on two versions of one 3.9 KB function.
 
 - **Pressure of a block** (per-thread array, one int per block): the number of distinct candidate lifetimes that are
   live anywhere in the block (live at the block end, plus every one that becomes live while the block is walked
@@ -391,7 +391,7 @@ uses that are only partially available so a later pass rebuilds them), and the c
 call walks the set of symbols it may write and marks each one's reaching value as killed). Not read: where the
 copy to the register is created and the condition that decides between "forward" and "reload at the join".
 
-## 11. Late saves of callee-saved registers ("shrink wrapping", `MscShrinkWrap`), read 2026-12-22, recorded live with rc/rcwrap.py
+## 11. Late saves of callee-saved registers ("shrink wrapping", `MscShrinkWrap`), read 2026-12-22, recorded live with rcwrap
 
 Where it runs: frame layout (`MdmCalculateFrameInfo`) calls it, after `NColor`, before the late flow optimisations
 (tail merging comes AFTER it, so two copies of a tail that end up as one in the final code are still two blocks here).
@@ -429,7 +429,7 @@ to xmm12 / xmm13 (whose using block B28 post-dominates B23). That is case (a): O
 
 Not read: `MscExpandRestoreLoc`, `MscSWPrepRestoreAirlocks`, `MscSWRestoreAtEndOfBlock`, the unwind records.
 
-## 12. Register or memory operand for a constant ("fold" decision of the allocator), read 2026-12-22, recorded live with rc/rcfold.py
+## 12. Register or memory operand for a constant ("fold" decision of the allocator), read 2026-12-22, recorded live with rcfold
 
 Constants and globals that `Globregs` turned into register candidates (`name$1`) get a load placed directly before a
 use in every block where the value is not already available. The allocator then decides per candidate, and once more
@@ -447,7 +447,7 @@ Per candidate (`NColProcessCandidate` -> `NColProcessCandidateRegion`), only whe
   and every use reads memory (`NColFoldAwayRegion`).
 
 Per callee-saved register, after all candidates (`NColPostspill`, `NColSpillAllocatedReg`,
-`NColUpdatePhysregAvail`, `NColAddComponentUses`; corrected 2026-12-22 after recording the pass with rcfold.py):
+`NColUpdatePhysregAvail`, `NColAddComponentUses`; corrected 2026-12-22 after recording the pass with rcfold):
 1. A total is kept per callee-saved register. Every assignment of a region to the register adds the region's net; a
    region whose net is "cannot fold" (everything that is not a foldable candidate: every ordinary variable) sets the
    total to "cannot fold" for good. Nothing subtracts. Registers named in the code start as "cannot fold".
@@ -464,7 +464,7 @@ lifetime defined earlier is an input of a recomputed value, (c) every use can fo
 ("net below 3 -> given up") was step 2 alone.
 Proof on a solved function: 0x141d05bf0 keeps a sign mask in xmm13 with one load and two flat uses: total 1, attempt
 made, the walk stops at lifetime #1 (an input of a recomputed address).
-Corpus (`rc/rcconst.py scan`): 1,622 game functions keep a read-only constant in a callee-saved xmm register
+Corpus (`rcconst scan`): 1,622 game functions keep a read-only constant in a callee-saved xmm register
 that holds nothing else; 73 with one load and 1-3 uses outside loops.
 
 Measured on CreatePath: draft (abs mask loaded twice, in two arms) -> "cannot fold", xmm14 kept. Same source with one
@@ -488,7 +488,7 @@ value's life (`NColCandModifiedInLife`); more than one memory or symbol operand,
 
 The key that sorts the operands of a commutative node (section 8) ends in a 16-bit hash of the operands' symbol
 NUMBERS. So two sources with the same code can differ in operand order only through numbering. The numbering is
-deterministic and replayable (`rc/rcalloc.py` records it, `rc/rcpool.py` replays it exactly).
+deterministic and replayable (`rcalloc` records it, `rcpool` replays it exactly).
 
 **Pools.** A number is a slot in a pool of 32. One counter per function hands out pools; a class list takes the next
 pool when it has no free slot. Four pools exist at the start. Lists: class 3 (expression temporaries; freed numbers
@@ -525,7 +525,7 @@ v3690, v3692, v3694, v3696, v3698, v3700.
 | a store written in another address form (`*(M[0] + 2) = ...` for `M[0][2] = ...`) | more hash entries | same |
 | order of independent field copies in an inlined copy helper | permutes the field parts' numbers | same |
 
-**Inverse, as built.** `rc/rcnum.py ADDR [--src F] sets|try|at [--fn NAME]`: marks a block of dead locals,
+**Inverse, as built.** `rcnum ADDR [--src F] sets|try|at [--fn NAME]`: marks a block of dead locals,
 records allocations and every sorted operand list once, then replays the pools for every block size and prints the
 distinct outcomes (which lists change order); `try` compiles one size per outcome. First use: MovieImpl::Advance,
 1,025 locals (the blind sweep tried multiples of 8 up to 1,024), then the address form (27 -> 9 rows) and the copy
@@ -612,7 +612,7 @@ not readings of its code; each needs its routine found before it counts as under
 
 ## 17. One-block lifetimes: the priority decides, not a class and not a tie (records, 2026-12-22)
 
-Measured with `rcncol.py` (the allocator's own lifetime records) on 6 one-function probes, flag set
+Measured with `rcncol` (the allocator's own lifetime records) on 6 one-function probes, flag set
 `/O2 /GS- /MD /EHsc /GR` (agent 6, Part 0); 4 probes replayed by me, 14 records.
 
 - For an integer lifetime that lives in one block the priority is `K - (end - start)`: K = tuple count of the
@@ -638,8 +638,8 @@ Measured with `rcncol.py` (the allocator's own lifetime records) on 6 one-functi
 
 ## 18. Constant add / subtract: `lea d,[s+C]`, `add r,-C`, `sub r,C` (2026-12-22; pinned on firing records and instruction-list snapshots)
 
-Instruments: `rc/rcfire.py` (which routines act on a probe; `--prim A,B` = who calls a primitive) and
-`rc/rcil.py --at ROUTINE:enter|leave --defs --brief --name X` (the compiler's instruction list at any routine;
+Instruments: `rcfire` (which routines act on a probe; `--prim A,B` = who calls a primitive) and
+`rcil --at ROUTINE:enter|leave --defs --brief --name X` (the compiler's instruction list at any routine;
 `'` marks a symbol with a definition link). Probes: scratch pa.cpp, pb.cpp, b1.cpp, b4.cpp (16 one-line functions).
 
 Five actors shape this one source operation, in pass order. Each was seen firing:
@@ -725,7 +725,7 @@ for each branch. A code reading or a probe alone was wrong four times on this on
 
 ## 19. Late machine peepholes: `LateGlobalOptimize` -> `SsaPeeps` -> `SsaPeepIterations` (2026-12-22)
 
-Where: after register allocation and after `LoFinalLower` (provenance record, `rcprov.py --stack 6`: the rewrites
+Where: after register allocation and after `LoFinalLower` (provenance record, `rcprov --stack 6`: the rewrites
 below carry the stack `... < SsaPeepIterations < SsaPeeps < LateGlobalOptimize`). Operands are physical registers
 here. `SsaPeeps` 1007ce80 = containing blocks, `SsaPeepIterations`, `PpSsaCombineStores`, `CleanSsa`,
 `PpSsaDeadStores`. The same dispatcher also serves the `Peeps` pass before allocation (not checked which routines
@@ -947,7 +947,7 @@ that and is the next experiment.
 
 ## 22. The instruction list at optimizer entry (IL0) and the block order the setup phase gives it
 
-IL0 = the tuple list at `GlobalOptimize:enter`. Tool: `rc/rcil0.py` (capture with symbols, `Stmts` = the
+IL0 = the tuple list at `GlobalOptimize:enter`. Tool: `rcil0` (capture with symbols, `Stmts` = the
 statements with expression trees folded, `diff` / `census` / `table` = true source against the reader's candidate).
 Dictionary (opcodes, type classes, relation codes, the inversion-parity bit 0x20, front-end shapes): checkpoint 15f.
 
@@ -1091,7 +1091,7 @@ inlined function shares the join block behind it; a user label behind a closing 
 **24.8 Buckets:** the expression table's bucket is (opcode + size + sum of leaf values) mod 101, a variable's leaf value is its symbol
 id: ids order the kill lists. Whether that ever changes code: not established.
 
-## 25. What the back end changes in a statement: inverses used by the lifter (`rc/rclow.py`), 2026-12-23
+## 25. What the back end changes in a statement: inverses used by the lifter (`rclow`), 2026-12-23
 Own words; each rule: compiler routine, effect, what the bytes tell about the other side.
 
 **25.1 Breakable dependencies of the scheduler (`SchmdDepIsBreakable` 100e67b0, `SchmdBreakDep` 100e5fa0, helpers
@@ -1162,7 +1162,7 @@ last test of a loop and never into the middle of a loop.
 only). Two EQUALITY tests with constants that differ in one bit are joined elsewhere (routine not identified; the masked value
 needs a variable of its own in the text).
 **26.7 Tests of one variable against several constants are joined by the bit-test pass** (`btopt` 10102b70, once, behind the
-sweeps of GlobalOptimize; found with `rcfork.py` on two probes that differ in one constant; read and probed `eq2.cpp`).
+sweeps of GlobalOptimize; found with `rcfork` on two probes that differ in one constant; read and probed `eq2.cpp`).
 `BtIdentifyGroup` 10102c20 collects a chain of neighbouring blocks that each compare the SAME variable with a constant
 (`BtCheckBlock` 10102e80: equality, order, or `v - C` compared unsigned; a conversion in front is followed), every later block
 entered only from inside the group, exactly two ways out. `BTComputeSATs` 10042900 works out the set of values that lead to each
@@ -1190,7 +1190,7 @@ first). What is written behind that size and never read belongs to the object as
 class).
 
 ## 28. Loops, single-use values, known constants: what stays in a variable (2026-12-23)
-**28.1 Loop phase** (GlobalOptimize phase 2; `rc/rcloop.py` is the inverse with its probe table): `LgZtripTest1` 100496c0
+**28.1 Loop phase** (GlobalOptimize phase 2; `rcloop` is the inverse with its probe table): `LgZtripTest1` 100496c0
 copies the test in front of the loop (guard), `LoptStrengthReduce` turns the index into a moving pointer,
 `LoptCalcLoopCount` 1015d1e0 / `LoptCountCalculator` 1008b4c0 give the count (limit - start [- 1 for a strict test]) / step + 1,
 unsigned, and `LoptCountedLoop` 10157900 replaces an index that only its step and the test read by a count-down temporary
@@ -1253,7 +1253,7 @@ push offset (or 0) moved down to an entry offset of 8 mod 16.
 **29.5 Struct copies** (`LoMBAssign` 10045f80, table measured): one row 0x525 up to the end of the optimizer, cut in Lower.
 Sizes 1, 2, 4, 8 -> one move; alignment 1 / 2 -> 8-byte moves and one of 4, 2, 1 for the rest; 4 -> 4-byte moves; 8 -> 8-byte
 moves; 16 -> movaps; 64 bytes: groups of movups / movaps. Load, store, load, store; through a local value the pieces stay in
-registers. Inverse `rcwhole.py`.
+registers. Inverse `rcwhole`.
 **29.6 Arguments of calls without a prototype:** cells of the outgoing area `[rsp+0x20+8k]` written on every way behind the last call
 are arguments 5 and up. A value computed for nobody but the call is certainly an argument.
 **29.7 Returns:** a value made for the returns alone proves a returned value, except results of calls and of instructions with
@@ -1364,7 +1364,7 @@ FRONT of the call of the subobject's destructor. Base and member give the same c
 that directly follows it. The instruction scheduler does not run in these functions.
 **31.2 A state change is a barrier.** The optimizer shares and forwards no load across it and drops no dead store there. States in
 which nothing can throw are removed from the tables, but the barrier stays visible (hidden states).
-**31.3 (old) Source forms** (rc/rcobj.py writes them, rc/rceh.py reads the tables): members / bases with destructors;
+**31.3 (old) Source forms** (rcobj writes them, rceh reads the tables): members / bases with destructors;
 `new T(args)` whose cleanup calls operator delete on the unfinished object; a constructor whose own state ends early = a base with
 an expanded constructor; deleting destructors; an object returned by value: flag cell set to 0 at the start (nobody has built the
 result yet) and to 1 at the exact END of the construction of the result, so stores in front of that point are its expanded
@@ -1473,7 +1473,7 @@ the same bytes are a member function; that reading comes first. All 126 function
 pointer taken by value (iterator): such an object is not kept in a register for the whole function where an exception may pass.
 `home` / `split` / `alive`. The parameter itself is stepped, not a copy; moves between two halves of a variable made by the allocator are taken out.
 `unused`. An unused declared parameter keeps its home cell; a cell of the compiler above empty homes tells how many there are. Try functions: 82 exact with it, 76 without; no text of the 400 changes.
-`fork` (`rcjoin.py`). A diamond whose two arms only load the same argument registers (constant, register, address of a frame object) did not exist in front of register allocation, because
+`fork` (`rcjoin`). A diamond whose two arms only load the same argument registers (constant, register, address of a frame object) did not exist in front of register allocation, because
 `SsaSearchCmovs` would have made a conditional move of it: two calls, whose equal tails `FgTryTailMerge` joined.
 `undef` (`rclow.defined`). The last arguments of a known prototype that lie in registers another call has destroyed on one way to the call: the prototype has too many.
 
@@ -1520,7 +1520,7 @@ it is the same as alone): something outlives a function in that process. It is c
 ### 31.12 Meeting the newer rules of the main tree (trial merge of 14:52, `run/x/merge.py` -> `snap/m1`)
 
 Four text conflicts: in `rcfn`, `rclow` and `rcread` both sides add at the same place (keep both), in `rcbatch` one expression (`(?:T_@)` -> `(?:[TQ]_@)` in the newer form of the main tree).
-`rcfork.py` stays the old tool, the new module is `rcjoin.py`. Two rules meet:
+`rcfork` stays the old tool, the new module is `rcjoin`. Two rules meet:
 * option `pred` (`straight`: a test at the top without a copy went through a variable) must leave loops alone that hold a state change: of the 64 loops in functions with tables that are closed by a jump and
   tested at the top 52 hold one, and the plain `while` is exact for them (0x1425efab0, 0x1426d1510, 0x1414853d0, 0x141485460, 0x1426a6770). `LgDontDupLoopTest` 100483b0
   refuses test blocks with a tuple of kind 0x15 and operation 0x555; that this is the state change is not checked.
@@ -1565,7 +1565,7 @@ of the statements:
 - an 8-byte number loaded from memory and added to a parameter makes the address unknown as well;
 - a variable reaches the union of what its definitions reach;
 - a call changes only own objects whose address leaves the function.
-The reader's model is `rc/rcmem.py` (`Ctx.reach`).
+The reader's model is `rcmem` (`Ctx.reach`).
 **32.5 An own object written through a pointer variable** (`this` of an inlined member function). The address takes the pointer's place
 behind the first round of single-use joining, so what was stored through it and read again stays apart: two bit fields set one after
 the other keep `and x,mask` + `bts x,31`, while the same two statements on the object itself fold to one constant. Text form:
@@ -1631,9 +1631,11 @@ leaves 2 placeholder tuples (op 0x577) behind, so the preference window of a cal
 piece gets rax in place of rcx (0x1400d7fe0: 45 against 47 tuples, 2 -> 0 rows). Taking the struct copy always: 7 functions won, 6
 lost (4,000 functions). "The pieces change from rcx to rax" does not separate the two (1 won, 2 lost with the change). Both are tried.
 
-**33.7 rcreg.py**: `rcreg.py ADDR [k=v ..] [all]` compiles the first text with the recorder, aligns it with the game's code and
+**33.7 rcreg**: `rcreg ADDR [k=v ..] [all]` compiles the first text with the recorder, aligns it with the game's code and
 names the first decision of the allocator that differs. Later differences are consequences. Letting the search try the changes at
 the root's two lifetimes first (`rcread.focus`, RC_FOCUS=1) brought nothing: 64 functions, 44 exact against 45, 219 s against 189 s.
+Found on 2026-12-24: that measurement says nothing about the idea. `rcreg.lines` needs the source line of an instruction, the compiler runs of the
+search (`rcbatch.compile`) do not carry one, so `focus` always gives None and the switch only costs time.
 Off.
 
 **33.8 Callee-saved registers in another order: an object** (`rcread.directed`, RC_REG=0 switches it off). The root loses its register to
@@ -1648,7 +1650,7 @@ already. The gain is in the first text (8,000 random functions: 33.1 +74 exact, 
 when it settles the function; as a start for the search it hid the way for 0x14026f9b0.
 
 Corrections: §6 "15 tuples" are tuple numbers, placeholders count. 29.8 "a store's value before its address" does not hold for a value that
-is a plain place in memory (address first, 33.5). The class "registers" of missclass.py holds mostly other things, see the census.
+is a plain place in memory (address first, 33.5). The class "registers" of missclass holds mostly other things, see the census.
 
 ## 34. Loops, early exits, registers saved in vain: read and inverted 2026-12-23 (lead)
 
@@ -1709,7 +1711,7 @@ that stands between it and the branch then go BEHIND the branch, which gets its 
 have stood in front of it in the source; a callee-saved register saved there although all its uses are behind the test was defined in front.
 
 **34.7 A register saved and never used** (`NColCanRecalc` 1009ae10 writes `pointer + C` out again at each use): §33 / copy kep N.1 has the
-rule in the lifter; `rc/rcsub.py` tries the member object's range in the search (which accesses go through the pointer is not
+rule in the lifter; `rcsub` tries the member object's range in the search (which accesses go through the pointer is not
 in the bytes: no order rule is better than half). 220 missed functions: 61 exact with this one change.
 
 **34.8 What is left in rax.** Statistic over 3,529 functions with a debug record (`retstat.py`): a value made for the returns alone on every way:
@@ -1807,7 +1809,7 @@ the same base number whose ranges do not overlap are independent. Everything els
 asks `GetShapeAndOffset` 10055b00 for the address as text, split into a constant offset and the rest; per points-to set equal rest =
 equal number. The walk goes through conversions, additions, subtractions, products and through compiler temporaries (leaf kind 1, op
 0x4fb, with a definition link +0x18). It stops at a NAMED variable (leaf kind 2, op 0x4fc): that one is written as S<number>, its
-definition is not looked at. More than 0x5f accesses in one set, or a text longer than 0x1ff: no number. Records: `shape.py`, `pasrec.py`.
+definition is not looked at. More than 0x5f accesses in one set, or a text longer than 0x1ff: no number. Records: `shape`, `pasrec.py`.
 - `*(T*)(p + 4)`, `p->b`, `d->v.x[1]` with p, d named: base S<p>, offset 4. A plain copy `q = p` is replaced before this pass: same base.
 - `q = p + 4; *(T*)q` with q named, or the `this` of an expanded member function on a member (`v(b)` in a constructor): base S<q>. Between
   q's accesses and p's accesses the scheduler keeps the order of the source.
@@ -1844,7 +1846,7 @@ a named variable by default: of 209 functions 80 are exact with the name and 29 
    falls in keep the original. A jump to the next instruction is removed first. (0x141cddc40.)
 5. `MscClean` drops `xor rax,rax` behind `test rax,rax; je`, for 8-byte values only (d1..d4, e6). It stays for 4 and 1 byte.
 
-**38.2 Rules from the bytes** (`rclow.py`; every option "0" = off; all are defaults)
+**38.2 Rules from the bytes** (`rclow`; every option "0" = off; all are defaults)
 | option | mark in the bytes | reading |
 |---|---|---|
 | exk | a copy that is a bare epilogue directly behind a `ret` | a return of its own: it held the known 0 (4, 5) |
@@ -1968,8 +1970,8 @@ instructions differs: the variable changes the input order of the scheduler.
 
 ## 40. One variable or two, a value held or read again (agent var, 2026-12-23; merged)
 
-Code: `rc/rcvar.py` (class `Rules`, a base of `rclow.Lift`), five call sites in `rc/rclow.py`, the one-byte objects in
-`rc/rcil2c.py`. Every rule is a default; `NAME=0` switches it off. Tests: `run/ruletest.py N SEED OUT`, `run/lst.py ADDR ..`.
+Code: `rcvar` (class `Rules`, a base of `rclow.Lift`), five call sites in `rclow`, the one-byte objects in
+`rcil2c`. Every rule is a default; `NAME=0` switches it off. Tests: `run/ruletest.py N SEED OUT`, `run/lst.py ADDR ..`.
 
 **40.1 What the bytes do NOT show: one variable or two.** A variable updated in place and a new variable give the same bytes,
 because the optimizer splits a variable into its webs before anything is coloured. 39 single `own w v` forms on the functions
@@ -2078,7 +2080,7 @@ functions each.
 #### What decides the order
 `Schedule` 100bf7e0 works per block: `DagBuildGraph` 100e29e0 makes the edges, `SchComputeStaticPriority` 100e65c0 the
 key (B, L, number of successors, height, C), `SchAddToReadyList` 100e5ea0 / `SchSelectInstrs` 100e5600 the picks; equal
-keys go by the original position. `rcord.py ADDR` prints the first differing pick of every block with the reason: `waits`
+keys go by the original position. `rcord ADDR` prints the first differing pick of every block with the reason: `waits`
 (the game's pick still has an unpicked predecessor in ours), `tie`, `prio L|B|nsucc|height|low` (ours has the higher key),
 `late ..` (the game's has the higher key but came too late), with the block's graph and every operand's alias class.
 
@@ -2111,7 +2113,7 @@ into the carried one. Probe `last_member` (`lea r8d,[rax-1]; and r8d,r9d; mov ea
 (`dec eax; and eax,r9d; mov r8d,eax`). 4,500, seed 103: changed 14, exact 13 / 0, fewer 14, more 0. Without the evidence
 one exact function is lost and 3 get more rows.
 
-**sched** (alternative, OFF by default, `RC_SCHED=1` on: it adds nothing inside the search, see below; rcsched.py, called in rcread.search behind `hot`). Pairs game and own instructions, takes the places where
+**sched** (alternative, OFF by default, `RC_SCHED=1` on: it adds nothing inside the search, see below; rcsched, called in rcread.search behind `hot`). Pairs game and own instructions, takes the places where
 the pairing goes back, names the two statements by the memory operand (offset, size, direction; the listing's line only
 as second choice) and proposes: text has the order the other way round -> a in front of b / b behind a; text already has
 the game's order, so ours let b overtake a -> the stores between them volatile (`chain`: the two, the range, the stretch).
@@ -2125,7 +2127,7 @@ Probes `tie1` / `tie2` (ties go by source order), `ser0` / `ser1` (volatile stor
 
 First texts only, no search: together 47 against 42 for the moves alone.
 
-Inside the whole reader (grp.py, 4 s, 32 order-only + 32 near misses with 1-8 rows): 44 exact without, 44 with, the same rows
+Inside the whole reader (grp, 4 s, 32 order-only + 32 near misses with 1-8 rows): 44 exact without, 44 with, the same rows
 in all 64; 19,709 against 20,409 texts. The `chain` cases (140a40d40, 142658e70, 14266df40, 140633bd0, 14227c720, 1427d9950) are solved by
 the existing kinds `keep` and `address` too, in 57-116 texts: `p = a0 + 16` in a variable of its own and the stores
 through p. So the order kept by the game does not prove a volatile member; the address of a sub-object in a variable gives it
@@ -2137,7 +2139,7 @@ as well, and that is the more natural reading (a member's inlined constructor). 
   under line 15). `rcread.hot` uses them; as a neighbourhood that is good enough, as a name of the statement it is not.
 - rcord's tuple list is one or two off the instruction list in about 37 of 177 functions; these have no reason in the census.
 
-## 42. The other projects as a test set (rcext.py; agent ext, 2026-12-23; merged)
+## 42. The other projects as a test set (rcext; agent ext, 2026-12-23; merged)
 
 Eleven open-source projects compiled with cl 17.00.61030 x64 (/O2 /Gy /GS- /MD /W0 /Z7 /EHsc /GR) are readable by the same reader.
 Every function there has a known source text, and the compiler's own lists of it can be captured.
@@ -2153,7 +2155,7 @@ Every function there has a known source text, and the compiler's own lists of it
 | `rcext.unit(project, address)` | (source file, flags with include paths and defines) |
 | `rcext.truth(project, address)` | {"first", "opt", "rows", "err", "text", "src", "flags", "name"}: the list at the start and at the end of GlobalOptimize, captured from a compile of the source file |
 | `rcext.truths(project, addresses, ..)` | the same for many, each source file compiled once |
-| `python run/firstx.py PROJECT\|all N SEED OUT [rec=0\|1\|both] [kinds=..] [MIN MAX]` | first.py for projects; addresses are written "project:0x.."; clus.py and missclass.py read the file unchanged |
+| `python run/firstx.py PROJECT\|all N SEED OUT [rec=0\|1\|both] [kinds=..] [MIN MAX]` | first for projects; addresses are written "project:0x.."; clus and missclass read the file unchanged |
 | `python run/xmiss.py PROJECT ADDR [opt] [rec=0]` | source, first text, rows, and the true list against the list of our text |
 | `python run/xcensus.py OUT MAXROWS MAXN SEED FILE..` | the same differences for many misses |
 | `python run/feat.py GAMEFILE EXTFILE..` | what the functions contain, share and exact share, game next to projects; difference forms more frequent in the projects |
@@ -2226,7 +2228,7 @@ No text at all, over all projects: parity condition of a float compare 31, `dpps
 - One flag set per project (/fp:precise); the game's other sets are not represented.
 - The variadic list of a project comes from the same scan as the game's; see below.
 
-#### Side result: the variadic scan of rcsig.py
+#### Side result: the variadic scan of rcsig
 
 Of the 37 entries of variadic.json that have a high-tier debug record 23 are variadic with the right count, 1 has the wrong count and 13 are not variadic
 (a fourth parameter whose address is taken looks the same); 14 variadic functions with a record are missing. A rewrite that also follows `mov rax, rsp`
@@ -2301,7 +2303,7 @@ between compare and jump when they do not write the flags. Mark: an instruction 
 compare. Conditions as read: the target label has this one reference and nothing falls into it (`FgOnePathToLabel` 100b4840); an arm ends at the
 next label, block mark, call-free branch or after 30 tuples (`FgDagFindEndTuple` 100b6190); "interferes with the compare" (`FgTupInterferesWithCCSetter`
 1016c070) = one defines what the other reads, or a flag definition that something behind it still needs. `Lift.sunk` pushes such a definition
-back into both arms. Traced on the true sources (`headcen.py`): 24 functions, the merged instructions are argument loads, zero registers, a load
+back into both arms. Traced on the true sources (`headcen`): 24 functions, the merged instructions are argument loads, zero registers, a load
 of the vtable, plain register copies. Only the case with the mark is certain (3,000 functions: 9 texts change, 3 closer, 0 worse). In front of
 the compare the same code comes from `v = E; if (C)`: 87 texts change, 17 exact with the value left in front, 13 with it moved into the arms:
 the value stays, the arms are the axis `sink=1`; plain register copies are never moved (the allocator's own copies, written out anyway).
@@ -2462,7 +2464,7 @@ They correct earlier sections: 28.7 (`mov eax,1` does not prove a 4-byte variabl
 
 
 ## 50. Width and sign of integer variables, conversions, constants in variables (agent typ; merged into rc (8e66c6c))
-Merged into `rc/` on 2026-12-23 (the copy this was written in is not kept; listing of a probe: `scripts/pr.py FILE`).
+Merged into `rc/` on 2026-12-23 (the copy this was written in is not kept; listing of a probe: `pr FILE`).
 All rules in own words; a rule without a routine is marked "not verified in the code".
 
 ### 50.1. What the compiler does with widths (read in the code)
@@ -2492,7 +2494,7 @@ most), then `SzoShortenToWord` 10143870, then `SzoWidenImmediates` 10144c30 (one
 #### 50.2.1 `szo`: a narrow compare whose left side was made in 4 or 8 bytes
 `and eax, 31; cmp al, 9; jle` : the AND is a 4-byte operation, the compare has 1 byte. Only `SzoResizeCmp` leaves this pair: a source operation in 1 byte
 gives `movzx eax, [m]; and al, 31`. So the compare is written in the width of the operation: `(x & 31) > 9` with an int x. Condition: the left side is a
-conversion of a 4- or 8-byte AND / OR / SHR whose upper part is known clear (`bitsof` in rcszo.py = the facts of SzoInstrHiZero, also through a variable with one definition), and the constant fits
+conversion of a 4- or 8-byte AND / OR / SHR whose upper part is known clear (`bitsof` in rcszo = the facts of SzoInstrHiZero, also through a variable with one definition), and the constant fits
 the bits of case (A) or (B). Second case: a 1-byte AND of a 4-byte load whose result is compared with a power of two that is not the mask: AND and
 compare in 4 bytes (`SmdResizeWorthIt`, probe p1 `==8`).
 Probe p1.cpp: signed `jle`, unsigned `jbe`, `==9`, `==10 with mask 143`, `==8`, the 1-byte forms, the 8-byte forms.
@@ -2559,7 +2561,7 @@ Counted over 3000 random functions (seed 77, `run/szocen.py`): 64 compares are r
 
 ### 50.3. New alternatives
 
-#### 50.3.1 kind `type`: the type of ONE variable or parameter changed as a whole (rctype.py)
+#### 50.3.1 kind `type`: the type of ONE variable or parameter changed as a whole (rctype)
 `retype(v, T)` changes the declaration (or the head line), every definition and every use together; a use keeps the type it was read with. A wide type puts the conversion at the definition, a narrow one at each reader.
 Types offered (`kinds`, at most 3 per variable): every type a definition converts FROM and every type a reader converts TO; for a variable that only takes constants and truth values also 1 byte <-> 4 bytes. Nothing for pointers, objects, variables whose address is taken.
 Why only these: SizeOpt and the conversion rules of the optimizer move a conversion between the definition and the readers or drop it; a type for which no conversion stands anywhere would have left one.
@@ -2639,13 +2641,13 @@ The routine that makes the two constants: **not verified in the code** (front en
 
 ### 50.9. Files
 
-Changed: `rc/rclow.py`, `rc/rcread.py`, `rc/rcalt.py`, `run/optcmp.py` (prints "more rows by default" too). New: `rc/rcszo.py`, `rc/rctype.py`, scripts `run/` (pr = listing of a probe, exeasm = listing of a function, rr = rows of the first text, apf = every alternative on a stored text,
+Changed: `rclow`, `rcread`, `rcalt`, `run/optcmp.py` (prints "more rows by default" too). New: `rcszo`, `rctype`, scripts `run/` (pr = listing of a probe, exeasm = listing of a function, rr = rows of the first text, apf = every alternative on a stored text,
 sbt = replacements in a stored text, fd, few = whole reader in one process, smoke, szocen, typcen, sweep, snap). `rc0 run0 rc1 run1 rc2 run2 run/few0.py` are frozen states for the measurements and can be deleted.
 
 
 ## 51. Conditions, joins, merged tails, loops (agent flo; merged into rc (8e66c6c))
-Merged into `rc/` on 2026-12-23. Changed: rc/rclow.py (six lifter rules), rc/rcalt.py (share, call of the
-new module), rc/rcread.py (LATENT), new rc/rcways.py (alternatives), run/subl.py (string.h for memcmp).
+Merged into `rc/` on 2026-12-23. Changed: rclow (six lifter rules), rcalt (share, call of the
+new module), rcread (LATENT), new rcways (alternatives), run/subl.py (string.h for memcmp).
 Every option: "0" = off. "Exact with / without" = first text of the lifter, no search.
 
 ### 51.1. What the late flow routines do (read; which source forms end as the same blocks)
@@ -2797,19 +2799,19 @@ A memcmp of 3, 5, 6 .. bytes comes out as several joined by &&: merging them is 
   0x14203d640 3 -> 2, 0x1408c9cb0 5 -> 3, 0x140226a40 7 -> 6, 0x1424d4880 8 -> 2, 0x1404cc6e0 9 -> 5, 0x140dbc9a0 11 -> 7, 0x140942b60 31 -> 30. Higher: 0x1421a5930 16 -> 18 (a memcmp of 3 bytes written as 2 + 1, byte-exact),
   the four twins of 0x140d1f820 31 -> 36 (in order 65 -> 50: the walk took another way). The alternatives reach more functions than the count shows: 7 functions went to 0 rows with 2 to 7 leftover lines, because
   different lists give the same bytes. The distance to the one true list is a poor measure for forms the late flow makes equal.
-- opttest.py 3000 77 waited 22 minutes for the lock and was stopped, so there is NO number over 3,000 random functions. Instead: 100 random functions (24-900 B, seed 77): none of the six rules changes a text;
+- opttest 3000 77 waited 22 minutes for the lock and was stopped, so there is NO number over 3,000 random functions. Instead: 100 random functions (24-900 B, seed 77): none of the six rules changes a text;
   and the picked samples of 2 (0.22 % of the functions have such a second test, about half of these change).
 
 ### 51.7. Scripts (run/)
 
 dtest.py N SEED (functions with a second test whose outcome is known, by disassembly), optlist.py LIST MAX OPTS (opttest over a list, no lock up to 100), few.py SECS ADDR.. / wrun.sh SECS (whole reader on up to 8 / on the list),
-fewbase.py (the same with the unchanged modules, base2/), altgain.py KIND FILE (each alternative once on the stored texts), subt.py / subl.py (hand forms), side.py, truth1.py, disa.py, firstrows.py, rowkinds.py, leftcen.py, leftsub.py, deadsub.py, vrun.sh, flobase.py.
+fewbase.py (the same with the unchanged modules, base2/), altgain.py KIND FILE (each alternative once on the stored texts), subt.py / subl (hand forms), side.py, truth1.py, disa.py, firstrows.py, rowkinds.py, leftcen.py, leftsub.py, deadsub.py, vrun.sh, flobase.py.
 Traps: a module inserts its own folder into sys.path (a copied folder silently runs the old modules until the paths inside are changed too); `print` of Python on Windows ends lines with CR LF, a shell loop then gets addresses with a CR.
 
 
 ## 52. Calls: arguments, merged calls, object pointers of expanded members (agent cal; merged into rc (8e66c6c))
-Merged into `rc/` on 2026-12-23. New module `rc/rccall.py` (alternatives), changes in `rc/rclow.py` (defaults `vtail`, `again`), `rc/rcread.py`
-(default `inner`, tests in the flat form, hook for rccall) and `rc/rcsub.py` (CRLF file; early definition). Switches: options `inner=0`,
+Merged into `rc/` on 2026-12-23. New module `rccall` (alternatives), changes in `rclow` (defaults `vtail`, `again`), `rcread`
+(default `inner`, tests in the flat form, hook for rccall) and `rcsub` (CRLF file; early definition). Switches: options `inner=0`,
 `vtail=0`, `again=0`; environment `RC_CALLS=0` (rccall off), `RC_ARITY=0` (argument counts off), `RC_SUBTOP=0` (early definition off).
 Probes: `probes/cal1.cpp`, `cal2.cpp`, `cal3.cpp` (`run/pr.py FILE`).
 
@@ -2869,7 +2871,7 @@ it and nothing is lost. Can go without harm: `differ` writes the same form as an
 
 #### 52.3 Alternatives (the bytes do not decide, or not visibly)
 
-`rccall.py`; kinds in brackets. "First texts": 391 missed functions with at most 12 rows, random out of 8,000 (420 drawn, 29 exact by now).
+`rccall`; kinds in brackets. "First texts": 391 missed functions with at most 12 rows, random out of 8,000 (420 drawn, 29 exact by now).
 - **[join]** equal last statements of both arms stand once behind the if, also when one arm leaves by the same return, and when one of them is
   `x = v` in the arm where v is known to be 0 against `x = 0`; `join 1`: only the last one. Inverse of the tail merges. Probes j1 / j2:
   the same bytes, registers of what stands in front may differ. First texts: offered 4, exact 1 (0x142628580 9 -> 0). End texts: 0x140cb6ee0
@@ -2905,7 +2907,7 @@ it and nothing is lost. Can go without harm: `differ` writes the same form as an
 
 #### 52.4 Measured on the list (47 functions)
 
-**Vocabulary test** (`vocab.py`, start texts far2, against voc1.jsonl; all 47 start at the same distance): leftover lines want + have 769 -> 729,
+**Vocabulary test** (`vocab`, start texts far2, against voc1.jsonl; all 47 start at the same distance): leftover lines want + have 769 -> 729,
 11 functions fewer, 3 one line more (0x14228cc20 and its two twins; the reader itself has 2 rows there, before and after), functions at 0: 0 -> 2
 (0x1422cade0, 0x140db4840); the end texts of the walk 1,677 -> 1,607 rows, exact 0 -> 3 (0x14203d640, 0x140cb6ee0, 0x140e386a0: exact with 2, 2 and 1
 lines left over, so both lists give the same bytes). These are rows of the walk that is led by the true list, not results of the reader: 0x140cb6ee0 is
@@ -2915,7 +2917,7 @@ Biggest gain 0x140803230 33 -> 18 (five `join`). Texts tried 17,089 -> 17,479; 5
 
 **First texts** (47, base against copy, `run/firstof2.py`): 3 change, rows 1,580 -> 1,571, exact 0 -> 2 (0x140db4840, 0x14203d640), 0x14128b670 8 -> 3.
 
-**Whole reader** (`oneall.py`, 25 s, 47 functions, against the stored far2): rows 780 -> 740, exact 0 -> 5. far2 was made by an older state of the
+**Whole reader** (`oneall`, 25 s, 47 functions, against the stored far2): rows 780 -> 740, exact 0 -> 5. far2 was made by an older state of the
 reader, so the 10 functions of the first 32 that differ were run again with the unchanged base of this copy (`run/onebase.py`, `oneof.py`):
 
 | function | far2 | base | now | by |
@@ -2964,12 +2966,12 @@ from `rc/`: the comparison "base against copy" then shows no difference at all. 
 - When exactly `AddrModes` folds the pointer back in front of the allocator (t7 against x7): not read.
 
 
-## 53. Float code (agent flt; NOT merged yet: the rules are in agents/flt (patch.diff); the agent was stopped before its final report)
+## 53. Float code (agent flt, merged on 2026-12-23; the agent was stopped before its final report)
 Routines are given with their address in c2.dll 17.00.61030 (x86_amd64). "Read" = the routine was read; "probe" = a compiled test shows it.
 
 ### 53 F1. The fp mode of a function is a fact of its object file (option: environment RC_FPMODE, 0 = old guess)
 The debug information of the game (`local/game/pdb_1_10_163/Fallout4.pdb`) holds the command line of 3,869 of 4,245 object files
-(S_BUILDINFO -> LF_BUILDINFO, item 4 "command arguments"). `run/modflags.py` -> `data/flt_mods.json`, `run/fpruns.py` maps the code
+(S_BUILDINFO -> LF_BUILDINFO, item 4 "command arguments"). `modflags` -> `data/flt_mods.json`, `fpruns` maps the code
 ranges (section contributions) to the mode -> `data/flt_fpruns.json` (1,083 runs).
 | units | command line | code |
 | --- | --- | --- |
@@ -2982,18 +2984,18 @@ The rule the reader had (`rcbench.flag_sets_of`: "a comis without parity jump = 
   /fp:fast (0x1428edd00);
 - a function with float code but without a compare got the precise set first, though 9 of 10 files are /fp:fast (0x142aef1d0: `sqrtf(c)` is
   inline only under /fp:fast).
-`fpmode(addr)` in rcbench.py now returns fast / precise from the table; "?" (no command line): an equality test without parity jump = fast, else
+`fpmode(addr)` in rcbench now returns fast / precise from the table; "?" (no command line): an equality test without parity jump = fast, else
 precise. `fpset` corrects the flags of a known source as well (a source can match under both modes).
 
 ### 53 F2. Literal or variable is settled by the public symbols
 `__real@xxxxxxxx` / `__real@xxxxxxxxxxxxxxxx` / `__xmm@..` publics name every literal; any other read-only address is an object of the program.
-`run/datasym.py` -> `data/flt_datasym.json` (`lit`, `sym` = name, size, type, `pub`). Of the 690 4-byte addresses 32 are objects
+`datasym` -> `data/flt_datasym.json` (`lit`, `sym` = name, size, type, `pub`). Of the 690 4-byte addresses 32 are objects
 (368 of about 20,370 references): CombatPath::DEFAULT_RADIUS (131), CELL_WIDTH_FLOAT (48), NiQuatTransform::INVALID_SCALE (30) ..
 "The lowest address of a value is the literal" fails for 4 lowest addresses that are objects and 6 later ones that are literals.
 Code of a literal against a variable (probe flt1.cpp, both modes): a literal is a memory operand at every use (never a load of its own that several
 uses share, except a register across a loop), the right operand of a product; a variable is loaded once for two uses, loaded again behind stores and
 calls, and stands on the left of a product when written there.
-Wired: option `flit` (default, "0" = off): `Lift.fload` prints a read-only float at one of these 40 addresses (`run/fvars.py` ->
+Wired: option `flit` (default, "0" = off): `Lift.fload` prints a read-only float at one of these 40 addresses (`fvars` ->
 `data/flt_fvars.json`, 32 of 4 and 8 of 8 bytes) as a memory place (`DAT_x`), not as a literal. A file without symbols (rcpe.EXT) has no such
 table: there the evidence is only the use (a load of its own, shared by two uses inside one block and not hoisted out of a loop).
 `static const float K` read directly is folded to the literal by the front end; extern const float and extern float give the same code.
@@ -3047,7 +3049,7 @@ again, no store that can hit its memory, no effect on the way, not into a loop) 
 1,000 random functions: 45 texts change, exact 2 with / 1 without (0x1404c7810 0 against 7 rows), no more rows anywhere, same 44: scalars and
 members give the same bytes most times. List: 0x140107000 8 -> 0 rows (with fobj).
 
-### 53 F8. Operators of point and vector classes (axis `vec`, module `agents/flt/rc/rcpoint.py`, not merged): the strongest form of this theme
+### 53 F8. Operators of point and vector classes (axis `vec`, module `rcpoint`): the strongest form of this theme
 Why the scalars of the lifted text are wrong: `r = a + b - c` on NiPoint3 runs operator by operator, every operator returns an object, and members of one
 object share a base symbol. GoptSingleUseCopyProp 1010c770 counts definitions and uses at the base symbol (F7), so a member is never put into its reader;
 a scalar of its own always is. Read: the reason. The order of the operators, members and copies below comes from probes (`tbody.py` on 0x14098a4f0,
@@ -3142,9 +3144,9 @@ Tables of one option on functions the rule was built on do not show such faults;
 - NColMdNoFoldBenefit 100cb140: partly read.
 
 
-## 54. Struct and block copies, frame objects, memset (agent agg; NOT merged yet: the rules are in agents/agg (patch.diff); the agent was stopped before its final report)
-Not merged: `agents/agg/rc/`, changed `rclow.py`, `rcread.py`, `rcmem.py`, `rcalt.py`, new `rcagg.py`. Probes `probe/a1.cpp .. a7.cpp`.
-Own scripts in `run/`: aggcen, aggruns, agghid (censuses), aggone / aggdist / aggread / aggvar / aggopt / aggrv / aggmm (tests), ttry (edits of the TRUE source).
+## 54. Struct and block copies, frame objects, memset (agent agg, merged on 2026-12-23; the agent was stopped before its final report)
+Changed `rclow`, `rcread`, `rcmem`, `rcalt`, new `rcagg`. Probes `agents/agg/probe/a1.cpp .. a7.cpp`.
+Own scripts in `agents/agg/run/`: aggcen, aggruns, agghid (censuses), aggone / aggdist / aggread / aggvar / aggopt / aggrv / aggmm (tests), ttry (edits of the TRUE source).
 "read" = the routine was read in local/c2decomp; everything else says how it is known.
 
 ### 54 A. An object on the frame whose address lives on in a register (option `fvol`, "0" = old)

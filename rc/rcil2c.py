@@ -1154,7 +1154,7 @@ class Printer:
             x = L[i]
             if x[0] == "lab":
                 top = self.run(L, i)
-                out.extend(top)
+                out.extend(sorted(top))
                 lp = self.loop(L, i, hi)
                 i += len(top)
                 if lp:

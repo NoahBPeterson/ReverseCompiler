@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>rc</AssemblyName>
+    <RootNamespace></RootNamespace>
+    <TargetFramework>net10.0</TargetFramework>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <!-- `dotnet publish src` puts the program into bin/ next to src/, compiled to native code ahead of time (short runs start faster); `dotnet build src` only checks that it compiles -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <PublishDir>../bin/</PublishDir>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <CheckForOverflowUnderflow>true</CheckForOverflowUnderflow>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollector>false</ServerGarbageCollector>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <!-- processes of seconds or minutes with much code: no measuring step in between, no waiting before often used methods are compiled again (half the time per function in the first 400) -->
+    <TieredPGO>false</TieredPGO>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <NuGetAudit>false</NuGetAudit>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- names as in Python: lower-case types, names in capitals; == of values with an own rule is meant -->
+    <NoWarn>$(NoWarn);CS8981;IDE1006;CS0660;CS0661;CS1591;CS0109;CA1416</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.Runtime.TieredCompilation.CallCountingDelayMs" Value="0" />
+    <Compile Include="base/*.cs;rc/**/*.cs;scripts/*.cs;test/*.cs;*.cs" />
+    <Using Include="Py" Static="true" />
+    <Using Include="System.Int128" Alias="Int" />
+  </ItemGroup>
+</Project>

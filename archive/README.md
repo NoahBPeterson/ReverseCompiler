@@ -1,6 +1,6 @@
 # archive/: finished scripts, kept because notes name them
 
-Nothing here is needed to work with the reader. The paths were adapted, but the scripts were not run again after the move, and many hold one question of one day.
+Nothing here is needed to work with the reader. The paths were adapted, but the scripts were not run again after the move, and many hold one question of one day. They are Python and use the frozen modules in `rc/`.
 
 | Folder | Content |
 |---|---|
@@ -9,4 +9,4 @@ Nothing here is needed to work with the reader. The paths were adapted, but the 
 | `scratch_tools/` | single scripts that the older notes name (`PYTHONPATH=rc` as well) |
 | `census.py`, `exp_unsched.py`, `rcside.py` | first experiments of the older pipeline; the first two need modules that stayed in the old repository |
 
-`python scripts/pr.py archive/agents/cal/probes/cal1.cpp` compiles a probe and prints its code.
+`bin/rc pr archive/agents/cal/probes/cal1.cpp` compiles a probe and prints its code.

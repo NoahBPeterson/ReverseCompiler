@@ -703,6 +703,7 @@ def home(v, M):
 
 # ---- one result variable
 RET = re.compile(r"^return (.*);$")
+IFRET = re.compile(r"^if \((.*)\) return (.*);$")            # the lifter's short form of a way out
 
 
 def returns(n):
@@ -730,7 +731,7 @@ def ends(L, R):
                 if p and p.group(1)[0] == "v" and bare2(x) == p.group(1):
                     out.pop()                                 # v = E; return v;
                     x = p.group(2)
-                return out + ["%s = %s;" % (R, x)]
+                return out + (["%s = %s;" % (R, x)] if x != R else [])
             out.append(n)
             continue
         if not returns(n):
@@ -772,7 +773,7 @@ def without(L, ln):
 
 def values(s):
     """texts of the returned constants, most frequent first, and the number of return statements"""
-    V = [RET.match(x).group(1) for x in s.body if RET.match(x)]
+    V = [m.group(m.lastindex) for x in s.body for m in [RET.match(x) or IFRET.match(x)] if m]
     C = [x for x in V if re.fullmatch(r"(?:\((?:[suf]\d|P)\))*-?[\d.]+\w*", x)]
     return sorted(set(C), key=lambda x: (-C.count(x), C.index(x))), len(V)
 
@@ -799,7 +800,7 @@ def leaving(s, R, d, late):
             if p and p.group(1)[0] == "v" and bare2(x) == p.group(1):
                 out.pop()                                     # v = E; return v;
                 x = p.group(2)
-        if same is None or rcread_bare(x) != same:
+        if (same is None or rcread_bare(x) != same) and x != R:
             out.append("%s = %s;" % (R, x))
         if c or i < len(s.body) - 1:
             out.append("goto %s;" % E)
@@ -831,15 +832,39 @@ def rcread_bare(x):
     return re.sub(r"\((?:[suf]\d|P)\)", "", x).strip("() ")
 
 
-def result(d=None, late=False):
+def spread(s):
+    """`if (c) return X;` on three lines"""
+    if not any(IFRET.match(x) for x in s.body):
+        return s
+    o = s.copy()
+    o.body = [y for x in s.body for m in [IFRET.match(x)] for y in (["if (%s) {" % m.group(1), "return %s;" % m.group(2), "}"] if m else [x])]
+    return o
+
+
+def lastvar(s):
+    """the variable the last return gives back"""
+    m = re.match(r"^return (v\d+(?:\.o)?);$", s.body[-1]) if s.body else None
+    return m and m.group(1)
+
+
+def result(d=None, late=False, own=False):
     """returns on several ways came from one variable that is returned at the end (FgEarlyTailDup copies the return,
-    FgReturnValueMerge); d: its value before anything else, late: set in front of the first test instead of at the top"""
+    FgReturnValueMerge); d: its value before anything else, late: set in front of the first test instead of at the top;
+    own: the variable of the last return takes the values of the others too"""
     def f(s):
         m = re.match(r'^(?:extern "C" )?(\w+) rt_fn\(', s.head[-1])
         if m is None or m.group(1) == "void":
             return None
-        R = s.new()
+        s = spread(s)
+        R = lastvar(s) if own else s.new()
+        if R is None:
+            return None
         t = None if any(re.search(r"\bgoto\b", x) for x in s.body) else ends(tree(s), R)
+        if own:
+            t = t if t is not None else leaving(s, R, None, False)
+            if t and t[-1] != "return %s;" % R:
+                t.append("return %s;" % R)
+            return t and made(s, t, [])
         if t is None:
             t = leaving(s, R, d, late)
             return t and made(s, t, ["    %s %s;" % (m.group(1), R)])
@@ -1824,6 +1849,8 @@ def alternatives(s):
     V, n = values(s)
     if n > 1:
         M.append(("result", "result", result()))
+        if lastvar(s):
+            M.append(("result", "result in " + lastvar(s), result(own=True)))
         for d in V[:3]:
             M.append(("result", "result = " + d, result(d)))
             M.append(("result", "result = %s late" % d, result(d, True)))

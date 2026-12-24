@@ -791,6 +791,7 @@ class Scope:
             raise Fail("statements behind the result")
         w = data[0] if how == "call" else None
         inner = self.rvalue(body, v, s, "%s %s %s %s" % (ctx, self.flat(M[:b]), x, w or ""))
+        self.behind = "\n".join([ctx, self.flat(M[:b]), self.flat(body)])
         dec, e = self.klasse(x, t, how, data)
         self.drop(x)
         pre = self.write([n for n in M[:b] if not isinstance(n, Out)], self.flat(M[b:]))

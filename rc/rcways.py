@@ -462,7 +462,7 @@ def into(V):
             t = A.ends(A.tree(s), V)
             if t is None:
                 return None
-            for x in {x for x in A.lines(t) if re.match(r"^%s = (?:\([suf]\d\)|\()*%s\)*;$" % (re.escape(V), re.escape(V)), x)}:
+            for x in dict.fromkeys(x for x in A.lines(t) if re.match(r"^%s = (?:\([suf]\d\)|\()*%s\)*;$" % (re.escape(V), re.escape(V)), x)):
                 t = A.without(t, x)
             t.append("return %s;" % V)
         o = A.made(s, t)

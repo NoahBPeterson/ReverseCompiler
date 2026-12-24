@@ -22,7 +22,7 @@ import rccmp  # noqa: E402
 import rccoff  # noqa: E402
 
 _EXT = re.compile(r'^extern "C" (?=[^\n]*\b(?:FUN_|DAT_|rt_fn))', re.M)
-_ERR = re.compile(r"^c\.cpp\((\d+)\)\s*: (?:fatal )?error (C\d+): (.*)$", re.M)
+_ERR = re.compile(r"^(?:.*\\)?c\.cpp\((\d+)\)\s*: (?:fatal )?error (C\d+): (.*)$", re.M)
 _G = {}
 
 

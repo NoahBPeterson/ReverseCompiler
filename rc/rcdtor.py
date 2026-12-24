@@ -575,16 +575,20 @@ def text(L):
     return "\n".join(out)
 
 
-_BODY = {}
+_BODY, _OPEN, _LOW = {}, [], [1 << 30]
 
 
 def body(call):
     """the lifted body of the destructor at an address (text), None when it cannot be used"""
     if call in _BODY:
         return _BODY[call]
+    if call in _OPEN:                                          # a destructor that calls itself; what was worked out with this answer is not kept
+        _LOW[0] = min(_LOW[0], _OPEN.index(call))
+        return None
     import rcobj
     import rcread
-    _BODY[call] = None                                         # a destructor that calls itself
+    low, _LOW[0] = _LOW[0], 1 << 30
+    _OPEN.append(call)
     out = None
     try:
         t = rcread.start(call)
@@ -602,7 +606,12 @@ def body(call):
     except Exception as e:                                     # noqa: BLE001 - not liftable: no body
         out = None
         WHY[call] = "%s %s" % (type(e).__name__, str(e)[:80])
-    _BODY[call] = out
+    _OPEN.pop()
+    if _LOW[0] >= len(_OPEN):                                  # it asked for nothing that is still being worked out further up
+        _BODY[call] = out
+        _LOW[0] = low
+    else:
+        _LOW[0] = min(low, _LOW[0])
     return out
 
 

@@ -399,7 +399,8 @@ def seed_live(L):
     import rcsig
     for a, q in rcpe.EXT.protos.items():
         ks = [k for k, _t in rcsig.from_pdb({"params": [p for p in q["params"] if p != "void"], "hidden": q["hidden"]}, q["cls"] is not None and not q["static"])]
-        L[a] = ({(rcfn.ARG_G if k == "r" else rcfn.ARG_X)[i] for i, k in enumerate(ks[:4])}, max(0, len(ks) - 4), True)
+        for d in range(3):
+            L[a, d] = ({(rcfn.ARG_G if k == "r" else rcfn.ARG_X)[i] for i, k in enumerate(ks[:4])}, max(0, len(ks) - 4), True)
 
 
 # ---------------------------------------------------------------------------------------------------- the test set

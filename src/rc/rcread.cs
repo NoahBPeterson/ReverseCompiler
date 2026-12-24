@@ -1,0 +1,1725 @@
+using Cost = (long rows, long shape, long skel);
+using Low = (long r, Dict<string, string> q, Lst<string>? f, string t);
+
+/// <summary>rcread: the reader built from the stages: bytes -> lifted list (rclow) -> optimizer undone (rcun) -> C++ (rcil2c), then
+/// the choices the bytes leave open, each tried on the real compiler, many at a time (rcbatch).
+///
+/// Every kind of alternative stands for one compiler routine that throws the information away:
+///   inline   a value with a name of its own, or the expression written again      GoptOptimizeBlock (value sharing)
+///   formal   a parameter that is assigned, or a local that starts with it          BuildArgMap, copy merging in Peeps
+///   order    the order of independent statements                                   Schedule (ready list, priorities)
+///   scope    the block a frame object is declared in                               ItfRemoveScopes, StackPack
+///   decl     the order of frame objects                                            StackPack (element list)
+///   float    a 4-byte constant stored as an integer or as a float                  LoFinalLower (both are mov [m], imm)
+///   base     an address kept in a variable of its own                              address folding in Lower
+/// The lifter's own open points (rclow.axes: exits, return kind, tail calls, arguments of unknown calls, ...) come first.
+///
+///     rc rcread show ADDR            best text and rows
+///     rc rcread rt SAMPLE.. tag=x    -> runs/low/&lt;tag>.jsonl and a summary</summary>
+public static partial class rcread {
+    public static readonly Rx VAR = re.compile(@"\b[av]\d+\b");
+    public static readonly Rx DEF = re.compile(@"^(?:auto )?(v\d+|a\d+) = (.*);$");
+    public static readonly Rx MEM = re.compile(@"\*\((?:volatile )?([suf]\d)\*\)(?:\(\(s8\)([av]\d+) \+ (-?\d+)i64\)|\(s8\)([av]\d+))");
+    public static readonly Rx CALL = rcmem.CALLS;
+    public static readonly Dict<string, long> SIZE = new([("s1", 1), ("u1", 1), ("s2", 2), ("u2", 2), ("s4", 4), ("u4", 4), ("f4", 4), ("s8", 8), ("u8", 8), ("f8", 8), ("P", 8), ("PR", 8), ("PC", 8), ("long", 4), ("int", 4)]);
+
+    public static readonly Rx TOK = re.compile(@"\s*(->|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^~!<>?:=.,()\[\]]|[A-Za-z_]\w*|\d+\.?\d*(?:[eE][-+]?\d+)?\w*)");
+    public static readonly Rx TYPE = re.compile(@"^(?:[suf]\d|P|PC|void|char|short|int|long|unsigned|signed|float|double|const|volatile|struct|__int64|__m128\w?|" +
+        @"VC\d+|[UBS]_?\w*\d+\w*)$");
+    public static readonly Dict<string, long> PREC = new([("*", 10), ("/", 10), ("%", 10), ("+", 9), ("-", 9), ("<<", 8), (">>", 8), ("<", 7), (">", 7), ("<=", 7), (">=", 7), ("==", 6), ("!=", 6),
+        ("&", 5), ("^", 4), ("|", 3), ("&&", 2), ("||", 1)]);
+
+    /// <summary>parts of an expression: [(kind, start, end, parent kind)], kind: bin, cmp, load, call, cast, var, num, addr, un, sel</summary>
+    // rcread.py:54
+    public static Lst<(string kind, long a, long b, string? up)> nodes(string e) {
+        var T = new Lst<(string t, long a, long b)>(); long i = 0;
+        while (i < e.Length) {
+            var m = TOK.match(e, i);
+            if (m is null) {
+                if (on(e.Cut(i).Strip())) throw new ValueError(e.Cut(i, i + 20));
+                break;
+            }
+            T.Add((m.g(1), m.start(1), m.end(1)));
+            i = m.end();
+        }
+        var @out = new Lst<(string kind, long a, long b, string? up)>(); long k = 0;
+
+        string peek(long n = 0) => k + n < T.Count ? T[k + n].t : "";
+
+        long add(string kind, long a, long b, params ReadOnlySpan<long> ch) {
+            @out.Add((kind, a, b, null));
+            foreach (long c in ch) if (@out[c].up is null) @out[c] = (@out[c].kind, @out[c].a, @out[c].b, kind);
+            return @out.Count - 1;
+        }
+
+        long unary() {
+            var (t, a, b) = T[k]; long c;
+            if (t is "*" or "&" or "-" or "~" or "!") {
+                k++;
+                c = unary();
+                return add(t == "*" ? "load" : t == "&" ? "addr" : "un", a, @out[c].b, c);
+            }
+            if (t == "(" && TYPE.Is(peek(1))) {
+                long j = k + 1;
+                while (j < T.Count && (TYPE.Is(T[j].t) || T[j].t == "*")) j++;
+                if (j < T.Count && T[j].t == ")") {
+                    k = j + 1;
+                    c = unary();
+                    return add("cast", a, @out[c].b, c);
+                }
+            }
+            long z;
+            if (t == "(") {
+                k++;
+                c = expr(0);
+                assert(peek() == ")", e);
+                z = T[k].b;
+                k++;
+                c = add("par", a, z, c);
+            }
+            else {
+                k++;
+                c = add(char.IsDigit(t[0]) ? "num" : "var", a, b);
+            }
+            while (peek() is "(" or "->" or "." or "[") {
+                string q = peek();
+                if (q == "(") {
+                    k++;
+                    Lst<long> ch = [c];
+                    while (peek() != ")") {
+                        ch.Add(expr(0));
+                        if (peek() == ",") k++;
+                    }
+                    z = T[k].b;
+                    k++;
+                    c = add("call", a, z, ch.ToArray());
+                }
+                else if (q == "[") {
+                    k++;
+                    long d = expr(0);
+                    z = T[k].b;
+                    k++;
+                    c = add("load", a, z, c, d);
+                }
+                else {
+                    z = T[k + 1].b;
+                    k += 2;
+                    c = add("member", a, z, c);
+                }
+            }
+            return c;
+        }
+
+        long expr(long lo) {
+            long c = unary();
+            while (k < T.Count) {
+                string t = T[k].t;
+                if (t == "?" && lo <= 0) {
+                    k++;
+                    long x = expr(0);
+                    assert(peek() == ":", e);
+                    k++;
+                    long y = expr(0);
+                    c = add("sel", @out[c].a, @out[y].b, c, x, y);
+                    continue;
+                }
+                if (!PREC.TryGet(t, out long q) || q < lo) break;
+                k++;
+                long d = expr(q + 1);
+                c = add(t is "&&" or "||" ? "logic" : 6 <= q && q <= 7 ? "cmp" : "bin", @out[c].a, @out[d].b, c, d);
+            }
+            return c;
+        }
+        expr(0);
+        if (k != T.Count) throw new ValueError("rest " + e.Cut(T[k].a).Cut(0, 30));
+        return @out;
+    }
+    /// <summary>`except (ValueError, AssertionError, IndexError)` around nodes()</summary>
+    static bool unread(Exception x) => isValue(x) || x is AssertionError || isIndex(x);
+
+    static readonly Rx SPDEF = re.compile(@"^((?:auto )?[av]\d+ = )(.*);$"), SPIF = re.compile(@"^(\} else )?(if \()(.*)(\) \{|\) goto \w+;|\) \{\} else goto \w+;)$"), SPDO = re.compile(@"^(\} while \()(.*)\);$"),
+        SPRET = re.compile(@"^(return )(.*);$");
+    /// <summary>(first column, expressions of a statement line that are computed before its effect)</summary>
+    // rcread.py:152
+    public static Lst<(long, string, string)> spans(string ln) {
+        var m = SPDEF.match(ln);
+        if (m is not null) return [(m.start(2), m.g(2), "def")];
+        m = SPIF.match(ln);
+        if (m is not null && !on(m[1])) return [(m.start(3), m.g(3), "if")];
+        m = SPDO.match(ln);
+        if (m is not null) return [(m.start(2), m.g(2), "if")];
+        m = SPRET.match(ln);
+        if (m is not null) return [(m.start(2), m.g(2), "use")];
+        if (!simple(ln)) return [];
+        long d = 0;
+        for (int i = 0; i < ln.Length; i++) {                 // a store: destination = value
+            char c = ln[i];
+            d += c is '(' or '[' ? 1 : c is ')' or ']' ? -1 : 0;
+            if (c == '=' && d == 0 && ln.At(i - 1) == ' ' && ln.At(i + 1) == ' ') return [(0, ln.Cut(null, i - 1), "dst"), (i + 2, ln.Cut(i + 2, -1), "use")];
+        }
+        return [(0, ln.Cut(null, -1), "eff")];
+    }
+
+    static readonly Rx WCAST = re.compile(@"\((\w+)( \*|\*)?\)"), WLOAD = re.compile(@"\*\((?:volatile )?(\w+)\*\)"), WVAR = re.compile(@"[av]\d+\b");
+    /// <summary>size of the value of an expression as far as its first token tells; 0 = not known</summary>
+    // rcread.py:179
+    public static long width(Src s, string e) {
+        e = e.Strip();
+        M? m;
+        while (e.StartsWith('(')) {
+            m = WCAST.match(e);
+            if (m is not null && SIZE.Has(m.g(1))) return on(m[2]) ? 8 : SIZE[m.g(1)];
+            e = e.Cut(1).Strip();
+        }
+        m = WLOAD.match(e);
+        if (m is not null) return SIZE.Get(m.g(1), 0);
+        m = WVAR.match(e);
+        if (m is null) return 0;
+        string? T = s.type(m.g()).Item1;
+        if (!on(T)) T = s.formals().Get(m.g());
+        return T is null ? 0 : SIZE.Get(T, 0);
+    }
+
+    static readonly Rx PCAST = re.compile(@"\((\w+)\)"), PSMALL = re.compile(@" (?:[-+*&|^]|<<|>>) "), PADDR = re.compile(@"\*\)$");
+    /// <summary>places where a value inside a statement could have had a variable of its own: [(line, start, end, kind)];
+    /// conv: also conversions that change the size (`cast`) and compares used as values (`cmp`)</summary>
+    // rcread.py:194
+    public static Lst<(long, long, long, string)> parts_of(Src s, bool conv = false) {
+        var @out = new Lst<(long, long, long, string)>();
+        foreach (var (i, ln) in enumerate(s.body))
+            foreach (var (col, e, how) in spans(ln)) {
+                Lst<(string kind, long a, long b, string? up)> L;
+                try { L = nodes(e); } catch (Exception x) when (unread(x)) { continue; }
+                long top = L.Count - 1;
+                foreach (var (n, (kind, a, b, up)) in enumerate(L)) {
+                    string k = kind;
+                    if (conv && k == "cast") {
+                        var m = PCAST.match(e.Cut(a, b));
+                        long z = m is null ? 0 : SIZE.Get(m.g(1), 0);
+                        if (z == 0 || n == top || up == "cast") continue;
+                        string rest = e.Cut(a + m!.end(), b);
+                        bool small = z is 1 or 2 && PSMALL.Has(rest);
+                        long w = width(s, rest);
+                        if ((w == 0 || w == z) && !small) continue;                 // an operation on 1 or 2 bytes is an int in C++: its cast is the value
+                    }
+                    else if (conv && k == "cmp") {
+                        if (how == "if" && up is null or "par" or "un" && (n == top || e.Contains("&&") || e.Contains("||") || up == "un") || n == top) continue;
+                    }
+                    else if (k is not ("bin" or "load" or "call") || n == top && how is "def" or "dst" or "eff") continue;
+                    if (k == "bin" && up == "par" && PADDR.Has(e.Cut(null, a - 1))) {
+                        if (!conv) continue;                                        // the address of an access: `base`
+                        k = "at";
+                    }
+                    string t = e.Cut(a, b);
+                    if (t.CountOf("(") != t.CountOf(")")) continue;
+                    @out.Add((i, col + a, col + b, k));
+                }
+            }
+        return @out;
+    }
+
+    /// <summary>a printed function: lines in front of the body, declarations {name: line}, body lines</summary>
+    // rcread.py:227
+    public partial class Src {
+        public Lst<string> head = [], decl = [], body = [], log = [];
+        static readonly Rx LOCAL = re.compile(@"^    [^=(]*\b[av]\d+(\[[^\]]*\])?;$"), PARAM = re.compile(@"\s*(.*?)\s*\b(a\d+)$"), NUMBER = re.compile(@"\bv(\d+)\b");
+
+        // rcread.py:229
+        public Src(string? text = null) {
+            if (text is null) return;
+            var L = text.SplitBy("\n");
+            long i = next(range(L.Count).Where(k => (L[k].Contains(" rt_fn(") || L[k].Contains("::rt_fn(")) && !L[k].EndsWith(';')));
+            head = L.Cut(null, i + 1);
+            long j = i + 2;
+            while (j < L.Count && LOCAL.Is(L[j]) && !L[j].Strip().StartsWith("return")) {
+                decl.Add(L[j].Strip());
+                j++;
+            }
+            long e = max(range(L.Count).Where(n => L[n] == "}"));
+            body = new(L.Cut(j, e).Select(ln => ln.Strip()).Where(ln => ln != ""));
+        }
+        // rcread.py:243
+        public Src copy() => new() { head = head, decl = decl.Copy(), body = body.Copy(), log = log.Copy() };
+        // rcread.py:248
+        public string text() {
+            var b = new System.Text.StringBuilder();
+            foreach (string x in head) b.Append(x).Append('\n');
+            b.Append("{\n");
+            foreach (string x in decl) b.Append("    ").Append(x).Append('\n');
+            foreach (string x in body) b.Append("    ").Append(x).Append('\n');
+            return b.Append("}\n").ToString();
+        }
+        // rcread.py:251
+        public (string?, bool) type(string v) {
+            var rx = re.compile($@"^(.*?)\s*\b({v})(\[[^\]]*\])?;$");
+            foreach (string d in decl) {
+                var m = rx.match(d);
+                if (m is not null) return (m.g(1).Strip() is var t && t == "PR" ? "P" : t, on(m[3]));
+            }
+            return (null, false);
+        }
+        // rcread.py:258
+        public Dict<string, string> formals() {
+            string s = head[-1L];
+            var r = new Dict<string, string>();
+            foreach (string p in s.Cut(s.Index("rt_fn(") + 6, s.RIndex(")")).SplitBy(",")) {
+                var m = PARAM.match(p);
+                if (m is not null) r[m.g(2)] = m.g(1) == "PR" ? "P" : m.g(1);
+            }
+            return r;
+        }
+        // rcread.py:267
+        public string @new() => "v" + str(maxOr((decl + body).SelectMany(x => NUMBER.finditer(x)).Select(m => int64(m.g(1))), 0) + 1);
+    }
+
+    static readonly Rx FLOWS = re.compile(@"^(return|goto|break|continue|L\d+:|\}|\{|do\b|for\b|while\b|if\b|switch|case|default)");
+    /// <summary>a statement that stays inside its block</summary>
+    // rcread.py:272
+    public static bool simple(string ln) => ln.EndsWith(';') && !FLOWS.Is(ln);
+    // rcread.py:277
+    public static bool pure(string e) => !CALL.Has(e) && !e.Contains("volatile");
+
+    static readonly Rx ACCANY = re.compile(@"\*\((?:volatile )?\w+\*\)|\bDAT_"), ACCDST = re.compile(@"^\*\(");
+    /// <summary>memory places a statement touches: [(write, base, offset, size)], None in it = unknown place</summary>
+    // rcread.py:281
+    public static Lst<(bool w, string? v, long o, long n)> access(string ln) {
+        var @out = new Lst<(bool, string?, long, long)>();
+        var m0 = MEM.match(ln);
+        foreach (var m in MEM.finditer(ln))
+            @out.Add((m0 is not null && m.start() == 0 && ln.Contains(" = "), on(m[2]) ? m[2] : m[4], on(m[3]) ? int64(m.g(3)) : 0, SIZE.Get(m.g(1), 8)));
+        string rest = MEM.sub("", ln);
+        string lhs = rest.Contains(" = ") ? rest.SplitBy(" = ")[0] : "";
+        bool dst = ACCDST.Is(ln) && m0 is null;
+        if (ACCANY.Has(rest) || dst) @out.Add((dst || lhs.Contains("DAT_"), null, 0, 0));
+        return @out;
+    }
+    /// <summary>does a statement write to memory</summary>
+    static bool writes(string ln) => any(access(ln), a => a.w);
+
+    /// <summary>would every use of v get the same value if its expression stood there (the compiler's own kill rules)</summary>
+    // rcread.py:295
+    public static bool steady(Src s, string ln, string v, string e) {
+        var fl = new rcalt.Flow(rcalt.parse(s.body));
+        var d = range(fl.text.Count).Where(k => fl.text[k] == ln).ToLst();
+        return d.Count == 1 && rcalt.lasting(fl, d[0], v, e, rcmem.of(s));
+    }
+
+    /// <summary>lines that assign v as a whole</summary>
+    static Lst<long> defs(Lst<string> B, string v) => new(range(B.Count).Where(i => DEF.match(B[i]) is M m && m[1] == v));
+    static Rx word(string v) => re.compile($@"\b{v}\b");
+    /// <summary>`v\b` that is no member of something else</summary>
+    static Rx free(string v) => re.compile($@"(?<![\w.&]){v}\b");
+    /// <summary>the end of the declaration of v (also of an array)</summary>
+    static Rx declared(string v) => re.compile($@"\b{v}(\[[^\]]*\])?;$");
+
+    // ---- alternatives: name -> function(Src) -> Src or None
+    // rcread.py:303
+    public static Alt inline(string v, bool near = false) => s => {
+        var D = defs(s.body, v);
+        var (T, arr) = s.type(v);
+        if (D.Count != 1 || T is null || arr || !SIZE.Has(T)) return null;
+        long i = D[0];
+        string e = DEF.match(s.body[i])!.g(2);
+        var rx = word(v);
+        var U = range(s.body.Count).Where(j => j != i && rx.Has(s.body[j])).ToLst();
+        if (!pure(e) || U.Count == 0 || any(U, j => s.body[j].Contains("&" + v)) || min(U) < i) return null;
+        if (!near && !steady(s, s.body[i], v, e)) return null;
+        var o = s.copy();
+        string rep = $"(({T})({e}))";
+        long lim = s.body.Count;
+        if (near) {
+            lim = next(range(i + 1, s.body.Count).Where(j => CALL.Has(s.body[j]) || writes(s.body[j])), s.body.Count);
+            if (!any(U, j => j <= lim) || all(U, j => j <= lim)) return null;
+        }
+        foreach (long j in U) if (j <= lim) o.body[j] = rx.sub(_ => rep, o.body[j]);
+        if (!near) {
+            o.body.Del(i);
+            o.decl = new(o.decl.Where(d => !rx.Has(d)));
+        }
+        return o;
+    };
+
+    static readonly Rx LOADED = re.compile(@"\*\(|\.\w");
+    /// <summary>v is filled from the same place again behind every store that may change it: the source read the place itself each
+    /// time, GoptOptimizeBlock shared the readings in between</summary>
+    // rcread.py:335
+    public static Alt inlinesame(string v) => s => {
+        var D = defs(s.body, v);
+        var (T, arr) = s.type(v);
+        var E = new Set<string>(D.Select(i => DEF.match(s.body[i])!.g(2)));
+        if (D.Count < 2 || E.Count != 1 || T is null || arr || !SIZE.Has(T)) return null;
+        string e = E.Pop();
+        var rx = word(v);
+        var U = range(s.body.Count).Where(j => !D.Contains(j) && rx.Has(s.body[j])).ToLst();
+        if (!pure(e) || rx.Has(e) || !LOADED.Has(e) || U.Count == 0 || any(U, j => s.body[j].Contains("&" + v))) return null;
+        var o = s.copy();
+        string rep = $"(({T})({e}))";
+        foreach (long j in U) o.body[j] = rx.sub(_ => rep, o.body[j]);
+        o.body = new(o.body.Where((_, i) => !D.Contains(i)));
+        o.decl = new(o.decl.Where(d => !rx.Has(d)));
+        return o;
+    };
+
+    /// <summary>every value that is only a repeated expression written out (as far as each one allows it)</summary>
+    // rcread.py:359
+    public static Src? inlined(Src s) {
+        var (o, n) = (s, 0L);
+        foreach (long _ in range(4)) {
+            long k = n;
+            foreach (string v in once(o.body.Select(ln => DEF.match(ln)).Where(m => m is not null && m.g(1)[0] == 'v').Select(m => m!.g(1)))) {
+                var q = inline(v)(o) ?? inlinesame(v)(o);
+                if (q is not null) (o, n) = (q, n + 1);
+            }
+            if (n == k) break;
+        }
+        return n != 0 ? o : null;
+    }
+
+    static readonly Rx FRONT = re.compile(@"^(\} else|\}|while|L\d+)");
+    /// <summary>the expression x, written several times, gets a variable at its first place, up to the next change of it</summary>
+    // rcread.py:373
+    public static Alt shared(string x) => s => {
+        var at = range(s.body.Count).Where(k => s.body[k].Contains(x)).ToLst();
+        if (at.Count < 2) return null;
+        long i = at[0];
+        var (o, v) = (s.copy(), s.@new());
+        long n = 0;
+        foreach (long j in range(i, s.body.Count)) {
+            string ln = s.body[j];
+            if (ln.Contains(x)) {
+                bool w = ln.StartsWith(x + " = ");
+                o.body[j] = w ? x + ln.Cut(x.Length).Replace(x, v) : ln.Replace(x, v);
+                n += ln.CountOf(x) - (w ? 1 : 0);
+                if (w) break;
+            }
+            if (j > i && (CALL.Has(ln) || simple(ln) && writes(ln))) break;
+        }
+        while (i > 0 && FRONT.Is(s.body[i])) i--;
+        if (n < 2) return null;
+        o.body.Insert(i, $"auto {v} = {x};");
+        return o;
+    };
+
+    // rcread.py:401
+    public static Alt formal(string a) => s => {
+        string? T = s.formals().Get(a);
+        if (T is null || !any(s.body, ln => ln.StartsWith(a + " = "))) return null;
+        var o = s.copy();
+        string v = o.@new();
+        var rx = word(a);
+        o.body = new(o.body.Select(ln => rx.sub(v, ln)));
+        o.body.Insert(0L, $"{v} = {a};");
+        o.decl.Add($"{T} {v};");
+        return o;
+    };
+
+    /// <summary>straight stretches of simple statements: [(first, end)]</summary>
+    // rcread.py:416
+    public static Lst<(long a, long b)> runs(Src s) {
+        var @out = new Lst<(long, long)>(); long i = 0;
+        while (i < s.body.Count) {
+            if (!simple(s.body[i])) { i++; continue; }
+            long j = i;
+            while (j < s.body.Count && simple(s.body[j])) j++;
+            if (j - i > 1) @out.Add((i, j));
+            i = j;
+        }
+        return @out;
+    }
+
+    /// <summary>positions of the lines with this text</summary>
+    static Lst<long> places(Lst<string> B, string ln) => new(range(B.Count).Where(i => B[i] == ln));
+
+    /// <summary>the n-th line with this text moves by d lines inside its stretch</summary>
+    // rcread.py:432
+    public static Alt order(string ln, long d, long n) => s => {
+        var at = places(s.body, ln);
+        if (at.Count <= n) return null;
+        long i = at[n];
+        var r = next(runs(s).Where(q => q.a <= i && i < q.b).Select(q => ((long a, long b)?)q), null);
+        if (r is not { } R || !(R.a <= i + d && i + d < R.b)) return null;
+        var o = s.copy();
+        long step = d > 0 ? 1 : -1;
+        var ctx = rcmem.of(s);
+        foreach (long _ in range(abs(d))) {
+            if (rcmem.clash(o.body[i], o.body[i + step], ctx)) return null;
+            (o.body[i], o.body[i + step]) = (o.body[i + step], o.body[i]);
+            i += step;
+        }
+        return o;
+    };
+
+    // rcread.py:454
+    public static bool opens(string ln) => ln.EndsWith('{');
+
+    /// <summary>(index of the line that opens the innermost block holding all lines of use) or -1</summary>
+    // rcread.py:458
+    public static long block(Src s, Set<long> use) {
+        var st = new Lst<long>(); Lst<long>? best = null;
+        foreach (var (i, ln) in enumerate(s.body)) {
+            if (ln.StartsWith('}') && st.Count > 0) st.Pop();
+            if (use.Has(i)) best = best is null ? st.Copy() : new(zip(best, st).Where(q => q.a == q.b).Select(q => q.a));
+            if (opens(ln)) st.Add(i);
+        }
+        return on(best) ? best![-1L] : -1;
+    }
+
+    /// <summary>(first, last line) of the block line k opens; -1: the whole body</summary>
+    // rcread.py:472
+    public static (long a, long b) span(Src s, long k) {
+        if (k < 0) return (-1, s.body.Count);
+        long n = 0;
+        foreach (long i in range(k, s.body.Count)) {
+            bool q = opens(s.body[i]);
+            n += q ? 1 : 0;
+            if (i > k && s.body[i].StartsWith('}')) {
+                n--;
+                if (n == (q ? 1 : 0)) return (k, i);
+            }
+        }
+        return (k, s.body.Count);
+    }
+
+    static readonly Rx SETS = re.compile("[=(]");
+    /// <summary>declarations of V go into the innermost block that holds their uses. Objects of similar size whose scopes do not
+    /// meet share one place in the frame (ColorStackElements): two that have places of their own live side by side</summary>
+    // rcread.py:486
+    public static Alt scope(Lst<string> V) => s => {
+        var o = s.copy();
+        var ins = new Lst<(long k, string d)>();
+        var F = frame(s); var use = new Dict<string, Set<long>>(); var at = new Dict<string, long>();
+        Set<long> uses(string v) { var rx = word(v); return new(range(s.body.Count).Where(i => rx.Has(s.body[i]))); }
+        foreach (string v in F) {
+            use[v] = uses(v);
+            var dx = declared(v);
+            long? j = next(sorted(use[v]).Where(i => dx.Has(s.body[i]) && !SETS.Has(s.body[i])).Select(i => (long?)i), null);
+            at[v] = j is long k ? block(s, [k]) : -1;
+        }
+        foreach (string v in V) {
+            if (!use.Has(v)) use[v] = uses(v);
+            at[v] = block(s, use[v]);
+        }
+        foreach (long _ in range(8)) {
+            bool hit = false;
+            foreach (string v in V)
+                foreach (string w in F) {
+                    if (w == v || !F.Has(v) || F[w].o == F[v].o || use[w].Count == 0 || use[v].Count == 0) continue;
+                    var (a, b) = (span(s, at[v]), span(s, at[w]));
+                    var (lo, hi) = (min(F[v].n, F[w].n), max(F[v].n, F[w].n));
+                    if ((a.b <= b.a || b.b <= a.a) && hi <= 2 * lo) {
+                        at[v] = block(s, use[v] | use[w] | new Set<long> { max(a.a, 0), max(b.a, 0) });
+                        if (V.Contains(w)) at[w] = at[v];
+                        hit = true;
+                    }
+                }
+            if (!hit) break;
+        }
+        foreach (string v in V) {
+            var dx = declared(v);
+            string? d = next(o.decl.Where(x => dx.Has(x)).Select(x => (string?)x), null);
+            long k = on(d) ? at[v] : -1;
+            if (k < 0) continue;
+            ins.Add((k, d!));
+            o.decl.Remove(d!);
+        }
+        if (ins.Count == 0) return null;
+        foreach (var (k, d) in sorted(ins, x => -x.k)) o.body.Insert(k + 1, d);
+        return o;
+    };
+
+    /// <summary>text of the float with these bits when it looks like a number somebody wrote</summary>
+    // rcread.py:530
+    public static string? nice(long c) {
+        double f = I32(c).F32(0);
+        if (double.IsNaN(f) || !(1e-6 < Math.Abs(f) && Math.Abs(f) < 1e8)) return null;
+        string t = F("%.6g", f);
+        if (bitsF(float64(t)) != (c & 0xffffffff) || t.LStrip("-").Replace(".", "").Strip("0").Length > 6) return null;
+        return (t.Contains('.') || t.Contains('e') ? t : t + ".0") + "f";
+    }
+
+    public static readonly Rx CST = re.compile(@"^\*\(s4\*\)(.*) = (?:\(s4\))?(-?\d+);$");
+
+    // rcread.py:544
+    public static Alt floats(bool zero, string? only = null) => s => {
+        var (o, n) = (s.copy(), 0L);
+        foreach (long i in range(o.body.Count)) {
+            string ln = o.body[i];
+            var m = CST.match(ln);
+            if (m is null || only is not null && ln != only) continue;
+            long c = int64(m.g(2));
+            string? t = c == 0 && zero ? "0.0f" : c != 0 ? nice(c) : null;
+            if (on(t)) {
+                o.body[i] = $"*(f4*){m.g(1)} = {t};";
+                n++;
+            }
+        }
+        return n != 0 ? o : null;
+    };
+
+    /// <summary>accesses of v at offsets c &lt;= x &lt; c + n go through a variable that holds v + c, made before the first of them</summary>
+    // rcread.py:560
+    public static Alt based(string v, long c, long n) => s => {
+        var rx = re.compile($@"\(\(s8\){v} \+ (\d+)i64\)");
+        bool inside(long x) => c <= x && x < c + n;
+        var hit = range(s.body.Count).Where(k => rx.finditer(s.body[k]).Any(m => inside(int64(m.g(1))))).ToLst();
+        if (hit.Count < 2 || v.StartsWith('v') && count(s.body, ln => ln.StartsWith(v + " = ")) != 1 || v.StartsWith('a') && any(s.body, ln => ln.StartsWith(v + " = "))) return null;
+        long i = hit[0];
+        long b = block(s, new(hit));
+        if (b >= 0 && b > i) return null;
+        long st = 0;
+        for (long j = i - 1; j > b; j--) {                    // the definition must reach every use: same block or outside
+            if (s.body[j].StartsWith('}')) st++;
+            if (opens(s.body[j])) st--;
+            if (st < 0) (i, st) = (j, 0);
+        }
+        while (i > 0 && !(simple(s.body[i - 1]) || opens(s.body[i - 1]))) i--;
+        var o = s.copy();
+        string w = o.@new();
+        string rep(M m) {
+            long x = int64(m.g(1));
+            return !inside(x) ? m.g() : x > c ? $"((s8){w} + {x - c}i64)" : $"((s8){w})";
+        }
+        o.body = new(o.body.Select(ln => rx.sub(rep, ln)));
+        o.body.Insert(i, $"{w} = (P)((s8){v} + {c}i64);");
+        o.decl.Add($"P {w};");
+        return o;
+    };
+
+    public static readonly Rx STORE = re.compile(@"^(\*?\(.*|DAT_\w+|v\d+\..*) = (?:\([sufP]\w?\))*(v\d+);$");
+
+    /// <summary>behind `M = v` the variable v is read from M again (load reuse of GoptOptimizeBlock the other way round)</summary>
+    // rcread.py:600
+    public static Alt reload(string ln, long n) {
+        var q = STORE.match(ln)!;
+        var (M, v) = (q.g(1), q.g(2));
+        return s => {
+            var at = places(s.body, ln);
+            var (T, arr) = s.type(v);
+            if (at.Count <= n || T is null || arr) return null;
+            var (i, o, rx, hit) = (at[n], s.copy(), word(v), 0L);
+            var ctx = rcmem.of(s);
+            foreach (long j in range(i + 1, s.body.Count)) {
+                string x = s.body[j];
+                var d = DEF.match(x);
+                if (d is not null && d.g(1) == v) {
+                    if (rx.Has(d.g(2))) return null;
+                    break;
+                }
+                if (rx.Has(x)) {
+                    o.body[j] = rx.sub(_ => $"(({T}){M})", x);
+                    hit++;
+                }
+                if (CALL.Has(x) && !x.StartsWith('}') || simple(x) && rcmem.clash(x, ln, ctx) && d is null) break;
+            }
+            if (hit == 0) return null;
+            if (i != 0 && DEF.match(o.body[i - 1]) is M p && p.g(1) == v && count(o.body, x => rx.Has(x)) == 2) {
+                o.body[i] = $"{M} = {p.g(2)};";
+                o.body.Del(i - 1);
+                o.decl = new(o.decl.Where(x => !rx.Has(x)));
+            }
+            return o;
+        };
+    }
+
+    /// <summary>line that closes the block opened in line i</summary>
+    // rcread.py:635
+    public static long? closing(Lst<string> B, long i) {
+        long d = 0;
+        foreach (long j in range(i, B.Count)) {
+            if (j > i && B[j].StartsWith('}')) {
+                d--;
+                if (d == 0) return j;
+            }
+            if (opens(B[j])) d++;
+        }
+        return null;
+    }
+
+    static readonly Rx WHILE = re.compile(@"^\} while \((.*)\);$"), IFOPEN = re.compile(@"^if \((.*)\) \{$");
+    /// <summary>if (C) { .. do { B } while (D); } is a loop whose test LgZtripTest1 copied in front of it</summary>
+    // rcread.py:648
+    public static Alt pretest(string ln, long n, string how) => s => {
+        var at = places(s.body, ln);
+        if (at.Count <= n) return null;
+        var (B, i) = (s.body, at[n]);
+        long? e0 = closing(B, i);
+        long? d0 = next(range(i + 1, e0 ?? 0).Where(j => !simple(B[j])).Select(j => (long?)j), null);
+        if (e0 is not long e || d0 is not long d || B[d] != "do {" || B[e] != "}") return null;
+        long w = closing(B, d) ?? throw new TypeError("list indices must be integers or slices, not NoneType");
+        var m = WHILE.match(B[w]);
+        if (w != e - 1 || m is null) return null;
+        var (pre, loop, o) = (B.Cut(i + 1, d), B.Cut(d + 1, w), s.copy());
+        string cond = how == "own" ? m.g(1) : IFOPEN.match(ln)!.g(1);
+        Lst<string> head = [$"while ({cond}) {{"], end = ["}"];
+        o.body.SetCut(i, e + 1, how == "in" ? head + pre + loop + end : pre + head + loop + end);
+        return o;
+    };
+
+    /// <summary>{variable: (frame offset, size)} of the objects that live in the frame</summary>
+    // rcread.py:673
+    public static Dict<string, (long o, long n)> frame(Src s) {
+        foreach (string x in s.head)
+            if (x.StartsWith("// frame ")) return dict(x.Cut(9).Words().Select(y => y.SplitBy(":")).Select(y => (y[0], (int64(y[1]), int64(y[2])))));
+        return new();
+    }
+
+    /// <summary>the declaration line that ends with `v;`</summary>
+    static string? declaration(Src s, string v) { var rx = re.compile($@"\b{v};$"); return next(s.decl.Where(d => rx.Has(d)).Select(d => (string?)d), null); }
+
+    /// <summary>v is a larger object than its uses show (StackPack sorts by size)</summary>
+    // rcread.py:681
+    public static Alt grown(string v, long n) => s => {
+        string? d = declaration(s, v);
+        var fr = frame(s);
+        if (d is null || !fr.Has(v) || n <= fr[v].n) return null;
+        var o = s.copy();
+        o.decl[o.decl.Index(d)] = $"struct {{ {d.Cut(null, -v.Length - 1).Strip()} o; char x[{n - fr[v].n}]; }} {v};";
+        var rx = word(v);
+        o.body = new(o.body.Select(x => rx.sub(v + ".o", x)));
+        return o;
+    };
+
+    /// <summary>v is only passed by address: its size is open</summary>
+    // rcread.py:695
+    public static Alt sized(string v, long n) => s => {
+        string? d = declaration(s, v);
+        var rx = re.compile($@"(?<!&)\b{v}\b");
+        if (d is null || any(s.body, x => rx.Has(x))) return null;
+        var o = s.copy();
+        long z = mod(n, 8) == 0 ? 8 : mod(n, 4) == 0 ? 4 : 1;
+        o.decl[o.decl.Index(d)] = $"struct {{ s{z} q[{fdiv(n, z)}]; }} {v};";
+        return o;
+    };
+
+    /// <summary>neighbours in the frame are members of one object</summary>
+    // rcread.py:708
+    public static Alt joined(Lst<string> V) => s => {
+        var fr = frame(s);
+        var D = V.ToDict(v => v, v => declaration(s, v));
+        if (any(D.Values, d => d is null)) return null;
+        var L = sorted(V, v => fr[v].o);
+        var (o, t, at) = (s.copy(), new Lst<string>(), fr[L[0]].o);
+        foreach (var (k, v) in enumerate(L)) {
+            if (fr[v].o > at) t.Add($"char x{k}[{fr[v].o - at}];");
+            t.Add($"{D[v]!.Cut(null, -v.Length - 1).Strip()} m{v};");
+            at = fr[v].o + fr[v].n;
+            o.decl.Remove(D[v]!);
+        }
+        string w = o.@new();
+        o.decl.Add($"struct {{ {" ".Join(t)} }} {w};");
+        var rx = re.compile($@"\b({"|".Join(L)})\b");
+        o.body = new(o.body.Select(x => rx.sub(m => $"{w}.m{m.g(1)}", x)));
+        return o;
+    };
+
+    /// <summary>v is the only member of a class object (a guard, a handle, an iterator): the allocator takes aggregates like floats
+    /// before every integer (NColPrioritizeCandidates 10184d70: type class outside 1..4 comes first)</summary>
+    // rcread.py:730
+    public static Alt wrapped(string v) => s => {
+        var dx = re.compile($@"^\w+ {v};$"); var rx = word(v);
+        string? d = next(s.decl.Where(x => dx.Is(x.Strip())).Select(x => (string?)x), null);
+        var o = s.copy();
+        if (d is not null) {
+            o.decl[o.decl.Index(d)] = $"struct {{ {d.Words()[0]} o; }} {v};";
+            o.body = new(o.body.Select(x => rx.sub(v + ".o", x)));
+            return o;
+        }
+        string front = $"auto {v} = ";
+        var at = range(s.body.Count).Where(i => s.body[i].StartsWith(front)).ToLst();
+        if (at.Count != 1) return null;
+        string e = s.body[at[0]].Cut(front.Length, -1);
+        o.body = new(o.body.Select(x => rx.sub(v + ".o", x)));
+        o.body[at[0]] = $"struct {{ decltype({e}) o; }} {v}; {v}.o = {e};";
+        return o;
+    };
+
+    static readonly Rx FIELD = re.compile(@"^m(\d+)_(\d+)_(\d+)\.f$"), PLAIN = re.compile(@"^o\d+$");
+    /// <summary>(offset, type) of the member f of the own object v</summary>
+    // rcread.py:750
+    public static (long o, string t)? fieldtype(Src s, string v, string f) {
+        var m = FIELD.match(f);
+        string? t;
+        if (m is not null) {
+            var (k, n) = (int64(m.g(2)), int64(m.g(3)));
+            t = k == 5 ? $"f{n}" : (k == 2 ? "u" : "s") + n;
+            return SIZE.Has(t) ? (int64(m.g(1)), t) : null;
+        }
+        if (v.Contains('.')) {
+            var p = v.SplitBy(".");
+            if (p.Count != 2) throw new ValueError("too many values to unpack (expected 2)");
+            string d = next(s.decl.Where(x => x.EndsWith($"}} {p[0]};")), "");
+            t = re.search($@"\b(\w+) {p[1]};", d)?.g(1);
+        }
+        else t = s.type(v).Item1;
+        string h = "";
+        if (on(t)) { var hx = re.compile($@"^(?:struct|union) {re.escape(t!)} \{{"); h = next(s.head.Where(x => hx.Is(x)), ""); }
+        var q = re.search($@"\b(\w+) {f};", h);
+        return q is not null && SIZE.Has(q.g(1)) && PLAIN.Is(f) ? (int64(f.Cut(1)), q.g(1)) : null;
+    }
+
+    /// <summary>the own object v is reached through a pointer: the `this` of its inlined member functions.  The address takes the
+    /// pointer's place in GlobalOptimize behind the first round of single-use values, so what was stored through it and read
+    /// again is not folded together with the reading statement (rc_passes 32.5)</summary>
+    // rcread.py:769
+    public static Alt via(string v) {
+        var rx = re.compile($@"(?<![\w.&]){re.escape(v)}\.(m\d+_\d+_\d+\.f|o\d+)\b");
+        return s => {
+            var (o, w) = (s.copy(), s.@new());
+            bool ok = true;
+            string g(M m) {
+                if (fieldtype(s, v, m.g(1)) is not { } t) { ok = false; return m.g(); }
+                return $"*({t.t}*)" + (t.o != 0 ? $"((s8){w} + {t.o}i64)" : "(s8)" + w);
+            }
+            o.body = new(s.body.Select(x => rx.sub(g, x)));
+            if (!ok || o.body == s.body) return null;
+            var dx = re.compile($@"\b{v.SplitBy(".")[0]};$");
+            long k = next(range(s.body.Count).Where(i => dx.Has(s.body[i]) && !s.body[i].Contains(" = ") && !s.body[i].StartsWith("return")), -1);
+            o.decl.Add($"P {w};");
+            o.body.Insert(k + 1, $"{w} = (P)(s8)&{v};");
+            return o;
+        };
+    }
+
+    /// <summary>the value with text x (n-th place in a line with text ln) gets a variable made in front of the statement</summary>
+    // rcread.py:796
+    public static Alt name(string ln, long n, string x) => s => {
+        var at = places(s.body, ln);
+        if (at.Count <= n) return null;
+        long i = at[n];
+        var o = s.copy();
+        string v = o.@new();
+        long c = ln.StartsWith(x + " = ") ? x.Length + 3 : 0;          // (the place stored to stays)
+        if (!ln.Cut(c).Contains(x)) return null;
+        o.body[i] = ln.Cut(null, c) + ln.Cut(c).Replace(x, v);
+        o.body.Insert(i, $"auto {v} = {x};");
+        return o;
+    };
+
+    public static readonly Lst<string> SCALAR = ["s1", "u1", "s2", "u2", "s4", "u4", "s8", "u8", "f4", "f8", "P"];
+
+    static readonly Rx PLACE = re.compile(@"\*\(|\.\w|DAT_");
+    /// <summary>[(v, line of its definition, line of the store, line of the later use, start, end)]: v = [m]; [m] = f(v); .. X(v) ..:
+    /// the source made X in front of the change of [m] (`p = &amp;a[n]; ++n; return p`), each reading written out.  The readings
+    /// are shared in GoptOptimizeBlock and the only use of X takes its place behind the store, which leaves v in a variable</summary>
+    // rcread.py:817
+    public static Lst<(string, long, long, long, long, long)> oldvalues(Src s) {
+        var @out = new Lst<(string, long, long, long, long, long)>(); var B = s.body; rcmem.Ctx? ctx = null;
+        foreach (var (i, ln) in enumerate(B)) {
+            var m = DEF.match(ln);
+            if (m is null || m.g(1)[0] != 'v' || !pure(m.g(2)) || !PLACE.Has(m.g(2))) continue;
+            var (v, e) = (m.g(1), m.g(2));
+            var rx = free(v);
+            if (defs(B, v).Count != 1 || any(B, x => x.Contains("&" + v))) continue;
+            ctx ??= rcmem.of(s);
+            var P = rcmem.refs(e, ctx);
+            long j = i + 1;
+            while (j < B.Count && simple(B[j]) && !CALL.Has(B[j]) && !(rcmem.kills(B[j], e, P, ctx) && rx.Has(B[j]))) j++;
+            if (j >= B.Count || !simple(B[j]) || CALL.Has(B[j])) continue;
+            long k = j + 1;
+            while (k < B.Count && simple(B[k]) && !rx.Has(B[k])) k++;
+            if (k >= B.Count || !rx.Has(B[k]) || !(simple(B[k]) || B[k].StartsWith("return ") || B[k].StartsWith("if ("))) continue;
+            foreach (var (q, a, b, kind) in parts_of(s)) {
+                if (q != k || kind == "call" || !rx.Has(B[k].Cut(a, b)) || !pure(B[k].Cut(a, b))) continue;
+                string x = B[k].Cut(a, b);
+                var Q = rcmem.refs(x, ctx);
+                if (!any(range(j, k), n => rcmem.kills(B[n], x, Q, ctx))) @out.Add((v, i, j, k, a, b));
+            }
+        }
+        return @out;
+    }
+
+    // rcread.py:852
+    public static Alt ahead((string, long, long, long, long, long) t, bool @out = true) => s => {
+        if (!oldvalues(s).Contains(t)) return null;
+        var (v, i, j, k, a, b) = t;
+        var (o, w) = (s.copy(), s.@new());
+        var (e, T) = (DEF.match(s.body[i])!.g(2), s.type(v).Item1);
+        var rx = free(v);
+        string rep = $"(({T ?? "None"})({e}))";
+        string x = s.body[k].Cut(a, b);
+        o.body[k] = s.body[k].Cut(null, a) + w + s.body[k].Cut(b);
+        if (@out) {
+            if (any(range(o.body.Count), n => !(i <= n && n <= j) && rx.Has(o.body[n]))) return null;
+            x = rx.sub(_ => rep, x);
+            foreach (long n in range(i + 1, j + 1)) o.body[n] = rx.sub(_ => rep, o.body[n]);
+            o.decl = new(o.decl.Where(d => !rx.Has(d)));
+        }
+        o.body.Insert(j, $"auto {w} = {x};");
+        if (@out) o.body.Del(i);
+        return o;
+    };
+
+    public static readonly Rx EXT = re.compile(@"^\((s8|u8|s4|u4)\)(.*)$");
+    static readonly Rx SMALLER = re.compile(@"\*\((?:volatile )?([su][124])\*\)|\(([su][124])\)");
+
+    /// <summary>type of the values that all definitions of v extend; None = there is no single one</summary>
+    // rcread.py:879
+    public static string? narrower(Src s, string v) {
+        var (T, arr) = s.type(v);
+        if (T is null || !SIZE.Has(T) || arr || any(s.body, x => x.Contains("&" + v))) return null;
+        var t = new Set<string>();
+        foreach (string ln in s.body) {
+            var m = DEF.match(ln);
+            if (m is null || m.g(1) != v) continue;
+            if (ln.StartsWith("auto ")) return null;
+            string e = ln.Cut(ln.Index(" = ") + 3, -1);
+            var k = EXT.match(e) is M c ? SMALLER.match(c.g(2)) : null;
+            try { if (k is null || nodes(e)[-1L].kind != "cast") return null; } catch (Exception x) when (unread(x)) { return null; }
+            t.Add(on(k[1]) ? k.g(1) : k.g(2));
+        }
+        string? r = t.Count == 1 ? t.First() : null;
+        return on(r) && SIZE[r!] < SIZE[T] ? r : null;
+    }
+
+    /// <summary>the variable has the type its value had in memory, the extension belongs to its wide readers.  One instruction loads
+    /// and extends (Lower: 0x514 of a load), so the bytes do not show which of the two the source had; the readers that take
+    /// the narrow value and the copies made for the wide ones differ (GoptSingleUseCopyProp, the hash of the converted value)</summary>
+    // rcread.py:904
+    public static Alt narrow(string v) => s => {
+        string? t = narrower(s, v);
+        if (t is null) return null;
+        var (o, T) = (s.copy(), s.type(v).Item1);
+        var rx = re.compile($@"(\((s1|u1|s2|u2|s4|u4)\))?(?<![\w.&]){v}\b(?![\w.])");
+        string g(M m) {
+            string? c = m[1];
+            if (on(c) && SIZE[m.g(2)] <= SIZE[t]) return SIZE[m.g(2)] == SIZE[t] && m[2] == t ? v : c + v;
+            return (c ?? "") + $"(({T}){v})";
+        }
+        foreach (long i in range(o.body.Count)) {
+            string ln = o.body[i];
+            var m = DEF.match(ln);
+            if (m is not null && m.g(1) == v) {
+                string e = EXT.match(ln.Cut(ln.Index(" = ") + 3, -1))!.g(2);
+                o.body[i] = $"{v} = {rx.sub(g, e)};";
+            }
+            else o.body[i] = rx.sub(g, ln);
+        }
+        var (dx, fx) = (re.compile($@"\b{v};$"), re.compile($@"^.*?(?=\b{v};$)"));
+        o.decl = new(o.decl.Select(d => dx.Has(d) ? fx.sub(t + " ", d) : d));
+        return o;
+    };
+
+    /// <summary>the variable v stays although its value is read once. GoptSingleUseCopyProp moves such a value to its use, but it
+    /// collects its candidates once, in front of its first run: a variable with a second reading at that time keeps its place
+    /// also when that reading is folded away later. `v = v ? v : v` is such a reading that leaves nothing behind</summary>
+    // rcread.py:932
+    public static Alt keep(string v) => s => {
+        var at = defs(s.body, v);
+        if (at.Count != 1) return null;
+        var o = s.copy();
+        o.body.Insert(at[0] + 1, $"{v} = {v} ? {v} : {v};");
+        return o;
+    };
+
+    /// <summary>`name`, and the variable stays</summary>
+    // rcread.py:946
+    public static Alt keepart(string ln, long n, string x) => s => {
+        var o = name(ln, n, x)(s);
+        if (o is not null) {
+            long i = next(range(o.body.Count).Where(k => o.body[k].StartsWith("auto ") && !s.body.Contains(o.body[k])));
+            string v = DEF.match(o.body[i])!.g(1);
+            o.body.Insert(i + 1, $"{v} = {v} ? {v} : {v};");
+        }
+        return o;
+    };
+
+    static readonly Rx OBJECT = re.compile(@"\b([av]\d+)(\[[^\]]*\])?;$"), OWNED = re.compile(@"(?<![\w.&])(v\d+(?:\.mv\d+)?)\.(?:m\d+_\d+_\d+\.f|o\d+)\b"), OFFSET = re.compile(@"\(\(s8\)([av]\d+) \+ (\d+)i64\)");
+    /// <summary>[(kind, name, function)]</summary>
+    // rcread.py:958
+    public static Lst<(string, string, Alt)> alternatives(Src s, long far = 3) {
+        var M = rcalt.alternatives(s);
+        var B = s.body;
+        var defs = new Dict<string, long>();
+        foreach (string ln in B) if (DEF.match(ln) is M m) defs[m.g(1)] = defs.Get(m.g(1), 0) + 1;
+        foreach (var (v, n) in defs.Items) {
+            if (v.StartsWith('v') && n == 1) {
+                M.Add(("inline", "inline " + v, inline(v)));
+                M.Add(("inline", "inline near " + v, inline(v, true)));
+                if (s.type(v) is ({ } T, false) && SCALAR.Contains(T)) M.Add(("keep", "keep " + v, keep(v)));
+            }
+            if (v.StartsWith('v') && n > 1) M.Add(("inline", "inline same " + v, inlinesame(v)));
+            if (v.StartsWith('a')) M.Add(("formal", "local for " + v, formal(v)));
+            else if (on(narrower(s, v))) M.Add(("width", "narrow " + v, narrow(v)));
+        }
+        M.Add(("inline", "inline all", inlined));
+        M.Extend(rctype.alternatives(s));
+        foreach (var t in oldvalues(s)) {
+            string x = B[t.Item4].Cut(t.Item5, t.Item6).Cut(0, 60);
+            M.Add(("ahead", $"ahead {t.Item1} in {x}", ahead(t)));
+            M.Add(("ahead", $"ahead of the change of {t.Item1}, {x}", ahead(t, false)));
+        }
+        M.Extend(rcwhole.alternatives(s));
+        if (CALLS != "0") M.Extend(rccall.alternatives(s));
+        M.Extend(rcagg.alternatives(s));
+        foreach (string v in defs)
+            if (v[0] == 'v' && s.type(v) is var (T, arr) && (T is null || SCALAR.Contains(T) && !arr) && !any(B, ln => ln.Contains("&" + v))) M.Add(("object", "object " + v, wrapped(v)));
+        var many = new Dict<string, Set<long>>();
+        foreach (var (i, a, b, k) in parts_of(s)) if (k != "call") many.SetDefault(B[i].Cut(a, b), () => []).Add(i);
+        foreach (var (x, at) in many.Items) if (at.Count > 1) M.Add(("share", "share " + x.Cut(0, 60), shared(x)));
+        var obj = s.decl.Select(d => OBJECT.search(d)).Where(m => m is not null).Select(m => m!.g(1)).ToLst();
+        var fr = obj.Where(v => any(B, ln => ln.Contains("&" + v))).ToLst();
+        if (fr.Count > 0) {
+            M.Add(("scope", "scopes " + " ".Join(fr), scope(fr)));
+            if (fr.Count > 1) foreach (string v in fr) M.Add(("scope", "scope " + v, scope([v])));
+        }
+        foreach (string v in sorted(new Set<string>(B.SelectMany(ln => OWNED.finditer(ln)).Select(m => m.g(1))))) M.Add(("via", "via " + v, via(v)));
+        var F = dict(frame(s).Items.Where(q => fr.Contains(q.k)));
+        foreach (var (v, (o0, z)) in F.Items) {
+            long up = minOr(F.Values.Select(q => q.o).Where(o => o > o0), 1L << 30) - o0;
+            var rx = re.compile($@"(?<!&)\b{v}\b");
+            bool plain = !any(B, x => rx.Has(x));
+            var N = new Set<long> { fdiv(z + 7, 8) * 8, fdiv(z, 8) * 8 + 8, fdiv(z, 8) * 8 + 16 };
+            if (plain) N.Update([1, 4, 12, fdiv(fdiv(z, 2), 8) * 8]);
+            foreach (long n in sorted(N))
+                if (n != z && 0 < n && n <= up && plain) M.Add(("frame", $"size {v} {n}", sized(v, n)));
+                else if (z < n && n <= up) M.Add(("frame", $"grow {v} {n}", grown(v, n)));
+        }
+        var O = sorted(F, v => F[v].o);
+        foreach (var (a, b) in zip(O, O.Cut(1))) M.Add(("frame", $"join {a} {b}", joined([a, b])));
+        if (O.Count > 2) M.Add(("frame", "join all", joined(O)));
+        var had = new Dict<string, long>();
+        foreach (string ln in B) {
+            long n = had[ln] = had.Get(ln, -1) + 1;
+            if (STORE.Is(ln)) M.Add(("reload", "reload " + ln.Cut(0, 50), reload(ln, n)));
+            if (ln.StartsWith("if (") && ln.EndsWith(") {")) foreach (string how in new[] { "in", "out", "own" }) M.Add(("loop", $"loop {how} {ln.Cut(0, 40)}", pretest(ln, n, how)));
+        }
+        if (any(B, ln => CST.Is(ln))) {
+            M.Add(("float", "floats", floats(false)));
+            M.Add(("float", "floats and zeros", floats(true)));
+        }
+        var off = new Dict<string, Dict<long, long>>();
+        foreach (string ln in B) foreach (var m in OFFSET.finditer(ln)) { var q = off.SetDefault(m.g(1), () => new()); long x = int64(m.g(2)); q[x] = q.Get(x, 0) + 1; }
+        foreach (var (v, U) in off.Items) {
+            var K = sorted(U);
+            foreach (var (i, c) in enumerate(K))
+                foreach (long n in new long[] { 8 * 2, 1 << 20, 64 })
+                    if (K.Cut(i).Where(k => k < c + n).Sum(k => U[k]) > 1 && c >= 8) M.Add(("base", $"address {v}+{c} {n}", based(v, c, n)));
+        }
+        var seen2 = new Set<(long, string)>();
+        foreach (var (i, a, b, k) in parts_of(s, true)) {
+            string ln = s.body[i];
+            long n = places(s.body, ln).Index(i);
+            string x = ln.Cut(a, b);
+            if (seen2.Add((i, x))) {
+                if (k != "at") M.Add(("name", $"name {x.Cut(0, 40)} in {ln.Cut(0, 30)}", name(ln, n, x)));
+                if (k is "bin" or "cast" or "cmp" or "at") M.Add(("keep", $"keep {x.Cut(0, 40)} in {ln.Cut(0, 30)}", keepart(ln, n, x)));
+            }
+        }
+        var seen = new Dict<string, long>();
+        foreach (var (a, b) in runs(s))
+            foreach (long i in range(a, b)) {
+                long n = seen.Get(B[i], 0);
+                seen[B[i]] = n + 1;
+                foreach (long d in range(-far, far + 1))
+                    if (d != 0 && a <= i + d && i + d < b && d != -1) M.Add(("order", $"move {d} {B[i].Cut(0, 40)}", order(B[i], d, n)));    // one up = the neighbour one down
+            }
+        return M;
+    }
+
+    // rcread.py:1065
+    public static long dist(rccmp.Res r) => r.ok == true && r.rows is long n ? n : 1 << 20;
+
+    public static readonly Rx REG = re.compile(@"\b(r[a-ds]?[a-z0-9]{1,3}|e[a-ds][a-z]|[a-ds][ihxlp]l?|xmm\d+)\b");
+
+    /// <summary>how many elements of b are found in a, each of a once</summary>
+    static long common(IEnumerable<string> a, IEnumerable<string> b) {
+        var c = new Dict<string, long>(); long hit = 0;
+        foreach (string x in a) c[x] = c.Get(x, 0) + 1;
+        foreach (string y in b) if (c.Get(y, 0) != 0) { c[y]--; hit++; }
+        return hit;
+    }
+
+    /// <summary>rows that differ when the names of the registers are left out</summary>
+    // rcread.py:1072
+    public static long shape(rccmp.Res r) {
+        long n = 0;
+        foreach (var (tag, g, o) in r.diff) {
+            if (tag == "target") { n++; continue; }
+            var (a, b) = (g.Select(x => x.mn + " " + REG.sub("R", x.ops)).ToLst(), o.Select(x => x.mn + " " + REG.sub("R", x.ops)).ToLst());
+            n += a.Count == b.Count ? zip(a, b).Count(q => q.a != q.b) : max(a.Count, b.Count) - common(a, b);
+        }
+        return n;
+    }
+
+    public static readonly Rx FRAME = re.compile(@"\[rsp(?: \+ (?:0x[0-9a-f]+|\d+))?\]|\[rbp - (?:0x[0-9a-f]+|\d+)\]");
+
+    /// <summary>rows that differ when registers, places in the frame and the order inside a differing run are left out: what the
+    /// passes before the register allocator decided</summary>
+    // rcread.py:1099
+    public static long skeleton(rccmp.Res r) {
+        long n = 0;
+        string norm(rccmp.GI x) => x.mn + " " + REG.sub("R", FRAME.sub("[F]", x.ops));
+        foreach (var (tag, g, o) in r.diff) n += tag == "target" ? 1 : max(g.Count, o.Count) - common(g.Select(norm), o.Select(norm));
+        return n;
+    }
+
+    public static readonly Cost FAIL = (1 << 20, 1 << 20, 1 << 20);
+    /// <summary>kinds whose effect may show only together with another one</summary>
+    public static readonly Set<string> LATENT = ["inline", "reload", "loop", "scope", "exit", "split", "else", "known", "home", "unshare", "result", "volatile", "swap",
+        "head", "own", "count", "keep", "tail", "object", "whole", "apart", "flag", "via", "type", "behind", "dup", "fork", "hole", "built", "thru"];
+
+    /// <summary>exchanges called for by the scheduler's order</summary>
+    public static bool SCHED = env("RC_SCHED", "0") != "0";
+    /// <summary>text -> its comparison with source lines (hot)</summary>
+    public static readonly Dict<string, rccmp.Res> LAST = new();
+
+    /// <summary>number of the listing's line in front of the first line of the body</summary>
+    static long front(Src s) => max(sum(s.head, x => x.CountOf("\n") + 1), 1) + 1 + s.decl.Count + 1;
+
+    /// <summary>body lines of the statements behind the differing rows</summary>
+    // rcread.py:1130
+    public static Set<long>? hot(Src s, long va, long size, Lst<string> flags) {
+        rccmp.Res r;
+        try { r = rccmp.compile_and_compare(s.text(), new(flags), va, size, "rt_fn"); } catch (Exception) { return null; }
+        if (r.ok != true) return null;
+        long @base = front(s);
+        Lst<rccmp.GI> O = r.O ?? [];
+        var at = enumerate(O).ToDict(q => q.x.addr, q => q.i);
+        LAST[s.text()] = r;
+        var @out = new Set<long>();
+        long prev = 0;
+        foreach (var (_, _, o) in r.diff) {
+            var L = o.Select(x => x.line).ToLst();
+            if (o.Count > 0) prev = at.Get(o[-1L].addr, prev);
+            else L = prev < O.Count ? [O[prev].line] : [];
+            foreach (var x in L) if (on(x)) @out.Add(x!.Value - @base);
+        }
+        return new(@out.Where(x => 0 <= x && x < s.body.Count));
+    }
+
+    /// <summary>body lines behind the FIRST decision of NColor (10066390) that differs, when registers are all that differs; the other
+    /// rows follow from it.  None: something else differs</summary>
+    // rcread.py:1155
+    public static (Set<long>, Set<long>)? focus(Src s, long va, long size, Lst<string> flags) {
+        var R = rcreg.lines(s.text(), va, size, flags);
+        if (R is null) return null;
+        long @base = front(s);
+        var (one, two) = (inside(R[0]), inside(R[1]));
+        return one.Count > 0 ? (one, two) : two.Count > 0 ? (two, new()) : null;
+        Set<long> inside(Set<long> r) => new(r.Select(x => x - @base).Where(x => 0 <= x && x < s.body.Count));
+    }
+
+    static readonly Rx VNAME = re.compile(@"v\d+$");
+    /// <summary>[(name, text)]: the changes that the first differing decision of the register allocator calls for.  The lifetime y that has
+    /// the root's register in the game was served first there, here later: as a one-member object (a smart pointer) its value appears
+    /// more often in front of NColor and ranks higher</summary>
+    // rcread.py:1167
+    public static Lst<(string, string)> directed(string t, long va, long size, Lst<string> flags) {
+        rcreg.Rep rep; string c;
+        try {
+            rep = rcreg.study([(0, t, va, size)], new(flags))[0];
+            if (!rep.reg || rep.root is null) return [];
+            c = rcreg.reason(rep).Item1;
+        }
+        catch (Exception) { return []; }
+        var @out = new Lst<(string, string)>();
+        var y = rep.y;
+        if (y is not null && c.Contains("order")) {
+            string v = (y.sym!.name ?? "").SplitBy("$")[0];
+            if (VNAME.Is(v)) {
+                Src? o;
+                try { o = wrapped(v)(new Src(t)); } catch (Exception) { o = null; }
+                if (o is not null) @out.Add(("object " + v, o.text()));
+            }
+        }
+        return @out;
+    }
+
+    /// <summary>distance between the lines an alternative changes and the lines behind the differing rows</summary>
+    // rcread.py:1193
+    public static long reach(Src s, Src o, Set<long>? H) {
+        if (!on(H)) return 0;
+        var (A, B) = (s.body, o.body);
+        Lst<long> T;
+        if (A.Count == B.Count) T = new(range(A.Count).Where(i => A[i] != B[i]));
+        else {
+            long p = 0, q = 0, m = min(A.Count, B.Count);
+            while (p < m && A[p] == B[p]) p++;
+            while (q < m - p && A[-1 - q] == B[-1 - q]) q++;
+            T = [p, max(p, A.Count - 1 - q)];
+            if (any(H!, h => p <= h && h <= T[1])) return 0;
+        }
+        return T.Count == 0 ? 0 : min(H!.SelectMany(h => T.Select(t => abs(h - t))));
+    }
+
+    /// <summary>best source found by applying alternatives -> (rows, Src, texts tried)
+    ///
+    /// A compiler pass that works before the register allocator is judged by what it leaves behind, not by the registers:
+    /// while more than `first` rows differ in structure, those are counted first, the rows as they are only afterwards.
+    /// texts: end after this number of texts; the clock decides nothing then (runs that are compared with each other).</summary>
+    // rcread.py:1215
+    public static (long, Src, long) search(Src s, long va, long size, Lst<string> flags, long cap = 200, long rounds = 6, double secs = 12.0, Lst<(long, long, Lst<string>)>? log = null, long width = 3,
+        long? first = 3, bool deep = false, long texts = 0) {
+        double t0 = time();
+        var cost = new Dict<string, Cost?>(); var text = new Dict<string, Src>();
+        long tried = 0;
+
+        bool over(double share = 1.0) => texts != 0 ? tried > texts * share : time() - t0 > secs * share;
+
+        Lst<Cost> judge(IEnumerable<Src> L) {
+            var T = new Lst<string>(); var todo = new Lst<(Val, string, long, long)>();
+            foreach (var c in L) {
+                string t = c.text(); T.Add(t);
+                if (!cost.Has(t)) {
+                    (cost[t], text[t]) = (null, c);
+                    todo.Add((t, t, va, size));
+                }
+            }
+            tried += todo.Count;
+            foreach (var (t, r) in rcbatch.run(todo, flags).Items) {
+                long d = dist(r);
+                cost[(string)t] = d < 1 << 20 ? (d, shape(r), skeleton(r)) : FAIL;
+            }
+            return new(T.Select(t => cost[t] ?? FAIL));
+        }
+        // the texts that were compiled, with their costs
+        Lst<(Cost c, string t)> known() => new(cost.Items.Where(q => q.v is { } c && lt(c, FAIL)).Select(q => (q.v!.Value, q.k)));
+
+        var sc0 = judge([s])[0];
+        var done = new Set<(bool, string)>();
+        bool[] phases = first is long f0 && lt(sc0, FAIL) && sc0.skel > f0 ? [true, false] : [false];
+        (Cost c, Src s) top = (sc0, s);
+        foreach (bool early in phases) {
+            double lim = early ? 0.6 : 1;
+            Cost key(Cost c) => early ? (c.skel, c.rows, c.shape) : c;
+            Lst<(Cost c, Src s)> beam;
+            if (!early && phases.Length > 1) {                // go on from the best of both orders
+                var P = sorted(known().Select(q => (q.c, s: text[q.t])), x => (x.c, (long)x.s.log.Count));
+                beam = P.Cut(0, 2);
+                if (!any(beam, y => y.s.text() == top.s.text())) beam.Add(top);
+                top = P[0];
+            }
+            else beam = [top];
+            long stale = 0;
+            foreach (long rd in range(rounds)) {
+                if (top.c.rows == 0 || over(lim)) break;
+                var @new = new Dict<string, (Cost r, Src o, Lst<string> nm)>();
+                foreach (var (k, (sc, st)) in enumerate(beam)) {
+                    string stt = st.text();
+                    if (done.Has((early, stt)) || over(lim)) continue;
+                    done.Add((early, stt));
+                    var F = FOCUS != "0" && !early ? focus(st, va, size, flags) : null;
+                    var H = F is { } f1 ? f1.Item1 | f1.Item2 : hot(st, va, size, flags);
+                    var C = new Lst<(long d, string kind, string name, Alt f, Src o)>();
+                    var r9 = LAST.Pop(stt, null!);
+                    Lst<(string, string, Alt)> X = [];
+                    if (r9 is not null && SCHED && !early) X = rcsched.alternatives(st, r9);
+                    foreach (var (kind, nam, f) in X + alternatives(st)) {
+                        if (early && kind == "order") continue;
+                        var o = f(st);
+                        if (o is not null && (!cost.Has(o.text()) || !early && phases.Length > 1))
+                            C.Add((F is { } f2 ? min(reach(st, o, f2.Item1), 1 + reach(st, o, H)) : reach(st, o, H), kind, nam, f, o));
+                    }
+                    long m = k == 0 ? cap : fdiv(cap, 3);
+                    if (C.Count > m) {                        // near ones first, every kind keeps its share
+                        var by = new Dict<string, Lst<(long d, string kind, string name, Alt f, Src o)>>();
+                        foreach (var c in sorted(C, c => min(c.d, 9))) by.SetDefault(c.kind, () => []).Add(c);
+                        C = [];
+                        while (C.Count < m && any(by.Values, q => q.Count > 0)) foreach (var q in by.Values) if (q.Count > 0) C.Add(q.Pop(0));
+                    }
+                    if (C.Count == 0) continue;
+                    var sk = key(sc);
+                    var near = F is not null ? C.Where(c => c.d <= 1).ToLst() : C;
+                    var R = judge(near.Select(c => c.o)).Select(key).ToLst();
+                    if (near.Count < C.Count) {               // what the root decision calls for comes first, on its own
+                        if (any(R, r => r.rows == 0)) C = near;
+                        else {
+                            var far = C.Where(c => c.d > 1).ToLst();
+                            (C, R) = (near + far, R + judge(far.Select(c => c.o)).Select(key).ToLst());
+                        }
+                    }
+                    foreach (var (c, r) in zip(C, R)) if (r.rows < 1 << 20) @new[c.o.text()] = (r, c.o, st.log + [c.name]);
+                    var G = sorted(range(C.Count).Where(i => le(R[i], sk)), i => R[i]);
+                    var J = new Lst<(Src o, Lst<string> nm)>();
+
+                    void chain(Lst<long> I) {
+                        var (cur, nm, n) = (st, st.log.Copy(), 0L);
+                        foreach (long i in I) {
+                            var o = C[i].f(cur);
+                            if (o is not null) {
+                                (cur, nm, n) = (o, nm + [C[i].name], n + 1);
+                                if (n > 1) J.Add((cur, nm.Copy()));
+                            }
+                        }
+                    }
+                    var up = G.Where(i => lt(R[i], sk)).ToLst().Cut(0, 14);
+                    var flat = G.Where(i => R[i] == sk && LATENT.Has(C[i].kind)).ToLst().Cut(0, 14);
+                    chain(up);
+                    chain(flat);
+                    if (up.Count > 0) chain(up.Cut(0, 4) + flat);
+                    var E = sorted(range(C.Count).Where(i => R[i].rows <= sk.rows + 2 && (lt(R[i], sk) || C[i].kind != "order")), i => (R[i], C[i].d)).Cut(0, k == 0 ? 10 : 5);
+                    foreach (long x in range(E.Count))
+                        foreach (long y in range(x)) {
+                            var (a, b) = (C[E[y]], C[E[x]]);
+                            var o = a.f(st);
+                            if (o is not null) o = b.f(o);
+                            if (o is not null) J.Add((o, st.log + [a.name, b.name]));
+                        }
+                    if (J.Count > 0)
+                        foreach (var ((o, nm), r) in zip(J, judge(J.Select(x => x.o))))
+                            if (lt(r, FAIL) && !@new.Has(o.text())) @new[o.text()] = (key(r), o, nm);
+                }
+                var L = sorted(@new.Values, x => (x.r, (long)x.o.decl.Count, (long)x.nm.Count));
+                foreach (var (_, o, nm) in L.Cut(0, 40)) {
+                    o.log = nm;
+                    text[o.text()] = o;
+                }
+                if (L.Count == 0) break;
+                Cost was(Src o) => cost[o.text()]!.Value;
+                var old = key(top.c);
+                if (lt(L[0].r, old)) {
+                    top = (was(L[0].o), L[0].o);
+                    log?.Add((rd, top.c.rows, top.s.log.Copy()));
+                }
+                stale = lt(key(top.c), old) ? 0 : stale + 1;
+                if (stale > 1) break;
+                var zero = L.Cut(0, 40).Where(q => was(q.o).rows == 0).Select(q => q.o).ToLst();
+                if (zero.Count > 0) {
+                    top = (was(zero[0]), zero[0]);
+                    break;
+                }
+                beam = L.Where(q => q.r.rows <= key(top.c).rows + 2 && !done.Has((early, q.o.text()))).Select(q => (was(q.o), q.o)).ToLst().Cut(0, width);
+                if (beam.Count == 0) break;
+            }
+            if (top.c.rows == 0) break;
+        }
+        var A = known().Select(q => (q.c, n: (long)text[q.t].log.Count, q.t)).ToLst();
+        if (A.Count > 0) {
+            var (c, _, t) = min(A);
+            if (c.rows < top.c.rows) top = (c, text[t]);
+        }
+
+        // time is left and no single step helps: steps that only exist behind another one, then pairs near the rows
+        (Cost, Src)? second() {
+            var (b0, st) = top;
+            var H = hot(st, va, size, flags);
+            var C = new Lst<(long d, long r, string kind, string name, Alt f, Src o)>();
+            foreach (var (kind, nam, f) in alternatives(st)) {
+                var o = f(st);
+                if (o is not null) C.Add((min(reach(st, o, H), 9), (cost.Get(o.text(), null) ?? FAIL).rows, kind, nam, f, o));
+            }
+            C = sorted(C, c => (c.d, c.r));
+            var names = new Set<(string, string)>(C.Select(c => (c.kind, c.name)));
+
+            IEnumerable<Lst<(Src o, Lst<string> nm)>> batches() {
+                Lst<(Src, Lst<string>)> J = [];
+                foreach (var c in C) {
+                    if (c.kind == "order" || over()) continue;
+                    foreach (var (k2, n2, g) in alternatives(c.o))
+                        if (!names.Has((k2, n2)) && k2 != "order") {
+                            var q = g(c.o);
+                            if (q is not null && !cost.Has(q.text())) J.Add((q, st.log + [c.name, n2]));
+                        }
+                    if (J.Count >= 90) {
+                        yield return J;
+                        J = [];
+                    }
+                }
+                yield return J;
+                J = [];
+                var N = C.Where(c => c.d <= 1).ToLst().Cut(0, 60);
+                foreach (long x in range(N.Count)) {
+                    foreach (long y in range(x)) {
+                        if (N[y].kind == "order" && N[x].kind == "order") continue;
+                        var o = N[x].f(N[y].o);
+                        if (o is not null && !cost.Has(o.text())) J.Add((o, st.log + [N[y].name, N[x].name]));
+                        if (J.Count >= 90) {
+                            yield return J;
+                            J = [];
+                        }
+                    }
+                }
+                yield return J;
+            }
+            foreach (var J in batches()) {
+                if (over()) break;
+                var R = J.Count > 0 ? judge(J.Select(x => x.o)) : [];
+                foreach (var (o, nm) in J) o.log = nm;
+                var w = range(J.Count).Where(i => lt(R[i], b0)).ToLst();
+                if (w.Count > 0) {
+                    long i = min(w, q => R[q]);
+                    return (R[i], J[i].o);
+                }
+            }
+            return null;
+        }
+        while (deep && top.c.rows != 0 && !over(1 - 1 / secs)) {
+            if (second() is not { } w) break;
+            top = w;
+            if (top.c.rows != 0 && !over(1 - 1 / secs)) {
+                var (r, o, n) = search(top.s, va, size, flags, cap, rounds, secs - (time() - t0), null, width, null, false, texts != 0 ? max(texts - tried, 1) : 0);
+                tried += n;
+                if (r < top.c.rows) top = ((r, top.c.shape, top.c.skel), o);
+            }
+        }
+        return (top.c.rows, top.s, tried);
+    }
+
+    /// <summary>[(first, last line)] of the statements that stand directly in the block line k opens (-1: the whole body)</summary>
+    // rcread.py:1424
+    public static Lst<(long a, long b)> statements(Src s, long k) {
+        var (a, b) = span(s, k);
+        var @out = new Lst<(long, long)>(); var (d, st) = (0L, a + 1);
+        foreach (long i in range(a + 1, b)) {
+            string ln = s.body[i];
+            d += (opens(ln) ? 1 : 0) - (ln.StartsWith('}') ? 1 : 0);
+            if (d == 0) {
+                @out.Add((st, i));
+                st = i + 1;
+            }
+        }
+        return @out;
+    }
+
+    /// <summary>a call in front of a return becomes a jump only when no own object whose address went away is still in scope (the callee
+    /// could use it).  The bytes hold such a jump: the scope of these objects was over, they get a block of their own</summary>
+    // rcread.py:1437
+    public static Src ended(Src s, bool inner = true) {
+        var V = s.decl.Select(d => OBJECT.search(d)).Where(m => m is not null).Select(m => m!.g(1)).Where(v => { var rx = re.compile($@"&{v}\b"); return any(s.body, ln => rx.Has(ln)); }).ToLst();
+        var W = V.Select(v => re.compile($@"(?<![\w.]){v}\b")).ToLst();
+        var U = new Set<long>(range(s.body.Count).Where(i => any(W, rx => rx.Has(s.body[i]))));
+        if (U.Count == 0) return s;
+        long k = block(s, U);
+        var S = statements(s, k);
+        long? place(long u) => next(enumerate(S).Where(q => q.x.a <= u && u <= q.x.b).Select(q => (long?)q.i), null);
+        if (place(min(U)) is not long lo || place(max(U)) is not long hi || lo == 0 && hi == S.Count - 1 && (k < 0 || !inner)) return s;
+        var o = s.copy();
+        var DX = V.Select(declared).ToLst();
+        var D = s.decl.Where(d => any(DX, rx => rx.Has(d))).ToLst();
+        o.decl = new(s.decl.Where(d => !D.Contains(d)));
+        if (lo == 0 && hi == S.Count - 1) {                   // an inner block all of whose statements belong to them: they live in it
+            o.body.SetCut(k + 1, k + 1, D);
+            return o;
+        }
+        o.body.SetCut(S[lo].a, S[hi].b + 1, new Lst<string> { "{" } + D + s.body.Cut(S[lo].a, S[hi].b + 1) + ["}"]);
+        return o;
+    }
+
+    public static string AXIS = "1";
+    /// <summary>"0": without the forms of rccall</summary>
+    public static string CALLS = env("RC_CALLS", "1");
+    /// <summary>"1": neighbouring member copies are one struct copy (axis)</summary>
+    public static string WHOLE = "0";
+    /// <summary>"0": no change is taken from the allocator's first other decision</summary>
+    public static string ROOTS = env("RC_REG", "1");
+    /// <summary>named pointers for accesses that keep their place</summary>
+    public static string LOCKS = env("RC_LOCK", "1");
+    /// <summary>"1": the search looks at the lines of that decision first (no gain measured)</summary>
+    public static string FOCUS = env("RC_FOCUS", "0");
+
+    static readonly Rx ARG = re.compile(@"a\d+$"), RESULT = re.compile(@"^(?:extern ""C"" )?([us]\d) rt_fn\("), TAKEN = re.compile(@"&v\d+\b");
+    /// <summary>the text for the choices q (A: all axes, L0: the lifter's object without any), its struct copies put together</summary>
+    // rcread.py:1469
+    public static string made(string addr, Dict<string, string> q, Dict<string, Lst<string>> A, rclow.Lift L0, Obj? opts = null) {
+        Obj O = opts ?? new();
+        var p = new Obj(q.Items.Where(x => x.v is not (null or "")).Select(x => (x.k, (Val)x.v)));
+        string? take(string k) => p.Has(k) ? (string)p.Pop(k) : null;
+        string? kn = take("known"), ix = take("idx");
+        string wh = take("whole") ?? O.StrOr("whole", WHOLE)!;
+        string mm = p.StrOr("mm", "")!;
+        var up = new Obj(p.Items.Where(x => !rclow.PRINT.Contains(x.k) && !(ARG.Is(x.k) && (string)x.v == A[x.k][0])));
+        Obj with(Obj more) { var r = new Obj(O.Items); r.Update(more); return r; }
+        p = with(p);
+        var L = up.Count > 0 ? new rclow.Lift(addr, with(up), dec: L0.dec) : L0;
+        string t = rclow.text(addr, p, L);
+        Src s, c;
+        if (L.rv is not null) {                               // an object returned by value
+            var c1 = rcagg.returned()(new Src(t));
+            if (c1 is null) {
+                var (q1, A1) = (q.Copy(), A.Copy());
+                q1["rv"] = "0"; A1["rv"] = ["0"];
+                return made(addr, q1, A1, L0, opts);
+            }
+            t = rcagg.lined(c1).text();
+        }
+        if (t.Contains("U_v")) {
+            s = new Src(t);
+            c = rcwhole.certain(s);
+            if (!ReferenceEquals(c, s)) t = c.text();
+        }
+        if (wh != "0") {
+            s = new Src(t);
+            c = rcwhole.every(s);
+            if (!ReferenceEquals(c, s)) t = c.text();
+        }
+        long? early = p.Get("early") != "0" ? L.early() : null;
+        if (early is not null) {                              // the returned variable had its constant long before the return
+            s = new Src(t);
+            var m = RESULT.match(s.head[-1L]);
+            var o = m is not null ? rcalt.result($"({m.g(1)}){early}")(s) : null;
+            if (o is not null) t = o.text();
+        }
+        if (on(kn)) t = rcalt.knowns(new Src(t)).text();
+        if (ix != "0" && O.Get("idx") != "0" && t.Contains("do {")) t = rcloop.indexed(new Src(t)).text();
+        if (p.Get("mm") != "0" && t.Contains("*(__m128*)")) t = rcagg.vectors(t, mm, L.ins);
+        string van = p.StrOr("van") is { Length: > 0 } vn ? vn : "25";
+        if (van != "0" && on(rckeep.empty(L.fn))) t = rckeep.objects(new Src(t), DEF, CALL, block, opens, simple, int64(van)).text();
+        if (L.wides != 0) t = rckeep.truth(t);
+        if (O.Get("iv") != "0" && t.Contains(" * ")) t = rckeep.product(new Src(t)).text();
+        if (p.Get("ended") != "0" && any(L.fn.blocks, b => b.term == "tail") && TAKEN.Has(t)) t = ended(new Src(t), p.Get("inner") != "0").text();
+        if (p.Get("fork") != "0" && env("RCOBJ_fork") != "0") {
+            long n = rcjoin.diamonds(L.fn);
+            if (n != 0) t = rcjoin.both(t, n);
+        }
+        return t;
+    }
+
+    /// <summary>the text the reader begins with, before anything is compiled: every open point at its first value</summary>
+    // rcread.py:1526
+    public static string start(string addr, Obj? opts = null) {
+        addr = rceh.owner(addr);                              // a cleanup or catch piece is written by its parent's text
+        var o = opts is null ? new Obj() : new Obj(opts.Items);
+        var L0 = new rclow.Lift(addr, o);
+        var A = rclow.axes(L0);
+        return made(addr, dict(A.Items.Where(x => !o.Has(x.k)).Select(x => (x.k, x.v[0]))), A, L0, o);
+    }
+
+    /// <summary>the lifter's own open points, tried all at a time -> [(rows, choices, flags, text)] best first</summary>
+    // rcread.py:1535
+    public static (Lst<Low>, long, Dict<string, string>) lifted(string addr, long tries = 2) {
+        string own = rceh.owner(addr);                        // a piece: the text of the parent, the rows of the piece
+        var L0 = new rclow.Lift(own, new Obj());
+        var A = rclow.axes(L0).Items.Select(x => (x.k, x.v.Copy())).ToDict(x => x.k, x => x.Item2);
+        long size = rctruth.size_of(addr) ?? throw new TypeError("the size of " + addr + " is not known");
+        long va = int64(addr, 16);
+        var seen = new Dict<string, Low>();
+        var fl = L0_flags(addr);
+
+        string make(Dict<string, string> q) => made(own, q, A, L0);
+        string name(Dict<string, string> q) => Json.dumps(q, sort: true);
+        Dict<string, string> choices(string k) => dict(Json.loads(k).As<Obj>()!.Items.Select(x => (x.k, (string)x.v)));
+
+        Lst<Low> judge(Lst<Dict<string, string>> Q) {
+            var todo = new Dict<string, string>();
+            foreach (var q in Q) {
+                string k = name(q);
+                if (seen.Has(k)) continue;
+                try { todo[k] = make(q); }
+                catch (Exception e) { seen[k] = (1 << 20, q, null, $"{errname(e)}: {e.Message.Cut(0, 80)}"); }    // an alternative the lifter or printer cannot do
+            }
+            var T = new Dict<string, Lst<string>>();
+            foreach (var (k, t) in todo.Items) T.SetDefault(t, () => []).Add(k);
+            foreach (var f in fl) {
+                var res = rcbatch.run(new(T.Keys.Select(t => ((Val)t, t, va, size))), f);
+                foreach (var (t, ks) in T.Items) {
+                    long r = dist(res[t]);
+                    foreach (string k in ks) if (!seen.Has(k) || r < seen[k].r) seen[k] = (r, choices(k), f, t);
+                }
+            }
+            return new(Q.Select(q => seen[name(q)]));
+        }
+        Dict<string, string> with(Dict<string, string> q, string k, string v) { var r = q.Copy(); r[k] = v; return r; }
+
+        var cur = dict(A.Items.Select(x => (x.k, x.v[0])));
+        var best = judge([cur])[0];
+        if (best.r != 0 && best.f is not null) {
+            var s = new Src(best.t);
+            if (!ReferenceEquals(rcalt.knowns(s), s)) {
+                A["known"] = ["", "1"];
+                cur["known"] = "";
+            }
+            if (best.t.Contains("do {") && make(with(cur, "idx", "0")) != best.t) {
+                A["idx"] = ["", "0"];
+                cur["idx"] = "";
+            }
+            if (AXIS != "0" && !ReferenceEquals(rcwhole.every(s), s)) {              // no byte shows it but the window it shortens: both are tried
+                A["whole"] = ["", "1"];
+                cur["whole"] = "";
+            }
+        }
+        foreach (long _ in range(tries)) {
+            var Q = A.Items.SelectMany(x => x.v.Where(v => v != cur[x.k]).Select(v => with(cur, x.k, v))).ToLst();
+            if (best.r == 0 || Q.Count == 0) break;
+            var R = judge(Q);
+            var good = sorted(enumerate(R).Where(x => x.x.r < best.r).Select(x => (x.x.r, x.i)));
+            if (good.Count == 0) break;
+            var @new = R[good[0].i].q.Copy();
+            var top = R[good[0].i];
+            foreach (var (_, i) in good.Cut(1)) {             // improvements on other axes together
+                var d = dict(R[i].q.Items.Where(x => x.v != cur[x.k]));
+                if (all(d.Keys, k => @new[k] == cur[k])) @new.Update(d);
+            }
+            var both = judge([@new])[0];
+            best = both.r < top.r ? both : top;
+            cur = best.q.Copy();
+        }
+        var @out = sorted(seen.Values.Where(v => v.f is not null), v => v.r);
+        if (@out.Count > 0 && @out[0].r != 0) {               // struct copies that do not settle it hide the member copies from the search
+            var W = @out.Where(v => !on(v.q.Get("whole"))).ToLst();
+            if (W.Count > 0) @out = W;
+        }
+        if (LOCKS != "0" && @out.Count > 0 && 0 < @out[0].r && @out[0].r < 1 << 20) {                 // an order the game kept and the scheduler changed (rc_passes 37)
+            var T = new Lst<Low>();
+            foreach (var v in @out) if (!any(T, x => x.t == v.t) && v.r <= @out[0].r * 1.2 + 2) T.Add(v);
+            foreach (var (_, q, f, t) in T.Cut(0, 2)) {
+                var (e, o, _) = rcsched.settle(new Src(t), va, size, f!, 4, A: (x, r) => rcsched.locks(x, r));
+                if (e is long e1 && e1 < @out[0].r) @out.Insert(0L, (e1, with(q, "lock", "; ".Join(o.log)), f, o.text()));
+                if (e == 0) break;
+            }
+        }
+        foreach (long _ in range(ROOTS != "0" && @out.Count > 0 ? 3 : 0)) {                             // what the register allocator's first other decision calls for
+            var (d, q, f, t) = @out[0];
+            if (!(0 < d && d < 1 << 20)) break;
+            var C = directed(t, va, size, f!);
+            var R = C.Count > 0 ? rcbatch.run(new(C.Select(x => ((Val)x.Item2, x.Item2, va, size))), f!) : new();
+            var N = sorted(C.Select(x => (dist(R[x.Item2]), x.Item1, x.Item2)));
+            if (N.Count == 0 || N[0].Item1 >= d) break;
+            @out.Insert(0L, (N[0].Item1, with(q, "root", (q.Get("root", "") + "; " + N[0].Item2).Strip("; ")), f, N[0].Item3));
+        }
+        var dflt = dict(A.Items.Select(x => (x.k, x.v[0])));
+        dflt["root"] = ""; dflt["lock"] = "";
+        return (@out, size, dflt);
+    }
+
+    /// <summary>a register the game saves and never names held `pointer + C` across a call (rcsub): the lifted texts with such a
+    /// pointer in front of the ones without, best first</summary>
+    // rcread.py:1628
+    public static Lst<Low> subs(string addr, Lst<Low> L, long size, Dict<string, string> dflt) {
+        if (L.Count == 0 || L[0].r == 0 || rcsub.unused(addr).Count == 0) return L;
+        var @new = new Lst<Low>(); var seen = new Set<string>();
+        foreach (var v in L)
+            if (seen.Count < 2 && !seen.Has(v.t) && v.r < 1 << 20) {
+                seen.Add(v.t);
+                foreach (var (r, _, k, t) in rcsub.tried(v.t, addr, v.f!, size).Cut(0, 4)) { var q = v.q.Copy(); q["sub"] = k; @new.Add((r, q, v.f, t)); }
+                if (any(@new, x => x.r == 0)) break;
+            }
+        dflt["sub"] = "";
+        return sorted(L + @new.Where(x => x.r <= L[0].r).ToLst(), v => v.r);
+    }
+
+    // rcread.py:1644
+    public static Lst<Lst<string>> L0_flags(string addr) {
+        addr = rceh.owner(addr);
+        return rclow.cpp(rcbench.flag_sets_of(addr, rccmp.game(int64(addr, 16), rctruth.size_of(addr) ?? throw new TypeError("the size of " + addr + " is not known"))));
+    }
+
+    /// <summary>float(x), int(x) of an option: a number or a text</summary>
+    static double number(Val v) => v.IsStr ? float64((string)v) : (double)v;
+    static long whole(Val v) => v.IsStr ? int64((string)v) : v.IsFloat ? int64((double)v) : (long)v;
+
+    // rcread.py:1652
+    public static Obj one((string, Obj) x) {
+        var (addr, opts) = x;
+        double t0 = time();
+        var r = new Obj { { "addr", addr } };
+        try {
+            var (L, size, dflt) = lifted(addr);
+            r["size"] = size;
+            L = subs(addr, L, size, dflt);
+            if (L.Count == 0 || L[0].r >= 1 << 20) {
+                r["err"] = L.Count > 0 ? L[0].t.Cut(-200) : "no text";
+                r["sec"] = round(time() - t0, 2);
+                return r;
+            }
+            r["low"] = L[0].r;
+            long? best = null; Src? src = null; long tried = 0;
+            var log = new Lst<(long, long, Lst<string>)>();
+            var tops = new Lst<Low>(); var had = new Set<string>();
+            foreach (var v in L)                              // the best lifted texts, one per set of rows
+                if (!had.Has(v.t) && v.r <= L[0].r + 2) {
+                    had.Add(v.t);
+                    tops.Add(v);
+                }
+            var (secs, texts) = (number(opts.Get("secs", 12)), whole(opts.Get("texts", 0)));
+            var F = new Dict<string, Low>();                  // the best text of every partition of the frame
+            foreach (var v in L) if (v.r <= L[0].r * 1.5 + 6) F.SetDefault(v.q.Get("fit", ""), v);
+            var S = tops.Cut(0, whole(opts.Get("tops", 2))).Select(v => (v, s: (Src?)null, lg: new Lst<(long, long, Lst<string>)>())).ToLst();
+            if (F.Count > 1 && L[0].r != 0) {                 // a short look from each, then on from the two best
+                var P = new Lst<(long b, Low v, Src? s, Lst<(long, long, Lst<string>)> lg)>();
+                foreach (var v in sorted(F.Values, v => v.r)) {
+                    var lg = new Lst<(long, long, Lst<string>)>();
+                    var (b, s, n) = search(new Src(v.t), int64(addr, 16), size, v.f!, log: lg, secs: secs / 6, rounds: 2, texts: fdiv(texts, 6));
+                    tried += n;
+                    P.Add((b, v, s, lg));
+                    if (b == 0) break;
+                }
+                S = sorted(P, p => p.b).Cut(0, 2).Select(p => (p.v, p.s, p.lg)).ToLst();
+            }
+            foreach (var (v, s0, lg) in S) {
+                var (b, s, n) = search(s0 ?? new Src(v.t), int64(addr, 16), size, v.f!, log: lg, secs: secs, texts: texts);
+                tried += n;
+                if (best is null || b < best) {
+                    (best, src, log) = (b, s, lg);
+                    r["flags"] = Val.Of(v.f);
+                    r["how"] = Val.Of(new Obj(v.q.Items.Where(q => q.v != dflt[q.k]).Select(q => (q.k, (Val)q.v))));
+                }
+                if (best == 0) break;
+            }
+            r["rows"] = best;
+            r["log"] = Val.Of(src!.log.Count > 0 ? new Lst<Val> { new Tup(0, best, Val.Of(src.log)) } : new Lst<Val>());
+            r["text"] = src.text();
+            r["n"] = tried + L.Count;
+        }
+        catch (rcfn.Unsupported e) { r["unsup"] = e.Message; }
+        catch (Exception e) {
+            r["bug"] = $"{errname(e)}: {e.Message.Cut(0, 160)}";
+            r["tb"] = (e.StackTrace ?? "").Cut(-600);
+        }
+        r["sec"] = round(time() - t0, 2);
+        return r;
+    }
+    /// <summary>one((address, options)) for a worker process</summary>
+    public static object? job(Val q) => one(((string)q[0], q[1].As<Obj>()!));
+
+    /// <summary>the reader on the samples of rcbench, result files in the format of its table</summary>
+    // rcread.py:1706
+    public static void bench(Lst<string> names, string tag, long procs, Obj o) {
+        foreach (string nm in names) {
+            string p = path(rcbench.OUT, $"rcbench_{nm}_v14f.jsonl");
+            var old = File.Exists(p) ? lines(p).Select(l => Json.loads(l).As<Obj>()!).ToDict(r => r.Str("addr"), r => r) : new();
+            double t0 = time(); var c = new Dict<string, long>(); long both = 0;
+            using (var f = writer(path(rcbench.OUT, $"rcbench_{nm}_{tag}.jsonl"), crlf: false))
+                foreach (var x in Pool.map("rcread.job", rcbench.sample(nm).Select(a => (object?)new Tup(a, Val.Of(o))), procs)) {
+                    var r = x.As<Obj>()!; string a = r.Str("addr"); var v = old.Get(a) ?? new();
+                    long z = on(r.Get("size")) ? r.Long("size") : on(v.Get("size")) ? v.Long("size") : rctruth.size_of(a) ?? 0;
+                    string st = v.Get("status") == "thunk" ? "thunk" : r.Has("unsup") || r.Has("bug") ? "unsupported" : r.Has("err") ? "nobuild" : "ok";
+                    var q = new Obj {
+                        { "addr", a }, { "size", z }, { "n", on(v.Get("n")) ? v["n"] : rccmp.game(int64(a, 16), z).Count }, { "flags", " ".Join((r.Get("flags").As<Lst<Val>>() ?? []).Select(w => (string)w)) },
+                        { "tried", r.Get("n", 0) }, { "compile_errors", 0 }, { "status", st }, { "first_rows", r.Get("low") }, { "best_rows", r.Get("rows") },
+                        { "best_label", "rcread" }, { "sec", r.Get("sec") }, { "how", r.Get("how") }, { "log", r.Get("log") }, { "text", r.Get("text") },
+                        { "why", on(r.Get("unsup")) ? r["unsup"] : on(r.Get("bug")) ? r["bug"] : r.Get("err") } };
+                    f.Write(Json.dumps(q) + "\n");
+                    f.Flush();
+                    bool exact = st == "ok" && q["best_rows"] == 0, was = v.Get("status") == "ok" && v.Get("best_rows") == 0;
+                    c[st] = c.Get(st, 0) + 1;
+                    c["exact"] = c.Get("exact", 0) + (exact ? 1 : 0);
+                    c["old exact"] = c.Get("old exact", 0) + (was ? 1 : 0);
+                    both += was || exact ? 1 : 0;
+                }
+            print(nm, c, "one of the two readers", both, Fmt.F("%.0f s", time() - t0));
+        }
+    }
+
+    // rcread.py:1737
+    public static void main(Lst<string> argv) {
+        var (A, o) = rclow.args(argv.Cut(1));
+        if (argv[0] == "bench") { string t = (string)o.Pop("tag", "new"); long n = whole(o.Pop("procs", 2)); bench(A, t, n, o); return; }
+        if (argv[0] == "show")
+            foreach (string a in A) {
+                var r = one((a, o));
+                print(r.StrOr("text", ""));
+                print(new Obj(r.Items.Where(x => x.k != "text")));
+            }
+        else if (argv[0] == "rt") {
+            string tag = (string)o.Pop("tag", "read"); long procs = whole(o.Pop("procs", 2));
+            using var f = writer(rcpath.in_project($"runs/low/{tag}.jsonl"));
+            double t0 = time(); var tot = new Dict<string, long>();
+            foreach (string nm in A) {
+                var c = new Dict<string, long> { { "n", 0 }, { "low", 0 }, { "exact", 0 } };
+                foreach (var x in Pool.map("rcread.job", rcprint.sample(nm).Cut(0, whole(o.Get("n", 9999))).Select(a => (object?)new Tup(a, Val.Of(o))), procs)) {
+                    var r = x.As<Obj>()!;
+                    r["s"] = nm;
+                    f.WriteLine(Json.dumps(r));
+                    f.Flush();
+                    c["n"]++;
+                    c["low"] += r.Get("low") == 0 ? 1 : 0;
+                    c["exact"] += r.Get("rows") == 0 ? 1 : 0;
+                    foreach (string k in new[] { "unsup", "bug", "err" }) c[k] = c.Get(k, 0) + (r.Has(k) ? 1 : 0);
+                }
+                print(nm, c, Fmt.F("%.0f s", time() - t0));
+                foreach (var (k, v) in c.Items) tot[k] = tot.Get(k, 0) + v;
+            }
+            print("total", tot);
+        }
+    }
+}

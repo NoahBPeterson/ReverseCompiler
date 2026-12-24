@@ -35,6 +35,7 @@ import rcmem  # noqa: E402
 import rcsub  # noqa: E402
 import rctype  # noqa: E402
 import rcwhole  # noqa: E402
+import rcagg  # noqa: E402
 
 VAR = re.compile(r"\b[av]\d+\b")
 DEF = re.compile(r"^(?:auto )?(v\d+|a\d+) = (.*);$")
@@ -230,7 +231,7 @@ class Src:
         if text is None:
             return
         L = text.split("\n")
-        i = next(k for k, ln in enumerate(L) if " rt_fn(" in ln and not ln.endswith(";"))
+        i = next(k for k, ln in enumerate(L) if (" rt_fn(" in ln or "::rt_fn(" in ln) and not ln.endswith(";"))
         self.head = L[:i + 1]
         j = i + 2
         while j < len(L) and re.match(r"^    [^=(]*\b[av]\d+(\[[^\]]*\])?;$", L[j]) and not L[j].strip().startswith("return"):
@@ -491,7 +492,7 @@ def scope(V):
         F, use, at = frame(s), {}, {}
         for v in F:
             use[v] = {i for i, ln in enumerate(s.body) if re.search(r"\b%s\b" % v, ln)}
-            j = next((i for i in use[v] if re.search(r"\b%s(\[[^\]]*\])?;$" % v, s.body[i]) and not re.search(r"[=(]", s.body[i])), None)
+            j = next((i for i in sorted(use[v]) if re.search(r"\b%s(\[[^\]]*\])?;$" % v, s.body[i]) and not re.search(r"[=(]", s.body[i])), None)
             at[v] = -1 if j is None else block(s, {j})
         for v in V:
             use.setdefault(v, {i for i, ln in enumerate(s.body) if re.search(r"\b%s\b" % v, ln)})
@@ -801,7 +802,10 @@ def name(ln, n, x):
         i = at[n]
         o = s.copy()
         v = o.new()
-        o.body[i] = o.body[i].replace(x, v)
+        c = len(x) + 3 if ln.startswith(x + " = ") else 0          # (the place stored to stays)
+        if x not in ln[c:]:
+            return None
+        o.body[i] = ln[:c] + ln[c:].replace(x, v)
         o.body.insert(i, "auto %s = %s;" % (v, x))
         return o
     return f
@@ -981,6 +985,7 @@ def alternatives(s, far=3):
     if CALLS != "0":
         import rccall
         M += rccall.alternatives(s)
+    M += rcagg.alternatives(s)
     for v in defs:
         if v[0] == "v" and (s.type(v)[0] in SCALAR and not s.type(v)[1] or s.type(v)[0] is None) and not any("&" + v in ln for ln in B):
             M.append(("object", "object %s" % v, wrapped(v)))
@@ -1033,7 +1038,7 @@ def alternatives(s, far=3):
     for v, O in off.items():
         K = sorted(O)
         for i, c in enumerate(K):
-            for n in {8 * 2, 64, 1 << 20}:
+            for n in (8 * 2, 1 << 20, 64):
                 if sum(O[k] for k in K[i:] if k < c + n) > 1 and c >= 8:
                     M.append(("base", "address %s+%d %d" % (v, c, n), based(v, c, n)))
     had = set()
@@ -1115,7 +1120,7 @@ def skeleton(r):
 
 FAIL = (1 << 20, 1 << 20, 1 << 20)
 LATENT = ("inline", "reload", "loop", "scope", "exit", "split", "else", "known", "home", "unshare", "result", "volatile", "swap",
-          "head", "own", "count", "keep", "tail", "object", "whole", "apart", "flag", "via", "type", "behind", "dup", "fork", "hole")       # kinds whose effect may show only together with another one
+          "head", "own", "count", "keep", "tail", "object", "whole", "apart", "flag", "via", "type", "behind", "dup", "fork", "hole", "built", "thru")       # kinds whose effect may show only together with another one
 
 
 SCHED = os.environ.get("RC_SCHED", "0") != "0"               # exchanges called for by the scheduler's order
@@ -1207,14 +1212,18 @@ def reach(s, o, H):
     return min(abs(h - t) for h in H for t in T)
 
 
-def search(s, va, size, flags, cap=200, rounds=6, secs=12.0, log=None, width=3, first=3, deep=False):
+def search(s, va, size, flags, cap=200, rounds=6, secs=12.0, log=None, width=3, first=3, deep=False, texts=0):
     """best source found by applying alternatives -> (rows, Src, texts tried)
 
     A compiler pass that works before the register allocator is judged by what it leaves behind, not by the registers:
-    while more than `first` rows differ in structure, those are counted first, the rows as they are only afterwards."""
+    while more than `first` rows differ in structure, those are counted first, the rows as they are only afterwards.
+    texts: end after this number of texts; the clock decides nothing then (runs that are compared with each other)."""
     t0 = time.time()
     cost, text = {}, {}
     tried = 0
+
+    def over(share=1.0):
+        return tried > texts * share if texts else time.time() - t0 > secs * share
 
     def judge(L):
         nonlocal tried
@@ -1234,7 +1243,7 @@ def search(s, va, size, flags, cap=200, rounds=6, secs=12.0, log=None, width=3, 
     phases = [True, False] if first is not None and FAIL > sc and sc[2] > first else [False]
     top = (sc, s)
     for early in phases:
-        lim = secs * (0.6 if early else 1)
+        lim = 0.6 if early else 1
 
         def key(c):
             return (c[2], c[0], c[1]) if early else c
@@ -1246,11 +1255,11 @@ def search(s, va, size, flags, cap=200, rounds=6, secs=12.0, log=None, width=3, 
             beam = [top]
         stale = 0
         for rd in range(rounds):
-            if top[0][0] == 0 or time.time() - t0 > lim:
+            if top[0][0] == 0 or over(lim):
                 break
             new = {}
             for k, (sc, st) in enumerate(beam):
-                if (early, st.text()) in done or time.time() - t0 > lim:
+                if (early, st.text()) in done or over(lim):
                     continue
                 done.add((early, st.text()))
                 F = focus(st, va, size, flags) if FOCUS != "0" and not early else None
@@ -1364,7 +1373,7 @@ def search(s, va, size, flags, cap=200, rounds=6, secs=12.0, log=None, width=3, 
         def batches():
             J = []
             for d, _r, kind, name, f, o in C:
-                if kind == "order" or time.time() - t0 > secs:
+                if kind == "order" or over():
                     continue
                 for k2, n2, g in alternatives(o):
                     if (k2, n2) not in names and k2 != "order":
@@ -1389,7 +1398,7 @@ def search(s, va, size, flags, cap=200, rounds=6, secs=12.0, log=None, width=3, 
                         J = []
             yield J
         for J in batches():
-            if time.time() - t0 > secs:
+            if over():
                 break
             R = judge([o for o, _n in J]) if J else []
             for (o, nm), r in zip(J, R):
@@ -1399,13 +1408,13 @@ def search(s, va, size, flags, cap=200, rounds=6, secs=12.0, log=None, width=3, 
                 i = min(w, key=lambda i: R[i])
                 return R[i], J[i][0]
         return None
-    while deep and top[0][0] and time.time() - t0 < secs - 1:
+    while deep and top[0][0] and not over(1 - 1 / secs):
         w = second()
         if w is None:
             break
         top = w
-        if top[0][0] and time.time() - t0 < secs - 1:
-            r, o, n = search(top[1], va, size, flags, cap, rounds, secs - (time.time() - t0), None, width, None, False)
+        if top[0][0] and not over(1 - 1 / secs):
+            r, o, n = search(top[1], va, size, flags, cap, rounds, secs - (time.time() - t0), None, width, None, False, max(texts - tried, 1) if texts else 0)
             tried += n
             if r < top[0][0]:
                 top = ((r,) + top[0][1:], o)
@@ -1465,10 +1474,16 @@ def made(addr, q, A, L0, opts=None):
     kn = p.pop("known", None)
     ix = p.pop("idx", None)
     wh = p.pop("whole", (opts or {}).get("whole", WHOLE))
+    mm = p.get("mm", "")
     up = {k: v for k, v in p.items() if k not in rclow.PRINT and not (re.match(r"a\d+$", k) and v == A[k][0])}
     p = dict(opts or {}, **p)
     L = rclow.Lift(addr, dict(opts or {}, **up), dec=L0.dec) if up else L0
     t = rclow.text(addr, p, L)
+    if L.rv is not None:                                      # an object returned by value
+        c = rcagg.returned()(Src(t))
+        if c is None:
+            return made(addr, dict(q, rv="0"), dict(A, rv=("0",)), L0, opts)
+        t = rcagg.lined(c).text()
     if "U_v" in t:
         s = Src(t)
         c = rcwhole.certain(s)
@@ -1490,6 +1505,8 @@ def made(addr, q, A, L0, opts=None):
         t = rcalt.knowns(Src(t)).text()
     if ix != "0" and (opts or {}).get("idx") != "0" and "do {" in t:
         t = rcloop.indexed(Src(t)).text()
+    if p.get("mm") != "0" and "*(__m128*)" in t:
+        t = rcagg.vectors(t, mm, L.ins)
     van = p.get("van") or "25"
     if van != "0" and rckeep.empty(L.fn):
         t = rckeep.objects(Src(t), DEF, CALL, block, opens, simple, int(van)).text()
@@ -1651,7 +1668,7 @@ def one(q):
             if v[3] not in texts and v[0] <= L[0][0] + 2:
                 texts.add(v[3])
                 tops.append(v)
-        secs = float(opts.get("secs", 12))
+        secs, texts = float(opts.get("secs", 12)), int(opts.get("texts", 0))
         F = {}                                                # the best text of every partition of the frame
         for v in L:
             if v[0] <= L[0][0] * 1.5 + 6:
@@ -1661,14 +1678,14 @@ def one(q):
             S = []
             for v in sorted(F.values(), key=lambda v: v[0]):
                 lg = []
-                b, s, n = search(Src(v[3]), int(addr, 16), r["size"], v[2], log=lg, secs=secs / 6, rounds=2)
+                b, s, n = search(Src(v[3]), int(addr, 16), r["size"], v[2], log=lg, secs=secs / 6, rounds=2, texts=texts // 6)
                 tried += n
                 S.append((b, len(S), v, s, lg))
                 if b == 0:
                     break
             S = [(v, s, lg) for _b, _i, v, s, lg in sorted(S, key=lambda x: x[:2])[:2]]
         for v, s, lg in S:
-            b, s, n = search(s or Src(v[3]), int(addr, 16), r["size"], v[2], log=lg, secs=secs)
+            b, s, n = search(s or Src(v[3]), int(addr, 16), r["size"], v[2], log=lg, secs=secs, texts=texts)
             tried += n
             if best is None or b < best:
                 best, src, log = b, s, lg

@@ -219,6 +219,8 @@ class Ctx:
             if not D and e[0] == "v":
                 return {"U"}
             return r.union(*[self.reach(x, seen + (e,)) for x in D])
+        if e == "this":                                       # a member function (rcagg.returned)
+            return {"F"}
         if re.match(r"^-?\d", e) or e[:1] in "!":
             return set()
         if e[:1] in "~-":

@@ -1,0 +1,650 @@
+/// <summary>Game function as data for the reverse compiler: instructions (own operand records over capstone), basic blocks,
+/// stack-pointer offsets and the frame's memory objects. No third-party lifter.
+/// 
+/// Offsets of stack locations are relative to the stack pointer at function entry (E): [E+0] = return address,
+/// [E+8 .. E+0x28) = the four home slots, [E+0x28 ..) = stack parameters, negative = this function's frame.</summary>
+public static partial class rcfn {
+    public static readonly Cs MD = new(64);
+
+    public static readonly Lst<string> G64 = "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15".Words();
+    /// <summary>capstone register name -> (canonical 64-bit name, bits, high byte)</summary>
+    public static readonly Dict<string, (string, long, bool)> REG = registers();
+    // rcfn.py:20
+    static Dict<string, (string, long, bool)> registers() {
+        Dict<string, (string, long, bool)> REG = new();
+        foreach (var _n in G64) REG[_n] = (_n, 64, false);
+        foreach (var (_n64, _n) in zip(G64, "eax ecx edx ebx esp ebp esi edi r8d r9d r10d r11d r12d r13d r14d r15d".Words())) REG[_n] = (_n64, 32, false);
+        foreach (var (_n64, _n) in zip(G64, "ax cx dx bx sp bp si di r8w r9w r10w r11w r12w r13w r14w r15w".Words())) REG[_n] = (_n64, 16, false);
+        foreach (var (_n64, _n) in zip(G64, "al cl dl bl spl bpl sil dil r8b r9b r10b r11b r12b r13b r14b r15b".Words())) REG[_n] = (_n64, 8, false);
+        foreach (var (_n64, _n) in zip(G64, "ah ch dh bh".Words())) REG[_n] = (_n64, 8, true);
+        foreach (var _i in range(16)) REG[$"xmm{_i}"] = ($"xmm{_i}", 128, false);
+        return REG;
+    }
+
+    public static readonly Lst<string> ARG_G = ["rcx", "rdx", "r8", "r9"];
+    public static readonly Lst<string> ARG_X = ["xmm0", "xmm1", "xmm2", "xmm3"];
+    public static readonly Lst<string> VOLATILE = ["rax", "rcx", "rdx", "r8", "r9", "r10", "r11", .. range(6).Select(i => $"xmm{i}")];
+    public static readonly Lst<string> SAVED = ["rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15", .. range(6, 16).Select(i => $"xmm{i}")];
+    public static readonly Dict<string, string> CC = new([("o", "o"), ("no", "no"), ("b", "b"), ("c", "b"), ("nae", "b"), ("ae", "ae"), ("nb", "ae"), ("nc", "ae"), ("e", "e"), ("z", "e"),
+        ("ne", "ne"), ("nz", "ne"), ("be", "be"), ("na", "be"), ("a", "a"), ("nbe", "a"), ("s", "s"), ("ns", "ns"), ("p", "p"), ("pe", "p"),
+        ("np", "np"), ("po", "np"), ("l", "l"), ("nge", "l"), ("ge", "ge"), ("nl", "ge"), ("le", "le"), ("ng", "le"), ("g", "g"),
+        ("nle", "g")]);
+    public static readonly Dict<string, string> NEG = new([("o", "no"), ("no", "o"), ("b", "ae"), ("ae", "b"), ("e", "ne"), ("ne", "e"), ("be", "a"), ("a", "be"), ("s", "ns"), ("ns", "s"),
+        ("p", "np"), ("np", "p"), ("l", "ge"), ("ge", "l"), ("le", "g"), ("g", "le")]);
+
+    public static long COOKIE = 0x1438cc190, CHECK = 0x1429377c0;     // /GS: the security cookie and the function that tests it
+
+    // rcfn.py:49
+    public partial class Unsupported(string m = "") : PyError(m) { }
+
+    // rcfn.py:53
+    public partial class Op : IRepr {
+        public string k;
+        public string? reg, @base, index, seg;
+        public long? target;
+        public long w;
+        public bool hi;
+        public long val, disp;
+        public long scale = 1;
+
+        // rcfn.py:56
+        public Op(string k) => this.k = k;
+
+        // rcfn.py:64
+        public string Repr() {
+            if (k == "r") return F("%s:%d", reg, w);
+            if (k == "i") return F("#%x", val);
+            return F("[%s%s%s%+#x]:%d", on(@base) ? @base : "", on(index) ? "+" : "", on(index) ? F("%s*%d", index, scale) : "", disp, w);
+        }
+    }
+
+    // rcfn.py:73
+    public partial class Ins : IRepr {
+        public long idx, addr, size;
+        public string mn = null!;
+        public Lst<Op> ops = null!;
+        public Bytes raw = null!;
+        public bool @lock, rep;
+        public string text = null!;
+        public bool rexw;
+        /// <summary>why the reader has no record for an operand of it</summary>
+        public string? bad;
+
+        // rcfn.py:76
+        public string Repr() => F("%x %s", addr, text);
+    }
+
+    // rcfn.py:80
+    public partial class Block : IRepr {
+        public long idx, start, end;
+        public Lst<long> succ = null!, pred = null!;
+        public string term = null!;
+        public long addr;
+
+        // rcfn.py:83
+        public string Repr() => F("B%d[%d:%d %s -> %s]", idx, start, end, term, succ);
+    }
+
+    // rcfn.py:87
+    public static Ins _ins(CsInsn i, long idx) {
+        var x = new Ins();
+        (x.idx, x.addr, x.size, x.raw) = (idx, i.address, i.size, i.bytes);
+        x.bad = null;
+        string mn = i.mnemonic;
+        x.@lock = mn.StartsWith("lock ");
+        x.rep = mn.StartsWith("rep ", "repne ", "repe ");
+        if (x.@lock) mn = mn.Cut(5);
+        if (mn is "repz ret" or "rep ret") mn = "ret";        // the two-byte return (branch predictor padding)
+        x.mn = mn;
+        x.text = F("%s %s", i.mnemonic, i.op_str);
+        x.rexw = (i.rex & 8) != 0;
+        x.ops = [];
+        foreach (var o in i.operands) {
+            Op p;
+            if (o.type == capstone.X86_OP_REG) {
+                string? n = i.reg_name(o.reg);
+                if (n is null || !REG.Has(n)) throw new Unsupported(F("register %s", n));
+                p = new Op("r");
+                (p.reg, p.w, p.hi) = REG[n];
+                if (p.w == 128) p.w = 128;
+            } else if (o.type == capstone.X86_OP_IMM) {
+                p = new Op("i");
+                p.val = o.imm;
+                p.w = o.size * 8;
+            } else {
+                p = new Op("m");
+                p.w = o.size * 8;
+                if (o.mem.segment != 0) p.seg = i.reg_name(o.mem.segment);
+                string? b = o.mem.@base != 0 ? i.reg_name(o.mem.@base) : null;
+                if (b == "rip") {
+                    p.@base = "rip";
+                    p.target = i.address + i.size + o.mem.disp;
+                } else if (on(b)) {
+                    if (!REG.Has(b) || REG[b].Item2 != 64) throw new Unsupported(F("address register %s", b));
+                    p.@base = b;
+                }
+                if (o.mem.index != 0) {
+                    string? n = i.reg_name(o.mem.index);
+                    if (n is null || !REG.Has(n) || REG[n].Item2 != 64) throw new Unsupported(F("index register %s", n));
+                    p.index = n;
+                    p.scale = o.mem.scale;
+                }
+                p.disp = o.mem.disp;
+            }
+            x.ops.Add(p);
+        }
+        return x;
+    }
+
+    // rcfn.py:139
+    public partial class Fn {
+        public long va, size;
+        public rcpe.Image im;
+        public Lst<Ins> ins;
+        /// <summary>address -> index of the instruction</summary>
+        public Dict<long, long> at;
+        public rcpe.Unwind unwind;
+        public rceh.Info? eh;
+        /// <summary>frame cells that belong to the compiler</summary>
+        public Set<long> wall;
+        /// <summary>those that hold copies for the cleanup code (8 bytes) or a flag</summary>
+        public Set<long> copies;
+        public Dict<long, Dict<string, long>> alias;
+        public Dict<long, Switch> switches = null!;
+        public Set<long> sw_ins = null!;
+        public Dict<long, long> sw_at = null!;
+        public long code_end;
+        public Lst<Block> all_blocks = null!, blocks = null!;
+        public Dict<long, long> first = null!;
+        public Set<long> reach = null!;
+        public Set<long> rsp_lost = null!;
+        public Dict<long, long> chkstk = null!;
+        public Dict<long, long?> rsp = null!;
+        public long frame, prolog_end;
+
+        // rcfn.py:140
+        public Fn(long va, long size) {
+            (this.va, this.size) = (va, size);
+            var im = rcpe.image();
+            this.im = im;
+            var code = im.read(va, size);
+            ins = [];
+            try {
+                foreach (var i in MD.disasm(code, va)) {
+                    try {
+                        ins.Add(_ins(i, ins.Count));
+                    } catch (Unsupported ex) {
+                        // an operand this reader has no record for: an error only when the instruction is reachable
+                        // (the bytes behind the code are jump tables, decoded as whatever they look like)
+                        var x = new Ins();
+                        (x.idx, x.addr, x.size, x.raw) = (ins.Count, i.address, i.size, i.bytes);
+                        (x.mn, x.ops, x.@lock, x.rep, x.rexw) = ("(bad)", [], false, false, false);
+                        (x.text, x.bad) = (F("%s %s", i.mnemonic, i.op_str), ex.Message);
+                        ins.Add(x);
+                    }
+                }
+            } catch (CsError ex) {
+                throw new Unsupported(F("decode %s", ex.Message));
+            }
+            _conditional();
+            at = ins.ToDict(x => x.addr, x => x.idx);
+            unwind = im.unwind(va) ?? new();
+            _switches();
+            _blocks();
+            _stack();
+            eh = null;
+            wall = [];
+            copies = [];
+            bool cxx = unwind.handler_rva is long h && rcpe.cxx_handlers().Has(h);
+            bool gs = env("RCOBJ_gs") != "0" && any(ins, x => any(x.ops, o => o.target == COOKIE));
+            alias = cxx || gs ? _aliases() : new();
+            if (gs) _cookie();
+            if (cxx) _states();
+        }
+
+        /// <summary>`jcc F` to another function is `if (..) return F(..);` with the arguments in place and no frame: LoFinalTryCallRetToJmp
+        /// 1016cba0 makes the call a jump, and a branch around nothing but a jump is turned round and goes to F itself.  The jump
+        /// gets its block back, directly behind the branch (the six bytes of the branch hold both)</summary>
+        // rcfn.py:177
+        public void _conditional() {
+            long lo = va, hi = va + size; Lst<Ins> @out = [];
+            foreach (var x in ins) {
+                @out.Add(x);
+                if (x.mn[0] == 'j' && CC.Has(x.mn.Cut(1)) && on(x.ops) && x.ops[0].k == "i" && x.size == 6 && !(lo <= x.ops[0].val && x.ops[0].val < hi)) {
+                    var raw = new Bytes([0xe9]) + U32((x.ops[0].val - (x.addr + 6)) & 0xffffffff);
+                    var y = next(MD.disasm(raw, x.addr + 1));
+                    (x.mn, x.ops[0].val, x.size) = ("j" + NEG[CC[x.mn.Cut(1)]], x.addr + 6, 1);
+                    x.text = F("%s 0x%x", x.mn, x.addr + 6);
+                    @out.Add(_ins(y, 0));
+                }
+            }
+            foreach (var (n, x) in enumerate(@out)) x.idx = n;
+            ins = @out;
+        }
+
+        // ---- frame cells the compiler made
+        static long? has(Dict<string, long> d, string? r) => r is not null && d.TryGet(r, out long e) ? e : null;
+
+        /// <summary>{instruction index: {register: distance of its value from the entry stack pointer}}: a copy of rsp the prologue makes,
+        /// rbp of a large frame, r11 of the epilogue</summary>
+        // rcfn.py:195
+        public Dict<long, Dict<string, long>> _aliases() {
+            Dict<long, Dict<string, long>> @out = new(), at = new(); Lst<long> work = [];
+            var bl = blocks.ToDict(b => b.idx, b => b);
+            long? first = on(bl) ? min(bl, i => bl[i].start) : null;
+            if (first is long f) {
+                at[f] = new();
+                work = [f];
+            }
+            long turns = 0;
+            while (on(work) && turns < 40 * bl.Count) {
+                turns += 1;
+                var b = bl[work.Pop()];
+                Dict<string, long> fr = new(at[b.idx]);
+                foreach (var k in range(b.start, b.end)) {
+                    var x = ins[k];
+                    @out[k] = new(fr);
+                    if (x.mn == "call") {
+                        fr = new(fr.Items.Where(q => !VOLATILE.Contains(q.k)));
+                        continue;
+                    }
+                    if (x.mn is "mul" or "imul" or "div" or "idiv" or "cdq" or "cqo" or "cdqe" or "xchg" or "cmpxchg")
+                        foreach (var q in new[] { "rax", "rdx" }) fr.Pop(q, 0);
+                    if (!on(x.ops) || x.ops[0].k != "r" || x.mn is "cmp" or "test" or "push") continue;
+                    var (r, o) = (x.ops[0], x.ops.Count > 1 ? x.ops[1] : null); long? e = null;
+                    if (r.w == 64 && o is not null && rsp.Get(k) is not null) {
+                        if (x.mn == "mov" && o.k == "r") e = o.reg == "rsp" ? rsp[k] : has(fr, o.reg);
+                        else if (x.mn == "lea" && !on(o.index)) {
+                            long? a = o.@base == "rsp" ? rsp[k] : has(fr, o.@base);
+                            e = a is null ? null : a + o.disp;
+                        }
+                    }
+                    if (e is not long v || r.reg == "rsp") fr.Pop(r.reg!, 0);
+                    else fr[r.reg!] = v;
+                }
+                foreach (var s in b.succ) {
+                    if (!bl.Has(s)) continue;
+                    var now = !at.Has(s) ? fr : new(at[s].Items.Where(q => has(fr, q.k) == q.v));
+                    if (!at.Has(s) || now != at[s]) {
+                        at[s] = new(now);
+                        work.Add(s);
+                    }
+                }
+            }
+            return @out;
+        }
+
+        /// <summary>distance of a memory operand from the entry stack pointer, None when it is no plain frame cell</summary>
+        // rcfn.py:240
+        public long? incell(Ins x, Op o) {
+            if (o.k != "m" || on(o.index) || !on(o.@base) || rsp.Get(x.idx) is null) return null;
+            long? a = o.@base == "rsp" ? rsp[x.idx] : alias.TryGet(x.idx, out var d) ? has(d, o.@base) : null;
+            return a is null ? null : a + o.disp;
+        }
+
+        /// <summary>/GS: the copy of the cookie in the frame and its test in front of a return</summary>
+        // rcfn.py:247
+        public void _cookie() {
+            var ins = this.ins;
+            static bool uses(Ins y, string? r) => any(y.ops, o => o.k == "r" && o.reg == r || o.k == "m" && (o.@base == r || o.index == r));
+            foreach (var (k, x) in enumerate(ins)) {
+                if (x.mn == "mov" && x.ops.Count == 2 && x.ops[0].k == "r" && x.ops[1].k == "m" && x.ops[1].target == COOKIE) {
+                    string? r = x.ops[0].reg;
+                    Lst<Ins> U = new(ins.Cut(k + 1, k + 24).Where(y => uses(y, r)).Take(2));
+                    if (U.Count == 2 && U[0].mn == "xor" && U[0].ops[1].k == "r" && U[0].ops[1].reg == "rsp" && U[1].mn == "mov" && incell(U[1], U[1].ops[0]) is long c) {
+                        wall.Add(c);
+                        foreach (var y in new Lst<Ins> { x } + U) (y.mn, y.ops) = ("nop", []);
+                    }
+                } else if (x.mn == "call" && x.ops[0].k == "i" && x.ops[0].val == CHECK) {
+                    Lst<Ins> U = new(reversed(ins.Cut(max(0, k - 24), k)).Where(y => uses(y, "rcx")).Take(2));
+                    if (U.Count == 2 && U[0].mn == "xor" && U[0].ops[1].k == "r" && U[0].ops[1].reg == "rsp" && U[1].mn == "mov" && incell(U[1], U[1].ops[1]) is long c && wall.Has(c))
+                        foreach (var y in new Lst<Ins> { x } + U) (y.mn, y.ops) = ("nop", []);
+                }
+            }
+        }
+
+        static readonly Dict<long, string> arg = new([(8, "rcx"), (16, "rdx"), (24, "r8"), (32, "r9")]);
+
+        // ---- C++ exception states
+        /// <summary>what the compiler adds for its exception tables is taken out: the state word (-2 stored once) and the copies of
+        /// variables it keeps in the frame for the cleanup code only</summary>
+        // rcfn.py:270
+        public void _states() {
+            eh = rceh.info(va);
+            if (eh is null) return;
+            var (R, _) = rceh.cells(va);
+            Dict<long, Lst<(Ins, bool)>> use = new(); long word = eh.help - rceh.depth(va);
+            foreach (var x in ins)
+                foreach (var (i, o) in enumerate(x.ops))
+                    if (incell(x, o) is long e) {
+                        bool plain = x.mn == "mov" && i == 0;
+                        if (plain && x.ops[1].k == "i" && (x.ops[1].val & 0xffffffff) == 0xfffffffe && e == word) {
+                            (x.mn, x.ops) = ("nop", []);
+                            wall.Add(e);
+                            break;
+                        }
+                        use.SetDefault(e, () => []).Add((x, plain));
+                    }
+            eh.flag = [];                                     // the result of the function is built: its flag is set
+            foreach (var e in rceh.flagcells(va)) {
+                var U = use.Get(e, []);
+                if (U.Count > 1 && all(U, q => q.Item2)) eh.flag.Update(U.Cut(1).Select(q => q.Item1.idx));
+            }
+            Lst<long> P = env("RCOBJ_pin") != "0" ? rceh.pins(va) : [];
+            eh.pin = new();                                   // instruction -> (number of the cell, register): address of an object
+            foreach (var e in R) {
+                var U = use.Get(e, []);
+                if (on(U) && all(U, q => q.Item2)) {
+                    if (e < 0) {
+                        wall.Add(e);
+                        copies.Add(e);
+                    }
+                    foreach (var (x, _) in U) {
+                        if (x.ops[1].k == "r" && x.ops[1].reg == arg.Get(e) && rsp.Get(x.idx) == 0) continue;       // the parameter itself, stored in front of the prologue
+                        if (P.Contains(e) && x.ops[1].k == "r") eh.pin[x.idx] = (P.Index(e), x.ops[1].reg!);
+                        if (x.ops[1].k == "r") (eh.cell ??= new())[x.idx] = (x.ops[1].reg!, fdiv(x.ops[1].w, 8));
+                        (x.mn, x.ops) = ("nop", []);
+                    }
+                }
+            }
+        }
+
+        // ---- jump tables
+        /// <summary>The dispatch of a `switch` through a jump table. The compiler puts the tables behind the function's code
+        /// and addresses them from the image base:
+        ///     cmp I, N / ja default                      (absent when the default cannot be reached)
+        ///     lea R, [__ImageBase]
+        ///   [ movzx I, byte ptr [R + J + bytes] ]         two levels: case value -> entry number
+        ///     mov T, dword ptr [R + I*4 + table]          entry: RVA of the case's code
+        ///     add T, R / jmp T
+        /// self.switches: index of the `jmp T` -> {reg (register that holds the switch value at instruction `at`),
+        /// targets (instruction index per value 0..N), default (instruction index or None), guard (index of the ja)}</summary>
+        // rcfn.py:313
+        public void _switches() {
+            var (ins, im) = (this.ins, this.im);
+            long lo = va, hi = va + size;
+            switches = new();
+            sw_ins = [];                                      // instructions that only compute the jump
+            sw_at = new();                                    // instruction that reads the switch value -> index of the jmp
+            Lst<Switch> found = [];
+
+            static bool flow(Ins y) => on(y.bad) || y.mn is "call" or "ret" or "jmp" or "int3" || y.mn[0] == 'j' && CC.Has(y.mn.Cut(1));
+            static bool writes(Ins y, string? reg) => on(y.ops) && y.ops[0].k == "r" && y.ops[0].reg == reg && y.mn is not ("cmp" or "test" or "push");
+            bool within(long t) => lo <= t && t < hi;
+
+            foreach (var x in ins) {
+                if (on(x.bad) || x.mn != "jmp" || x.ops[0].k != "r" || x.rexw) continue;
+                string? T = x.ops[0].reg; long j = x.idx;
+                long? add = null, mov = null, mz = null;
+                string? R = null, I = null, J = null;
+                long D = 0, D2 = 0;
+                long k = j - 1;
+                while (k >= max(0, j - 24)) {
+                    var y = ins[k];
+                    if (flow(y)) break;
+                    if (add is null) {
+                        if (y.mn == "add" && y.ops.Count == 2 && y.ops[0].k == "r" && y.ops[0].reg == T && y.ops[0].w == 64 && y.ops[1].k == "r") (add, R) = (k, y.ops[1].reg);
+                        else if (writes(y, T)) break;
+                    } else if (mov is null) {
+                        var o = y.ops.Count == 2 ? y.ops[1] : null;
+                        if (y.mn == "mov" && y.ops[0].k == "r" && y.ops[0].reg == T && y.ops[0].w == 32 && o!.k == "m" && o.@base == R && on(o.index) && o.scale == 4 && within(im.@base + o.disp))
+                            (mov, I, D) = (k, o.index, o.disp);
+                        else if (writes(y, T) || writes(y, R)) break;
+                    } else {
+                        var o = y.ops.Count == 2 ? y.ops[1] : null;
+                        if (y.mn == "movzx" && y.ops[0].k == "r" && y.ops[0].reg == I && o!.k == "m" && o.w == 8 && on(o.index) && o.scale == 1 && (R == o.@base || R == o.index) && within(im.@base + o.disp)) {
+                            (mz, J, D2) = (k, o.@base == R ? o.index : o.@base, o.disp);
+                            break;
+                        }
+                        if (writes(y, I)) break;
+                    }
+                    k -= 1;
+                }
+                if (mov is null) continue;
+                long first = mz ?? mov.Value;
+                string? reg = mz is not null ? J : I;
+                // the bound: `cmp reg, N` + `ja default` ahead of the lookup (the value may be widened in between)
+                long? N = null, @default = null, guard = null;
+                string? creg = reg;
+                k = first - 1;
+                while (k >= max(0, first - 16)) {
+                    var y = ins[k];
+                    if (on(y.bad)) break;
+                    if (y.mn[0] == 'j' && CC.Get(y.mn.Cut(1)) == "a") {
+                        long q = k - 1;
+                        while (q >= max(0, k - 4) && ins[q].mn is "mov" or "lea" or "movzx" or "movsxd" or "movsx" or "movaps" or "movss" or "movsd" or "movups") q -= 1;
+                        var c = ins[q];
+                        if (q >= 0 && c.mn == "cmp" && c.ops[0].k == "r" && c.ops[0].reg == creg && c.ops[1].k == "i") {
+                            (N, guard) = (c.ops[1].val, k);
+                            @default = y.ops[0].val;
+                        }
+                        break;
+                    }
+                    if (flow(y)) break;
+                    if (writes(y, creg)) {
+                        if (y.mn is "mov" or "movsxd" or "movzx" or "movsx" && y.ops[1].k == "r") creg = y.ops[1].reg;
+                        else break;
+                    }
+                    k -= 1;
+                }
+                found.Add(new Switch {
+                    jmp = j, reg = reg!, at = first, N = N, @default = @default, guard = guard,
+                    table = im.@base + D, bytes = mz is not null ? im.@base + D2 : null,
+                    ins = new(new[] { add, mov, mz }.Where(q => q is not null).Select(q => q!.Value))
+                });
+            }
+            if (!on(found)) return;
+            var starts = sorted(new Set<long>(found.Select(f => f.table)) | new Set<long>(found.Where(f => f.bytes is not null).Select(f => f.bytes!.Value)));
+            long data = starts[0];
+            Set<long> code = new(ins.Where(y => y.addr < data && !on(y.bad)).Select(y => y.addr));
+
+            long room(long a) => next(starts.Where(q => q > a), hi) - a;
+            long entry(long tab, long n) => im.@base + (long)im.read(tab + 4 * n, 4).ToInt();
+
+            foreach (var f in found) {
+                long tab = f.table; Lst<long> tg;
+                if (f.bytes is long bytes) {
+                    long n = f.N is not null ? f.N.Value + 1 : room(bytes);
+                    if (n > room(bytes)) throw new Unsupported("switch table bound");
+                    Lst<long> sel = new(im.read(bytes, n).b.Select(q => (long)q));
+                    if (max(sel) * 4 + 4 > room(tab)) throw new Unsupported("switch table bound");
+                    tg = new(sel.Select(q => entry(tab, q)));
+                } else {
+                    long lim = fdiv(room(tab), 4);
+                    if (f.N is long N) {
+                        if (N + 1 > lim) throw new Unsupported("switch table bound");
+                        tg = new(range(N + 1).Select(q => entry(tab, q)));
+                    } else {
+                        tg = [];
+                        foreach (var q in range(lim)) {
+                            long t = entry(tab, q);
+                            if (!code.Has(t)) break;
+                            tg.Add(t);
+                        }
+                    }
+                }
+                if (!on(tg) || any(tg, t => !code.Has(t))) throw new Unsupported("switch table entry outside the function's code");
+                if (f.@default is long d && !code.Has(d)) throw new Unsupported("switch default outside the function's code");
+                f.targets = new(tg.Select(t => at[t]));
+                f.@default = f.@default is long d2 ? at[d2] : null;
+                switches[f.jmp] = f;
+                sw_ins.Update(f.ins);
+                sw_at[f.at] = f.jmp;
+            }
+            this.ins = new(ins.Where(y => y.addr < data));
+            at = this.ins.ToDict(y => y.addr, y => y.idx);
+            code_end = data;
+        }
+
+        // ---- control flow
+        // rcfn.py:453
+        public void _blocks() {
+            var ins = this.ins; long lo = va, hi = va + size;
+            long n = ins.Count;
+            if (n == 0) throw new Unsupported("no instructions");
+            Set<long> heads = [0];
+            Dict<long, (string, long, Lst<long>?)> kind = new();
+            foreach (var x in ins) {
+                string mn = x.mn;
+                if (mn == "jmp") {
+                    var o = x.ops[0];
+                    if (o.k == "i" && lo <= o.val && o.val < hi) {
+                        if (!at.Has(o.val)) throw new Unsupported("jump into an instruction");
+                        kind[x.idx] = ("jmp", at[o.val], null);
+                        heads.Add(at[o.val]);
+                    } else if (o.k == "r" && !x.rexw) {
+                        var sw = switches.Get(x.idx);
+                        if (sw is null) throw new Unsupported(F("switch (jmp %s)", o.reg));
+                        kind[x.idx] = ("switch", 0, sw.targets);
+                        heads.Update(sw.targets);
+                    } else kind[x.idx] = ("tail", 0, null);
+                    heads.Add(x.idx + 1);
+                } else if (mn[0] == 'j' && CC.Has(mn.Cut(1))) {
+                    var o = x.ops[0];
+                    if (!(lo <= o.val && o.val < hi) || !at.Has(o.val)) throw new Unsupported("conditional jump out of the function");
+                    kind[x.idx] = ("jcc", at[o.val], null);
+                    heads.Add(at[o.val]);
+                    heads.Add(x.idx + 1);
+                } else if (mn is "jrcxz" or "jecxz" or "loop" or "loope" or "loopne") throw new Unsupported(mn);
+                else if (mn is "ret" or "retf") {
+                    kind[x.idx] = ("ret", 0, null);
+                    heads.Add(x.idx + 1);
+                } else if (mn is "int3" or "ud2") {
+                    kind[x.idx] = ("stop", 0, null);
+                    heads.Add(x.idx + 1);
+                }
+            }
+            var leaders = sorted(heads.Where(l => l < n));
+            Lst<Block> blocks = [];
+            foreach (var (k, s) in enumerate(leaders)) {
+                var b = new Block();
+                (b.idx, b.start, b.end) = (k, s, k + 1 < leaders.Count ? leaders[k + 1] : n);
+                (b.succ, b.pred, b.addr) = ([], [], ins[s].addr);
+                blocks.Add(b);
+            }
+            var first = blocks.ToDict(b => b.start, b => b.idx);
+            Set<long> cut = [];
+            foreach (var b in blocks) {
+                long last = b.end - 1;
+                if (!kind.TryGet(last, out var k)) {
+                    b.term = "fall";
+                    if (b.end < n) b.succ = [first[b.end]];
+                    else {
+                        b.term = "stop";                      // runs off the end: after a call that does not return
+                        while (last > b.start && ins[last].mn is "nop" or "int3") last -= 1;
+                        if (ins[last].mn != "call") cut.Add(b.idx);                                                  // anything else: the size given is not the function's
+                    }
+                } else if (k.Item1 == "jmp") (b.term, b.succ) = ("jmp", [first[k.Item2]]);
+                else if (k.Item1 == "jcc") {
+                    if (b.end >= n) throw new Unsupported("conditional jump at the end");
+                    (b.term, b.succ) = ("jcc", [first[k.Item2], first[b.end]]);
+                } else if (k.Item1 == "switch") {
+                    b.term = "switch";
+                    foreach (var t in k.Item3!)
+                        if (!b.succ.Contains(first[t])) b.succ.Add(first[t]);
+                } else b.term = k.Item1;
+            }
+            // reachable part only (padding and data behind the code are not blocks)
+            Set<long> seen = [0]; Lst<long> work = [0];
+            while (on(work))
+                foreach (var s in blocks[work.Pop()].succ)
+                    if (!seen.Has(s)) {
+                        seen.Add(s);
+                        work.Add(s);
+                    }
+            if (on(cut & seen)) throw new Unsupported("code runs past the function's size");
+            all_blocks = blocks;
+            this.blocks = new(blocks.Where(b => seen.Has(b.idx)));
+            this.first = first;                               // index of a block's first instruction -> block index
+            foreach (var b in this.blocks)
+                foreach (var k in range(b.start, b.end))
+                    if (on(ins[k].bad)) throw new Unsupported(ins[k].bad!);
+            foreach (var b in this.blocks)
+                foreach (var s in b.succ) blocks[s].pred.Add(b.idx);
+            reach = seen;
+        }
+
+        // ---- stack pointer
+        /// <summary>rsp offset (relative to the entry value) before each instruction; the frame size; the frame register</summary>
+        // rcfn.py:550
+        public void _stack() {
+            var ins = this.ins;
+            Dict<long, long?> off = new();
+            Dict<long, long?> entry = new([(0, 0)]);
+            Lst<long> work = [0];
+            var bl = blocks.ToDict(b => b.idx, b => b);
+            Set<long> done = [];
+            rsp_lost = [];
+            chkstk = new();                                   // instruction index of the stack probe call / sub -> size
+            while (on(work)) {
+                long bi = work.Pop();
+                if (done.Has(bi)) continue;
+                done.Add(bi);
+                var b = bl[bi];
+                long? cur = entry[bi];
+                foreach (var k in range(b.start, b.end)) {
+                    var x = ins[k];
+                    off[k] = cur;
+                    if (cur is null) continue;
+                    string mn = x.mn;
+                    if (mn == "push") cur -= 8;
+                    else if (mn == "pop") cur += 8;
+                    else if (mn is "sub" or "add" && x.ops[0].k == "r" && x.ops[0].reg == "rsp") {
+                        if (x.ops[1].k != "i") {
+                            // frames over one page: `mov eax, SIZE; call __chkstk; sub rsp, rax` (the probe touches
+                            // every page and returns with rax unchanged)
+                            var (y, z) = k >= 2 ? (ins[k - 1], ins[k - 2]) : (null, null);
+                            if (!(mn == "sub" && x.ops[1].k == "r" && x.ops[1].reg == "rax" && y!.mn == "call" && y.ops[0].k == "i" && z!.mn == "mov" && z.ops[0].k == "r" && z.ops[0].reg == "rax"
+                                    && z.ops[1].k == "i")) throw new Unsupported("dynamic stack (alloca)");
+                            chkstk[k - 1] = z.ops[1].val;
+                            chkstk[k] = z.ops[1].val;
+                            cur -= z.ops[1].val;
+                            continue;
+                        }
+                        cur += mn == "sub" ? -x.ops[1].val : x.ops[1].val;
+                    } else if (mn is "lea" or "mov" && x.ops[0].k == "r" && x.ops[0].reg == "rsp") {
+                        // epilogue through a frame register; resolved by the executor
+                        // after `mov rsp, r11` / `lea rsp, [rbp+k]` only pops and ret follow
+                        cur = null;
+                        rsp_lost.Add(k);
+                    } else if (on(x.ops) && x.ops[0].k == "r" && x.ops[0].reg == "rsp" && mn is not ("cmp" or "test")) throw new Unsupported(F("rsp written by %s", mn));
+                }
+                foreach (var s in b.succ)
+                    if (entry.TryGet(s, out var e)) {
+                        if (e != cur && cur is not null && e is not null) throw new Unsupported("stack offsets disagree at a join");
+                    } else {
+                        entry[s] = cur;
+                        work.Add(s);
+                    }
+            }
+            rsp = off;
+            Lst<long> vals = new(off.Values.Where(v => v is not null).Select(v => v!.Value));
+            frame = on(vals) ? -min(vals) : 0;
+            prolog_end = va + unwind.prolog;
+        }
+
+        // rcfn.py:610
+        public long body_rsp() => -frame;
+
+        // rcfn.py:613
+        public string dump() {
+            Lst<string> @out = [];
+            foreach (var b in blocks) {
+                @out.Add(F("B%d %s succ %s pred %s", b.idx, b.term, b.succ, b.pred));
+                foreach (var k in range(b.start, b.end)) @out.Add(F("   %3d %x %-40s rsp%s", k, ins[k].addr, ins[k].text, rsp.Get(k)));
+            }
+            return "\n".Join(@out);
+        }
+    }
+
+    // rcfn.py:622
+    public static void main(Lst<string> argv) {
+        string a = argv[0];
+        var sk = pdbfull.get(a)!;
+        var f = new Fn(int64(a, 16), (long)sk["size"]);
+        print(f.dump());
+        var u = f.im.unwind(f.va);
+        print(F("frame %x prolog_end %x unwind %s", f.frame, f.prolog_end, u is null ? "{}" : F("{'flags': %d, 'prolog': %d, 'codes': %d, 'frame_reg': %d, 'handler_rva': %s, 'begin': %d, 'end': %d, 'lsda_rva': %s}",
+            u.flags, u.prolog, u.codes, u.frame_reg, u.handler_rva, u.begin, u.end, u.lsda_rva)));
+    }
+}

@@ -32,6 +32,7 @@ numbers carry a 95 % interval from the per-class sampling error (the table shows
 Version copies: rcbench_<sample>_<version>.jsonl (v14e, v14f, ...); archive/agent5_tools/cmp5.py compares two.
 Pools and rules: docs/METHOD.md (development pools, validation pools, holdouts).
 """
+from rcpath import in_project  # noqa: E402
 import collections
 import json
 import sys
@@ -64,6 +65,38 @@ def flags_of(addr):
 BASE_FLAGS = ["/O2", "/GS-", "/MD", "/EHsc", "/GR"]
 
 
+_FP = []
+
+
+def fpmode(addr):
+    """"fast" / "precise": the command line of the object file the function comes from (LF_BUILDINFO of the debug
+    information; run/modflags.py, run/fpruns.py), "?" when the file has none, None without the table.  Off: RC_FPMODE=0"""
+    import bisect
+    import os
+    if os.environ.get("RC_FPMODE") == "0":
+        return None
+    if not _FP:
+        p = Path(in_project("data/flt_fpruns.json"))
+        R = json.loads(p.read_text()) if p.exists() else []
+        _FP.append(([r[0] for r in R], R))
+    S, R = _FP[0]
+    va = addr if isinstance(addr, int) else int(addr, 16)
+    i = bisect.bisect_right(S, va) - 1
+    if i < 0 or not R[i][0] <= va < R[i][1]:
+        return "?" if R else None
+    return R[i][2].split()[0]
+
+
+def fpset(addr, flags):
+    """the flags of a known source with the mode of its object file: a source can match under both"""
+    m = fpmode(addr)
+    if m == "fast" and "/fp:fast" not in flags:
+        return flags + ["/fp:fast"]
+    if m == "precise" and "/fp:fast" in flags:
+        return [f for f in flags if f != "/fp:fast"]
+    return flags
+
+
 def flag_sets_of(addr, G=None):
     """the flag sets to try: the checker's flags when a true source is known, else the sets the game's own code
     allows, read from its instructions (the rule of the checker, rc/weak.py _alt_can_differ): /GS only when the
@@ -78,7 +111,7 @@ def flag_sets_of(addr, G=None):
     except Exception:                                      # noqa: BLE001
         has = False
     if has:
-        return [list(rcbase.flags_for(addr))]
+        return [fpset(addr, list(rcbase.flags_for(addr)))]
     return guess_sets(addr, G)
 
 
@@ -92,7 +125,14 @@ def guess_sets(addr, G=None):
     comis = any(g.mn in ("comiss", "comisd", "ucomiss", "ucomisd") for g in G)
     parity = any(g.mn in ("jp", "jnp") for g in G)
     base = ["/GS" if (f == "/GS-" and cookie) else f for f in BASE_FLAGS]
-    if comis and not parity:
+    m = fpmode(addr)
+    if m == "?":                                            # no command line on record: a test for equality without the
+        m = "fast" if comis and not parity and any(         # parity jump is /fp:fast, an order test shows nothing
+            g.mn in ("ucomiss", "ucomisd") and i + 1 < len(G) and G[i + 1].mn in ("je", "jne", "sete", "setne")
+            for i, g in enumerate(G)) else "precise"
+    if m:
+        sets = [base + (["/fp:fast"] if m == "fast" and xmm else [])]
+    elif comis and not parity:
         sets = [base + ["/fp:fast"]]
     elif xmm:
         sets = [base, base + ["/fp:fast"]]

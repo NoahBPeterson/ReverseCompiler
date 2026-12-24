@@ -34,9 +34,8 @@ def live_in(va, depth=0):
     if not _LIVE and rcpe.EXT is not None:
         import rcext
         rcext.seed_live(_LIVE)
-    if va in _LIVE:
-        return _LIVE[va]
-    _LIVE[va] = (set(), 0, False)                       # recursion guard
+    if (va, depth) in _LIVE:                            # the depth cuts the way into further calls, so it is part of the question
+        return _LIVE[va, depth]
     im = rcpe.image()
     reads, nstack, complete = set(), 0, True
     seen = set()
@@ -153,8 +152,8 @@ def live_in(va, depth=0):
             addr += ins.size
     if budget <= 0:
         complete = False
-    _LIVE[va] = (reads, nstack, complete)
-    return _LIVE[va]
+    _LIVE[va, depth] = (reads, nstack, complete)
+    return _LIVE[va, depth]
 
 
 def kinds_from_live(reads, nstack):

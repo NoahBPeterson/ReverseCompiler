@@ -14,10 +14,22 @@
 /docs/PUBLISHING.md
 /docs/REMINDERS.md
 /docs/history/
+# built programs
+/bin/
+/src/bin/
+/src/obj/
+/agents/*/bin/
+/agents/*/basebin/
+/agents/*/src/obj/
+/agents/*/src/bin/
+/agents/*/base/obj/
+/agents/*/base/bin/
 # working files
 __pycache__/
 *.pyc
 /agents/heavy.lock
 /agents/*/merge/
+/agents/*/before/
+/agents/*/before_*.py
 /.claude/hooks/big_picture.last
 /.claude/settings.local.json

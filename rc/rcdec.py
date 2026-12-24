@@ -112,6 +112,7 @@ class Dec(rcemit.Emit, rcflow.Flow):
             self.sk = {}
         self.opt = {k: v[0] for k, v in DIMENSIONS.items()}
         self.opt.update(opts or {})
+        self.xlefts = 0
         self.flip = set(self.opt.get("flip") or ())          # per-site flips: ("multiuse", value index) ...
         self.fn = rcfn.Fn(self.va, size)
         osz = {}
@@ -1057,11 +1058,13 @@ class Dec(rcemit.Emit, rcflow.Flow):
                 # ThreadLocalStoragePointer[_tls_index]: the block of this module's thread-local variables
                 if v.w != 64 or v.a[0].x != (True, True, 8, 0):
                     raise Unsupported("thread-local block access")
-                work = list(v.a[0].a[1:])                   # the load of _tls_index is part of the access
+                work, seen = list(v.a[0].a[1:]), set()      # the load of _tls_index is part of the access
                 while work:
                     q = work.pop()
-                    self._tls_idx.add(q.ins)
-                    work.extend(q.a)
+                    if q.id not in seen:                    # its register can go round a loop
+                        seen.add(q.id)
+                        self._tls_idx.add(q.ins)
+                        work.extend(q.a)
                 r = V("tlsblk", (), 64, "i", None, v.ins)
             elif op in ("ea", "add") and any(q.op == "tlsblk" for q in v.a):
                 r = self._tls_addr(v)
@@ -1239,6 +1242,9 @@ class Dec(rcemit.Emit, rcflow.Flow):
             if i >= 4:
                 return slot(i), "r"
             g, x = argv[ARG_G[i]], argv[ARG_X[i]]
+            if kind == "?" and i == 0 and self.opt.get("xleft") != "0" and not sig and self._vcall_this(c):
+                self.xlefts += ARG_X[0] in wr and ARG_G[0] not in wr
+                kind = "r"                                    # the object the function was looked up in
             if kind in ("?", "s"):
                 fg, fx = ARG_G[i] in wr, ARG_X[i] in wr
                 if fx != fg:
@@ -1246,6 +1252,13 @@ class Dec(rcemit.Emit, rcflow.Flow):
                 else:
                     kind = "x" if self.is_undef(g) and not self.is_undef(x) else "r"
             return (g if kind == "r" else x), kind
+
+        def left(i):
+            """a float in xmm<i> that something else in front of the call reads: it may lie there by chance"""
+            w = wr.get(ARG_X[i])
+            r = w is not None and ARG_G[i] not in wr and any(self._mentions(self.fn.ins[k], ARG_X[i]) for k in range(w + 1, c.ins))
+            self.xlefts += r
+            return r and self.opt.get("xleft") == "1"
 
         n_sig = 0
         if sig:
@@ -1274,7 +1287,7 @@ class Dec(rcemit.Emit, rcflow.Flow):
             # caller side: registers written for this call since the last call of the block
             last = len(args) - 1
             for i in range(len(args), self._fnptr_limit(c)):
-                if ARG_G[i] in wr or ARG_X[i] in wr:
+                if ARG_G[i] in wr or ARG_X[i] in wr and not left(i):
                     last = i
             if not sig and last < 0 and c.a:
                 last = 0 if not self.is_undef(argv[ARG_G[0]]) and (self._vcall_this(c) or self._pair(c)) else -1

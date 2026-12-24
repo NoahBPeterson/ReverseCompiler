@@ -3,6 +3,7 @@
   ROOT        the project folder (also when this file belongs to a working copy, agents/NAME/rc)
   in_project("x/y")  absolute path of a path relative to the project, as a string with forward slashes
   IMAGE       the game's exe the bytes are read from (environment variable RC_IMAGE names another one)
+  RC_RUNS     environment variable: another folder in place of runs/ (for trials that must not touch kept results)
 
 Folders: rc/ code, scripts/ measuring and looking, agents/ working copies, data/ inputs of the reader, docs/, runs/ results and caches,
 local/ everything that belongs to others and must never be published (game, compiler, checker, decompiled compiler, known sources).
@@ -15,7 +16,17 @@ ROOT = _UP[3] if _UP[2].name == "agents" else _UP[1]          # a working copy l
 IMAGE = Path(os.environ.get("RC_IMAGE") or ROOT / "local" / "game" / "Fallout4_1_10_163.exe")
 
 
+RUNS = os.environ.get("RC_RUNS")
+if RUNS:
+    class _Root(type(ROOT)):
+        def __truediv__(self, k):
+            return Path(RUNS) if k == "runs" else Path(str(self)) / k
+    ROOT = _Root(str(ROOT))
+
+
 def in_project(rel=""):
+    if RUNS and (rel == "runs" or rel.startswith("runs/")):
+        return Path(RUNS).as_posix() + rel[4:]
     return ROOT.as_posix() + "/" + rel
 
 

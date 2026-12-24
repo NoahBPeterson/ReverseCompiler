@@ -623,7 +623,7 @@ rotate call, PpSsaTest/SrcTest/Cmp/IndirLoad/IndirStore bodies.
 
 ## 7. Stage 3c part 3 (2026-12-19): decisions across statements, read in code and checked by probes
 
-Every rule here was read in the code [C] and then measured with `python rc/cppprobe.py run --families optc`
+Every rule here was read in the code [C] and then measured with `bin/rc cppprobe run --families optc`
 (probes `opt|licm|*`, `opt|ldre|*`, `opt|fwd|*`, `opt|dead|ptr_*`, `opt|tail|*`, `opt|ppcmp|*` in data/probes.jsonl).
 Rows 113-124 of gopt_inverse.json carry the new rules with `probe`, `verdict` and `inverse` fields; rows 13, 14, 26, 27,
 44, 48, 58, 59 got a `probe` / `verdict` (44, 48, 58 upgraded to [C]).

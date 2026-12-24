@@ -48,7 +48,7 @@ Flow
 - The gate for `lea` is not `PpSsaALUToLea`. `MscProcessSwitches` 100f8ea0 is the parser of the command line.
 
 Exceptions and thread-local storage
-- An EMPTY destructor body drops the exception state. A text with `extern "C"` callees loses every exception state (`rcbatch._EXT.sub`, `scripts/final1.py` take that away).
+- An EMPTY destructor body drops the exception state. A text with `extern "C"` callees loses every exception state (`rcbatch._EXT.sub`, `final1` take that away).
 - `rceh.funclet(va)` returns a tuple for ANY function. Use `rceh.owner` or `data/ehparent.json` to ask whether something is a piece.
 - Functions with thread-local storage need `/O1`. The flag set of a file may contain `/TC` (C, not C++).
 
@@ -62,33 +62,33 @@ What does NOT limit the reader
 
 - `rcread.start(addr, opts)` is the reader's start text; `rclow.text(addr, {})` is not the same.
 - Exact means `best_rows == 0` with status ok or thunk. An early table counted exact thunks as misses.
-- In `Lift` a method and an attribute of one name hide each other without an error (`self.slots`, `based`, `handed`, `held`, `livein` all happened). Run `scripts/dupes.py` after
-  every merge; it does not see two attributes of one name. Names already taken: see `docs/ARCHITECTURE.md`.
+- The class `Lift` has several hundred fields and methods in six files. The compiler reports a name that is defined twice; it does not report two rules that write the same field (`self.slots`, `based`, `handed`, `held` and
+  `livein` were all confused at merges).
 - In `rclow.leftover` the loop over uses exists TWICE (also in `floats`).
 - After `webs()` the nodes `s.d` and `r` hold INT numbers of variables, and `n.d` can be None. `b.succ` can contain an id beyond the list.
 - Alternatives have to raise the printer's own `Unsupported`, nothing else.
 - A text that grew to 1.45 MB hung the reader: `rcbatch.grown`, `LONG = 12000`.
 - `P __restrict a1` is a syntax error, the typedef `PR` is the way. Calls of the function itself have to be printed as `rt_fn`.
 - Texts for probes need `{` on its own line. A one-line `if (C) return;` is parsed as one block. `rcread.pretest` wants the OPENING line of the guard.
-- `rcfork.py A B --lists late` ignores `--lists`. `rcfix.py`, `rcprint.py`, `rcncol.py` crash with `--help`. `rcun.undo` renumbers `r["i"]`. The ordinals rcil gives to functions do
-  not identify them.
+- `rcfork A B --lists late` ignores `--lists`. `rcun.undo` renumbers `r["i"]`. The ordinals rcil gives to functions do not identify them: `rcil --fn N` can show another
+  function in every run, because the compiler works in several threads.
 - `rctruth.has_truth` True does not guarantee a captured list (36 of 137).
 - `pdbfull` gives parameter types WITHOUT the struct or class prefix.
-- The lifter prints every float operand from read-only data as a literal, also a variable (put right only in `agents/flt`).
+- A float operand from read-only data is not always a literal: it can be a variable with a name (`data/flt_fvars.json` lists those of the game).
 - In a call leaf of kind 4 the target is a front-end record (pointer to the name at +4). The relation of a compare sits at +0x3c of the QUESTION and at +0xf of the branch tuple.
-- The decompiled text of c2.dll loses return values in `eax` and arguments in registers. Take `rc/c2asm.py` or the tracer for those.
-- `rcstack.py` gets its flags through the shell: `export MSYS_NO_PATHCONV=1` first.
+- The decompiled text of c2.dll loses return values in `eax` and arguments in registers. Take `c2asm` or the tracer for those.
+- `rcstack` gets its flags through the shell: `export MSYS_NO_PATHCONV=1` first.
 
 ## About measuring
 
 - Rows say little when only the order of registers moves. Look at `*_skel.json` (instructions without registers, frame places and order) before calling a rule worse.
 - A table of one option on the functions the rule was built on hides its faults. Before and after on functions nobody looked at shows them.
-- Stored differences of `first.py` are cut to 14 regions of 12 rows. `scripts/deaddef.py` reports "xorps written again" wrongly.
-- Random draws of `first.py` may contain holdout functions: use them as counts.
-- Two runs of the same code over 8,000 functions differ in 2 to 6 functions (four runs on 2026-12-23: 5,421 to 5,424 exact). The text of these functions depends on which functions the same process
-  lifted before, not on the other texts of a compile: 0x140851b70 has 16 rows alone and 0 in three of the four long runs. Differences of this size between two versions mean nothing.
-- A queued run cut by `timeout` behind `| tail` looks like a success: write to a log file. A killed Python run leaves its `cl.exe` child alive.
+- Stored differences of `first` are cut to 14 regions of 12 rows. `deaddef` reports "xorps written again" wrongly.
+- Random draws of `first` may contain holdout functions: use them as counts.
+- A result must not depend on what the same process did before. Until 2026-12-23 two runs of the same code over 8,000 functions differed in 2 to 6 functions (a cache whose key lacked the depth of the search, sets walked in
+  the order of memory addresses). Since then two runs are identical, so every difference between two versions comes from the change.
+- A queued run cut by `timeout` behind `| tail` looks like a success: write to a log file. A killed run can leave its `cl.exe` child alive.
 - A list of addresses with CR line ends silently leaves only the last function.
-- Before and after with one working copy: `RC_CODE=base python agents/NAME/run/first.py ..` runs the script with the unchanged modules, without it with the changed ones.
-- Never import a module that is half merged in a run that is queued.
-- Very long shell commands are refused on Windows; regular expressions over the 7,500 lines of `rclow.py` can hang. Save code with an editor tool.
+- Before and after with one working copy: `agents/NAME/bin/rc first ..` is the changed program, `bin/rc first ..` the project's; when `src/` has moved on since the copy was made, build `agents/NAME/base` instead (`dotnet publish agents/NAME/base -o agents/NAME/basebin`).
+- While a run is going on, the files of its program are locked: `dotnet publish src` fails. Build a changed program in a working copy, or wait for the run.
+- Very long shell commands are refused on Windows; regular expressions over the 7,500 lines of `rclow` can hang. Save code with an editor tool.

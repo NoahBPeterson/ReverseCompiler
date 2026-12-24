@@ -67,7 +67,7 @@ def target_name(addr, src):
             return "??R%s@@" % m.group(1)
     if n and re.search(r"(?m)^[^;\n]*\b%s\s*(<[^;{()]*>)?\s*\([^;]*$" % re.escape(n), src):
         return n
-    return _guess_name(int(A(addr), 16), src)
+    return _guess_name(A(addr), src)
 
 
 def true_source(addr):
