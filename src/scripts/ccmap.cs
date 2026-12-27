@@ -42,8 +42,8 @@ public static class ccmap {
         bool built((string ch, string va, string name, long size, string st) x) { string w = x.name.Split("::")[^1].Split('<')[0]; return x.st == "proved" || models.Contains(x.va) || w.Length > 5 && models.Contains(w); }
         var o = new System.Text.StringBuilder(BEGIN + "\n| Module of the compiler | Read | Rebuilt |\n|---|---|---|\n");
         string share(System.Collections.Generic.IEnumerable<(string ch, string va, string name, long size, string st)> q) { var Q = q.ToList(); double b = Q.Sum(x => x.size); return b == 0 ? "- | -" : F("%.0f %% | %.0f %%", 100 * Q.Where(x => x.st is "proved" or "checked" or "read").Sum(x => x.size) / b, 100 * Q.Where(built).Sum(x => x.size) / b); }
-        for (int k = 0; k < CH.Length; k++) if (CH[k].no is not ("01" or "22")) o.Append($"| {CH[k].no} {SHORT[k]} | {share(T.Where(x => x.ch == CH[k].no))} |\n");
-        o.Append($"| **02 to 21 together** | {share(T.Where(x => x.ch != "01" && x.ch != "22"))} |\n| 01 {SHORT[0]} | {share(T.Where(x => x.ch == "01"))} |\n| 22 {SHORT[21]} | {share(T.Where(x => x.ch == "22"))} |\n| Front end (c1xx.dll) | 0 % | 0 % |\n");
+        for (int k = 0; k < CH.Length; k++) o.Append($"| {CH[k].no} {SHORT[k]} | {share(T.Where(x => x.ch == CH[k].no))} |\n");
+        o.Append($"| **02 to 21 together (code generation)** | {share(T.Where(x => x.ch != "01" && x.ch != "22"))} |\n| Front end (c1xx.dll) | 0 % | 0 % |\n");
         string tests = R("docs/compiler/map/tests.tsv"); if (System.IO.File.Exists(tests)) {
             o.Append("\n| Test of the forward model | Right | Of | Share | Date |\n|---|---|---|---|---|\n");
             foreach (string l in lines(tests)) { var c = l.Split('\t'); if (c.Length >= 4 && !l.StartsWith('#')) o.Append($"| {c[0]} | {F("%d", int64(c[1]))} | {F("%d", int64(c[2]))} | {F("%.1f %%", 100.0 * int64(c[1]) / int64(c[2]))} | {c[3]} |\n"); }

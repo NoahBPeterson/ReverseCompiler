@@ -18,6 +18,7 @@ The compiler is first rebuilt forwards, module by module, and compared with the 
 <!-- modules: written by `bin/rc ccmap`, do not edit -->
 | Module of the compiler | Read | Rebuilt |
 |---|---|---|
+| 01 Start-up, switches and tables | 0 % | 4 % |
 | 02 Reading the front end's output | 92 % | 78 % |
 | 03 Function set-up | 100 % | 71 % |
 | 04 Inline expansion | 92 % | 85 % |
@@ -38,9 +39,8 @@ The compiler is first rebuilt forwards, module by module, and compared with the 
 | 19 Late peepholes | 100 % | 97 % |
 | 20 Clean-up and scheduler | 100 % | 92 % |
 | 21 Encoding | 58 % | 59 % |
-| **02 to 21 together** | 95 % | 88 % |
-| 01 Start-up, switches and tables | 0 % | 4 % |
 | 22 Object file, unwind and debug data | 12 % | 16 % |
+| **02 to 21 together (code generation)** | 95 % | 88 % |
 | Front end (c1xx.dll) | 0 % | 0 % |
 
 | Test of the forward model | Right | Of | Share | Date |
@@ -60,6 +60,16 @@ The compiler is first rebuilt forwards, module by module, and compared with the 
 | From the front end's stream to the bytes, functions of the test program (more1) | 2572 | 2574 | 99.9 % | 2026-12-27 |
 | From the front end's stream to the bytes, randomly generated functions (t13) | 21122 | 21130 | 100.0 % | 2026-12-27 |
 <!-- end of modules -->
+
+### Why some modules are intentionally low
+
+The forward model targets everything in `c2.dll` that determines a function's machine bytes and unwind/exception tables (modules **02 to 21**). The remaining low percentages are mostly infrastructure that does not affect emitted code:
+
+- **01 Start-up, switches and tables (0% read, 4% rebuilt):** Over 280 KB of its 365 KB is just four one-time static table initializers (`Intrin_attrs`, `RegSymShared`, `cgintrin_data_init`, `Diff_arg_intrinsics`), plus CRT/DLL startup, command-line switch parsing (`MscProcessSwitches`), and global symbol-header loading. The forward model reads those static tables straight from `c2.dll`'s memory image instead of re-implementing startup code.
+- **21 Encoding (58% read, 59% rebuilt):** The x64 instruction encoder itself is rebuilt and byte-exact. The remaining ~41% is mainly `.asm` listing generation (`LiListFunction`, `LiPrintInstr`, `MdPrintSpecial`, `MdPrintOpcode`, `namestring2`, `LiSetCurSource`) and COFF buffer attachment, which do not change the emitted bytes.
+- **22 Object file, unwind and debug data (12% read, 16% rebuilt):** Only the per-function unwind and exception-table builders (`.pdata`/`.xdata`, C++ EH `FuncInfo`, SEH scope tables) are modeled. The remaining ~84% is whole-file COFF serialization, symbol/relocation emission, and debug records (`coff_symbol`, `coff_initrec`, `SymbolWrite`, `coff_end`, `CoffTerm`), which aren't needed to match a function's bytes and unwind tables.
+- **Front end (`c1xx.dll`, 0%):** Sits upstream of `c2.dll`; the forward model starts from the IL stream that `c1xx.dll` passes to `c2.dll`.
+- **Unreached branches inside 02–21:** The remaining ~12% not rebuilt across modules 02–21 is mainly cold or rarely-hit branches (e.g., `/Od`, `/GL` LTCG, uncommon intrinsics, or edge cases that never fired across the 26,222 tested functions).
 
 ## Start here
 
