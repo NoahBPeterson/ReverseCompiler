@@ -263,7 +263,7 @@ Where it does not, the first pass whose results part names a routine that is not
         }
         Counter<string> fn = new(), ln = new(); double t0 = time();
         using (var h = writer($"{dr}/passes.txt"))
-            foreach (var v in Pool.map("rcfix.one_passes", A, 2)) {
+            foreach (var v in Pool.map("rcfix.one_passes", A, scripts.game.procs)) {
                 Set<string> seen = [];
                 foreach (var q in v[1].As<Lst<Val>>()!) {
                     string w = (string)q[0];
@@ -307,7 +307,7 @@ Where it does not, the first pass whose results part names a routine that is not
         var (run, t0) = (strftime("%m-%d %H:%M:%S"), time());
         using (var h = writer($"{dr}/hist.jsonl", more: true))
             foreach (var nm in names)
-                foreach (var v in Pool.map("rcfix.one", rcprint.sample(nm).Cut(null, n).Select(x => new Tup(x, point)), 2))
+                foreach (var v in Pool.map("rcfix.one", rcprint.sample(nm).Cut(null, n).Select(x => new Tup(x, point)), scripts.game.procs))
                     if (v.As<Obj>() is { } r) {
                         save($"{dr}/{r.Str("addr")}.json", Json.dumps(r));
                         h.WriteLine(Json.dumps(new Obj([("run", run), ("s", nm), ("a", r["addr"]), ("r", "".Join(new[] { "stm", "code" }.Select(k => on(r.Get(k)) ? k.Cut(0, 1) : "-")))])));

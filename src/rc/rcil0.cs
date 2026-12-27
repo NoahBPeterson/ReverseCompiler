@@ -119,6 +119,7 @@ public static partial class rcil0 {
                 d.deflink = b.U32(0x18);
                 d.cls = d.type >> 12 & 0x1f;
                 d.tsize = d.type & 0xfff;
+                if (d.kind is 3 or 4 or 5 && b.U32(4) is var fe and not 0 && (t.mem(fe + 0x3f, 1)[0] & 1) != 0) d.vow = 1;
             } catch (MemoryError) {
                 (d.kind, d.f9, d.f31, d.deflink, d.cls, d.tsize) = (-1, 0, 0, 0, 0, 0);
             }
@@ -216,6 +217,7 @@ public static partial class rcil0 {
                         try {                                                         // a function: the front end's record, name at +4
                             string nm2 = t.cstr(t.u32(to + 4), 400);
                             o.callee = nm2 != "" && all(nm2, ch => 32 < ch && ch < 127) ? nm2 : "?" + x(to);
+                            if ((t.u32(to + 0x20) & 0xc000000) is var vow and not 0) o.vow = vow;
                         } catch (MemoryError) {
                             o.callee = "?" + x(to);
                         }

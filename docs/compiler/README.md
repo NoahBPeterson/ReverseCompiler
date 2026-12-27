@@ -6,6 +6,8 @@ Notes written by hand from the decompiled compiler, checked on the running one w
 | File | Content | How far to trust it |
 |---|---|---|
 | `rc_passes.md` | **the main document**: pass order, every decision that was read together with its inverse, 54 sections | read and recorded live; exceptions are marked "not verified" |
+| `expressions.md` | the expression optimizer (OptFuncExpr): trees, order of operands, all local rules, factors, masks, real numbers, conversions; what it erases, what stays visible | read; written as a program (`src/model/Expr*.cs`) that gives the compiler's own list for 2,992 known and 91,360 random functions |
+| `map/` | every routine that runs, in the compiler's order, with an honest reading status | made by `bin/rc ccmap`; `status.tsv` by hand |
 | `gopt.md` | the global optimizer as decision rules | read; 51 inverse rules in `inverse/gopt_inverse.json` |
 | `lower.md` | lowering to machine operations | read |
 | `regalloc_sched.md` | register allocator, scheduler, stack slots | read earlier than `rc_passes.md`; where the two differ, `rc_passes.md` is the newer one (open: the preference window, R1 against 6.1) |

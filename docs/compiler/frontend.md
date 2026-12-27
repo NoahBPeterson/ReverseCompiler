@@ -43,8 +43,9 @@ Struct offsets (+0x18, +0x1c) are the Ghidra offsets in the s_tree node: +0x18 f
   Members are visited in DECLARATION order; the initialiser for each comes from GetInitializationExpression, so the
   mem-initialiser-list order never matters. Managed ref classes / WinRT do members then bases. [C] Inverse: write
   members in the class's declaration order; to get another store order, change the class, not the list.
-- **Destruction order**: unwind 100cdac0 appends one destroy per state-stack entry from the newest down (temporaries
-  first, then objects): LIFO. [C] Base-class dtors (DestroyBaseClasses 10067b60) walk the same +0x34 list forward;
+- **Destruction order**: unwind 100cdac0 goes through the state stack from the newest entry down (temporaries
+  first, then objects): LIFO. [C] At the end of a block and at `break` / `continue` / `return` / `goto` it hands over a mark (0x57b),
+  no calls: the back end puts in a copy of the destructor calls for each mark and lets the returns share one (rc_passes 58). Base-class dtors (DestroyBaseClasses 10067b60) walk the same +0x34 list forward;
   whether that list is reversed for dtors is not visible there. [I]
 - **Side effects hoisted out of expressions, postfix after the statement** [D] (frontend_il.md 2.5, 2.6).
 

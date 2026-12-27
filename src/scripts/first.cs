@@ -20,6 +20,43 @@ public static class first {
         return [dict((g - o).MostCommon(60)), dict((o - g).MostCommon(60)), (g - o).Values.Sum(), (o - g).Values.Sum()];
     }
 
+    /// <summary>RCT_alt="unshare loads": this alternative of the search applied to every text (all alternatives of that name, one after another)</summary>
+    static string alt(string t) {
+        string w = env("RCT_alt") ?? "";
+        if (w == "") return t;
+        var s = new rcread.Src(t);
+        foreach (var (_, n, f) in rcread.alternatives(s)) if (n == w || w.EndsWith('*') && n.StartsWith(w[..^1])) s = f(s) ?? s;
+        return s.text();
+    }
+
+    static readonly Rx SET = re.compile(@"^\s*v\d+ = .*;$"), CUT = re.compile(@"^\s*(if|else|\}|return|goto|for|while|do|switch|case|default|\w+:)");
+    /// <summary>experiments with a barrier for GoptSingleUseCopyProp 1010c770 (`__assume(1);`, tuple 0x58d). RCT_bar=var: behind every assignment to a variable; end: at the end of every straight run with an assignment;
+    /// entry: only at the end of the first run</summary>
+    static string bars(string t) {
+        string m = env("RCT_bar") ?? "";
+        if (m == "") return t;
+        var L = new Lst<string>(t.Split('\n')); var o = new Lst<string>();
+        int fn = L.FindIndex(x => x.Contains(" rt_fn(")); bool set = false, done = false;
+        foreach (var (i, l) in enumerate(L)) {
+            bool on = i > fn + 1 && fn >= 0;
+            if (on && m != "var" && set && !done && CUT.Has(l)) { o.Add("    __assume(1);"); set = false; done = m == "entry"; }
+            o.Add(l);
+            if (!on) continue;
+            if (SET.Has(l)) { if (m == "var") o.Add("    __assume(1);"); else set = true; }
+        }
+        return string.Join("\n", o);
+    }
+
+    static readonly Rx SUM = re.compile(@"(\*\((?:volatile )?\w+\*\))\((\(s8\)[av]\d+) \+ (\d+)i64\)");
+    /// <summary>RCT_memb=1: every `*(T*)((s8)p + 32i64)` of the finished text as a member access, `*(T*)&((Z&lt;32&gt;*)(s8)p)->f`: the offset gets the mark of a member (rcil2c.mark) and the sum is a pointer</summary>
+    static string members(string t) {
+        if (env("RCT_memb") != "1") return t;
+        string u = SUM.sub(@"\1&((Z<\3>*)\2)->f", t);
+        if (u == t || u.Contains("struct Z ")) return u;
+        int i = u.IndexOf("extern \"C\"");
+        return u[..i] + "template<int N> struct Z { char p[N]; char f; };\n" + u[i..];
+    }
+
     /// <summary>[[address, size], ..] -> [[address, size, rows, error, difference], ..], {address: whole}</summary>
     public static object? f(Val H) {
         var T = new Dict<string, (Lst<string> fl, Lst<(string a, string t, long va, long size)> B)>();
@@ -27,7 +64,7 @@ public static class first {
         foreach (var h in H.As<Lst<Val>>()!) {
             long va = (long)h[0], size = (long)h[1]; string a = hex(va);
             try {
-                string t = rcread.start(a);
+                string t = alt(bars(members(rcread.start(a))));
                 var fl = game.flags(a);
                 T.SetDefault(string.Join("\n", fl), (fl, [])).B.Add((a, t, va, size));
             }

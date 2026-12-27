@@ -7,8 +7,8 @@ public static class homeof {
         string T = R.listing!;
         var V = new Dict<string, long>();
         foreach (var l in T.Lines()) {
-            var m = re.match(@"^(\S+)\$ = (-?\d+)", l);
-            if (m is not null) V[m.g(1)] = int64(m.g(2));
+            var m = re.match(@"^(\S+?)(\$\d*) = (-?\d+)", l);             // name$ = place; a local of an inner scope is name$1, name$2 ..
+            if (m is not null) V[m.g(1) + (m.g(2) == "$" ? "" : m.g(2))] = int64(m.g(3));
             m = re.match(@"^(\S+)\s+PROC", l);
             if (m is not null) {
                 string cur = m.g(1); long sub = 0, push = 0;

@@ -50,6 +50,7 @@ public static partial class rcbench {
     // rcbench.py:71
     public static string? fpmode(Val addr) {
         if (env("RC_FPMODE") == "0") return null;
+        if (env("RC_FPMODE") is "fast" or "precise") return env("RC_FPMODE");           // own probes: their code lies at addresses the table knows as the game's
         if (_FP is null) {
             string p = rcpath.in_project("data/flt_fpruns.json");
             var T = new Lst<(long, long, string)>();

@@ -7,8 +7,59 @@ routines. What the bytes leave open is tried out with the real compiler, which a
 
 Test material is Fallout 4 (1.10.163) and eleven open-source projects built with the same compiler.
 
-State on 2026-12-24: 87.6 % of the game's functions and 47.1 % of its code bytes come back exact (estimate from random samples, run of 2026-12-23); 68.5 % of 8,000 random functions up to
-900 bytes with the first text already, without any search. Details and next steps: `docs/STATUS.md`.
+State on 2026-12-26: 89.6 % of the game's functions and 51.3 % of its code bytes come back exact (estimate from random samples, with search); 71.7 % of 8,000 random functions up to 900 bytes with the
+first text already, without any search. Details and next steps: `docs/STATUS.md`.
+
+## Progress by module
+
+The compiler is first rebuilt forwards, module by module, and compared with the real one; the way back is built on that. Shares are by code size and count only routines that run for 417 known functions.
+**Read** = every branch of the routine is written down. **Rebuilt** = the routine is part of the model in `src/model/`; this is an upper limit, single branches can still be missing. Modules 02 to 04 are now connected to the whole chain (`BytesFromStream`), from the front end's stream to finished bytes and unwind/exception tables.
+
+<!-- modules: written by `bin/rc ccmap`, do not edit -->
+| Module of the compiler | Read | Rebuilt |
+|---|---|---|
+| 02 Reading the front end's output | 92 % | 78 % |
+| 03 Function set-up | 100 % | 71 % |
+| 04 Inline expansion | 92 % | 85 % |
+| 05 Alias sets and definitions | 99 % | 90 % |
+| 06 Flow graph | 82 % | 90 % |
+| 07 Optimizer, first part | 97 % | 94 % |
+| 08 Optimizer on SSA form | 100 % | 89 % |
+| 09 Vectorizer | 100 % | 90 % |
+| 10 Optimizer, second part | 99 % | 93 % |
+| 11 Loops | 100 % | 96 % |
+| 12 Steps behind the optimizer | 96 % | 93 % |
+| 13 Lowering to machine operations | 95 % | 91 % |
+| 14 Early peepholes | 100 % | 96 % |
+| 15 Register candidates | 100 % | 95 % |
+| 16 Register allocator | 100 % | 88 % |
+| 17 Flow behind the registers | 100 % | 95 % |
+| 18 Stack frame, prologue, epilogue | 91 % | 94 % |
+| 19 Late peepholes | 100 % | 97 % |
+| 20 Clean-up and scheduler | 100 % | 92 % |
+| 21 Encoding | 58 % | 59 % |
+| **02 to 21 together** | 95 % | 88 % |
+| 01 Start-up, switches and tables | 0 % | 4 % |
+| 22 Object file, unwind and debug data | 12 % | 16 % |
+| Front end (c1xx.dll) | 0 % | 0 % |
+
+| Test of the forward model | Right | Of | Share | Date |
+|---|---|---|---|---|
+| Known functions, from behind the inliner to the bytes | 417 | 417 | 100.0 % | 2026-12-26 |
+| Files with 1,428 more functions, same way | 1428 | 1428 | 100.0 % | 2026-12-26 |
+| Randomly generated functions, same way | 21129 | 21130 | 100.0 % | 2026-12-26 |
+| Module 02 alone, known functions | 417 | 417 | 100.0 % | 2026-12-26 |
+| Module 02 alone, the files with 1,428 more functions | 1428 | 1428 | 100.0 % | 2026-12-26 |
+| Functions of the test program, same way | 2573 | 2573 | 100.0 % | 2026-12-26 |
+| Probe functions for single branches, same way | 9119 | 9119 | 100.0 % | 2026-12-26 |
+| Module 02 alone, functions of the test program | 2575 | 2575 | 100.0 % | 2026-12-26 |
+| From the front end's stream to the bytes, known functions | 417 | 417 | 100.0 % | 2026-12-27 |
+| From the front end's stream to the bytes, ref_j2 (480 functions) | 480 | 480 | 100.0 % | 2026-12-27 |
+| From the front end's stream to the bytes, files with 1,428 more functions | 1428 | 1428 | 100.0 % | 2026-12-27 |
+| From the front end's stream to the bytes, exception, inline, intrinsic and reader probes | 193 | 193 | 100.0 % | 2026-12-27 |
+| From the front end's stream to the bytes, functions of the test program (more1) | 2572 | 2574 | 99.9 % | 2026-12-27 |
+| From the front end's stream to the bytes, randomly generated functions (t13) | 21122 | 21130 | 100.0 % | 2026-12-27 |
+<!-- end of modules -->
 
 ## Start here
 

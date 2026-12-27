@@ -72,6 +72,8 @@ Alternatives (functions text -> texts), by module:
     rcways   dup fork hole into retw
     rccall   top arity comma join differ put twice held
 
+Environment variables of the search: `RC_NEAR=N` (up to N differing rows a round starts from texts with different machine code), `RC_MUT` (single types exchanged in close texts, `rcmut`), `RC_FOLLOW` (parameters follow the type of the value), `RC_WIDER`,
+`RC_PER` (texts per compiler run), `RC_GROUP`, `RC_SKEL`, `RC_SAY=1` (every round with its times).
 Environment variables for experiments: `RC_LOCK RC_REG RC_FOCUS RC_SCHED RC_CALLS RC_ARITY RC_SUBTOP RC_FPMODE RCOBJ_<name>`; `RC_IMAGE` names another exe, `RC_RUNS` another folder
 for results, `RC_PROCS` the number of processes, `RC_ROOT` the project folder, `RCEXT` and `RCEXT_REC` choose an external project (`rcext.use`).
 

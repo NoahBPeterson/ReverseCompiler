@@ -23,7 +23,7 @@ public static partial class rcread {
     public static readonly Rx CALL = rcmem.CALLS;
     public static readonly Dict<string, long> SIZE = new([("s1", 1), ("u1", 1), ("s2", 2), ("u2", 2), ("s4", 4), ("u4", 4), ("f4", 4), ("s8", 8), ("u8", 8), ("f8", 8), ("P", 8), ("PR", 8), ("PC", 8), ("long", 4), ("int", 4)]);
 
-    public static readonly Rx TOK = re.compile(@"\s*(->|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^~!<>?:=.,()\[\]]|[A-Za-z_]\w*|\d+\.?\d*(?:[eE][-+]?\d+)?\w*)");
+    public static readonly Rx TOK = re.compile(@"\s*(->|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^~!<>?:=.,()\[\]]|[A-Za-z_]\w*(?:<\w+>(?=\())?|\d+\.?\d*(?:[eE][-+]?\d+)?\w*)");
     public static readonly Rx TYPE = re.compile(@"^(?:[suf]\d|P|PC|void|char|short|int|long|unsigned|signed|float|double|const|volatile|struct|__int64|__m128\w?|" +
         @"VC\d+|[UBS]_?\w*\d+\w*)$");
     public static readonly Dict<string, long> PREC = new([("*", 10), ("/", 10), ("%", 10), ("+", 9), ("-", 9), ("<<", 8), (">>", 8), ("<", 7), (">", 7), ("<=", 7), (">=", 7), ("==", 6), ("!=", 6),
@@ -222,7 +222,7 @@ public static partial class rcread {
     // rcread.py:227
     public partial class Src {
         public Lst<string> head = [], decl = [], body = [], log = [];
-        static readonly Rx LOCAL = re.compile(@"^    [^=(]*\b[av]\d+(\[[^\]]*\])?;$"), PARAM = re.compile(@"\s*(.*?)\s*\b(a\d+)$"), NUMBER = re.compile(@"\bv(\d+)\b");
+        static readonly Rx LOCAL = re.compile(@"^    (?:__declspec\(align\(\d+\)\) )*[^=(]*\b[av]\d+(\[[^\]]*\])?;$"), PARAM = re.compile(@"\s*(.*?)\s*\b(a\d+)$"), NUMBER = re.compile(@"\bv(\d+)\b");
 
         // rcread.py:229
         public Src(string? text = null) {
@@ -254,7 +254,7 @@ public static partial class rcread {
             var rx = re.compile($@"^(.*?)\s*\b({v})(\[[^\]]*\])?;$");
             foreach (string d in decl) {
                 var m = rx.match(d);
-                if (m is not null) return (m.g(1).Strip() is var t && t == "PR" ? "P" : t, on(m[3]));
+                if (m is not null) return (m.g(1).Strip() is var t && t is "PR" or "PCR" ? "P" : t, on(m[3]));
             }
             return (null, false);
         }
@@ -264,7 +264,7 @@ public static partial class rcread {
             var r = new Dict<string, string>();
             foreach (string p in s.Cut(s.Index("rt_fn(") + 6, s.RIndex(")")).SplitBy(",")) {
                 var m = PARAM.match(p);
-                if (m is not null) r[m.g(2)] = m.g(1) == "PR" ? "P" : m.g(1);
+                if (m is not null) r[m.g(2)] = m.g(1) is "PR" or "PCR" ? "P" : m.g(1);
             }
             return r;
         }
@@ -899,6 +899,41 @@ public static partial class rcread {
         return o;
     };
 
+    /// <summary>a statement that leaves no code, but every value assigned in front of it in the same block stays in its variable, also when it is read once: what an assertion of the source is in the game's build, `__assume(condition)`.
+    /// GoptSingleUseCopyProp 1010c770 refuses all pending definitions of a block at a tuple of kind 0x14 (here 0x58d; 1010caf9, 1010d0a1: let through are only 0x58f and 0x577 with bit 0 of +0x3c).
+    /// GoptRemoveAssumes 10155fc0 takes the tuple away at the end of GlobalOptimize 1009c270 (rc_passes 67)</summary>
+    public const string WALL = "__assume(1);";
+    public static readonly bool WALLS = env("RC_WALL", "1") != "0";
+
+    /// <summary>an assertion behind the n-th line with this text</summary>
+    public static Alt wall(string ln, long n) => s => {
+        var at = places(s.body, ln);
+        if (at.Count <= n || at[n] + 1 < s.body.Count && s.body[at[n] + 1] == WALL) return null;
+        var o = s.copy();
+        o.body.Insert(at[n] + 1, WALL);
+        return o;
+    };
+
+    /// <summary>straight stretches that assign a variable which is assigned once: their last lines</summary>
+    static Lst<long> stretches(Src s) {
+        var @out = new Lst<long>(); bool set = false;
+        foreach (var (i, ln) in enumerate(s.body)) {
+            if (simple(ln)) { set = ln != WALL && (set || DEF.match(ln) is M m && m.g(1)[0] == 'v' && defs(s.body, m.g(1)).Count == 1); if (ln == WALL) set = false; }
+            if (set && (i + 1 == s.body.Count || !simple(s.body[i + 1]))) { @out.Add(i); set = false; }
+            if (!simple(ln)) set = false;
+        }
+        return @out;
+    }
+
+    /// <summary>an assertion at the end of every straight stretch that assigns a variable</summary>
+    public static Alt walls() => s => {
+        var E = stretches(s);
+        if (E.Count == 0) return null;
+        var o = s.copy();
+        foreach (long i in E.AsEnumerable().Reverse()) o.body.Insert(i + 1, WALL);
+        return o;
+    };
+
     /// <summary>the variable v stays although its value is read once. GoptSingleUseCopyProp moves such a value to its use, but it
     /// collects its candidates once, in front of its first run: a variable with a second reading at that time keeps its place
     /// also when that reading is folded away later. `v = v ? v : v` is such a reading that leaves nothing behind</summary>
@@ -907,7 +942,8 @@ public static partial class rcread {
         var at = defs(s.body, v);
         if (at.Count != 1) return null;
         var o = s.copy();
-        o.body.Insert(at[0] + 1, $"{v} = {v} ? {v} : {v};");
+        if (WALLS && at[0] + 1 < o.body.Count && o.body[at[0] + 1] == WALL) return null;
+        o.body.Insert(at[0] + 1, WALLS ? WALL : $"{v} = {v} ? {v} : {v};");
         return o;
     };
 
@@ -918,7 +954,7 @@ public static partial class rcread {
         if (o is not null) {
             long i = next(range(o.body.Count).Where(k => o.body[k].StartsWith("auto ") && !s.body.Contains(o.body[k])));
             string v = DEF.match(o.body[i])!.g(1);
-            o.body.Insert(i + 1, $"{v} = {v} ? {v} : {v};");
+            o.body.Insert(i + 1, WALLS ? WALL : $"{v} = {v} ? {v} : {v};");
         }
         return o;
     };
@@ -942,6 +978,11 @@ public static partial class rcread {
             else if (on(narrower(s, v))) M.Add(("width", "narrow " + v, narrow(v)));
         }
         M.Add(("inline", "inline all", inlined));
+        if (WALLS) {
+            var E = stretches(s);
+            if (E.Count > 1) M.Add(("keep", "wall behind every stretch", walls()));
+            foreach (long i in E) M.Add(("keep", $"wall behind {B[i].Cut(0, 40)}", wall(B[i], B.Cut(0, i).Count(x => x == B[i]))));
+        }
         M.Extend(rctype.alternatives(s));
         foreach (var t in oldvalues(s)) {
             string x = B[t.Item4].Cut(t.Item5, t.Item6).Cut(0, 60);
@@ -1150,9 +1191,13 @@ public static partial class rcread {
     // rcread.py:1215
     public static (long, Src, long) search(Src s, long va, long size, Lst<string> flags, long cap = 200, long rounds = 6, double secs = 12.0, Lst<(long, long, Lst<string>)>? log = null, long width = 3,
         long? first = 3, bool deep = false, long texts = 0) {
+        cap *= WIDER; rounds *= WIDER;
         double t0 = time();
         var cost = new Dict<string, Cost?>(); var text = new Dict<string, Src>();
         long tried = 0;
+        // what a text compiles to, said by its differing rows; the ones that were starting points already
+        var sig = new Dictionary<string, string>(); var from = new HashSet<string>();
+        static string code(rccmp.Res r) => string.Join("\n", r.diff.Select(d => d.tag + (d.G.Count > 0 ? d.G[0].addr : 0) + ":" + string.Join(";", d.O.Select(x => x.mn + " " + x.ops))));
 
         bool over(double share = 1.0) => texts != 0 ? tried > texts * share : time() - t0 > secs * share;
 
@@ -1166,22 +1211,32 @@ public static partial class rcread {
                 }
             }
             tried += todo.Count;
-            foreach (var (t, r) in rcbatch.run(todo, flags).Items) {
+            foreach (var (t, r) in rcbatch.timed("run", () => rcbatch.run(todo, flags)).Items) {
                 long d = dist(r);
-                cost[(string)t] = d < 1 << 20 ? (d, shape(r), skeleton(r)) : FAIL;
+                cost[(string)t] = d < 1 << 20 ? rcbatch.timed("score", () => (d, shape(r), skeleton(r))) : FAIL;
+                if (NEAR > 0 && d < 1 << 20) sig[(string)t] = code(r);
             }
             return new(T.Select(t => cost[t] ?? FAIL));
         }
+        List<rccmp.Res?> bunch(List<Src> L) {                     // texts that hold several changes at once
+            var T = L.Select(c => c.text()).ToList(); var todo = new Lst<(Val, string, long, long)>(T.Distinct().Select(t => ((Val)t, t, va, size))); tried += todo.Count; var R = rcbatch.run(todo, flags);
+            foreach (var (c, t) in L.Zip(T)) if (!cost.Has(t) && R.Get(t) is { } q) { long d = dist(q); cost[t] = d < 1 << 20 ? (d, shape(q), skeleton(q)) : FAIL; text[t] = c; }
+            return T.Select(t => R.Get(t)).ToList();
+        }
+        if (GROUP && rounds == 6) rounds = 30;                    // the clock or two rounds without a gain end the search
+        (Cost c, Src s) top = (FAIL, s);
         // the texts that were compiled, with their costs
         Lst<(Cost c, string t)> known() => new(cost.Items.Where(q => q.v is { } c && lt(c, FAIL)).Select(q => (q.v!.Value, q.k)));
 
         var sc0 = judge([s])[0];
+        bool late = false;                                        // the usual rounds found nothing more: go on from texts with different machine code
+        bool isnear() => late && NEAR > 0 && top.c.rows <= NEAR;
         var done = new Set<(bool, string)>();
         bool[] phases = first is long f0 && lt(sc0, FAIL) && sc0.skel > f0 ? [true, false] : [false];
-        (Cost c, Src s) top = (sc0, s);
+        top = (sc0, s);
         foreach (bool early in phases) {
             double lim = early ? 0.6 : 1;
-            Cost key(Cost c) => early ? (c.skel, c.rows, c.shape) : c;
+            Cost key(Cost c) => early ? (c.skel, c.rows, c.shape) : SKELETON == 0 ? c : (c.rows + SKELETON * c.skel, c.shape, c.skel);
             Lst<(Cost c, Src s)> beam;
             if (!early && phases.Length > 1) {                // go on from the best of both orders
                 var P = sorted(known().Select(q => (q.c, s: text[q.t])), x => (x.c, (long)x.s.log.Count));
@@ -1192,30 +1247,41 @@ public static partial class rcread {
             else beam = [top];
             long stale = 0;
             foreach (long rd in range(rounds)) {
-                if (top.c.rows == 0 || over(lim)) break;
+                if (top.c.rows == 0 || over(lim)) break; long G0 = 0;
                 var @new = new Dict<string, (Cost r, Src o, Lst<string> nm)>();
                 foreach (var (k, (sc, st)) in enumerate(beam)) {
                     string stt = st.text();
                     if (done.Has((early, stt)) || over(lim)) continue;
-                    done.Add((early, stt));
-                    var F = FOCUS != "0" && !early ? focus(st, va, size, flags) : null;
-                    var H = F is { } f1 ? f1.Item1 | f1.Item2 : hot(st, va, size, flags);
+                    done.Add((early, stt)); if (sig.TryGetValue(stt, out var g0)) from.Add(g0);
+                    var F = FOCUS != "0" && !early ? rcbatch.timed("focus", () => focus(st, va, size, flags)) : null;
+                    var H = F is { } f1 ? f1.Item1 | f1.Item2 : rcbatch.timed("hot", () => hot(st, va, size, flags));
                     var C = new Lst<(long d, string kind, string name, Alt f, Src o)>();
                     var r9 = LAST.Pop(stt, null!);
                     Lst<(string, string, Alt)> X = [];
                     if (r9 is not null && SCHED && !early) X = rcsched.alternatives(st, r9);
-                    foreach (var (kind, nam, f) in X + alternatives(st)) {
+                    foreach (var (kind, nam, f) in X + rcbatch.timed("alternatives", () => alternatives(st)) + (!early && top.c.rows <= MUT ? rcmut.alternatives(st) : [])) {
                         if (early && kind == "order") continue;
-                        var o = f(st);
+                        var o = rcbatch.timed("apply", () => f(st));
                         if (o is not null && (!cost.Has(o.text()) || !early && phases.Length > 1))
                             C.Add((F is { } f2 ? min(reach(st, o, f2.Item1), 1 + reach(st, o, H)) : reach(st, o, H), kind, nam, f, o));
                     }
-                    long m = k == 0 ? cap : fdiv(cap, 3);
+                    long m = k == 0 && !(rd > 0 && isnear()) ? cap : fdiv(cap, isnear() ? 4 : 3); var full = C; G0 = Math.Max(G0, C.Count);
+                    Lst<(long d, string kind, string name, Alt f, Src o)>? first1 = null;
+                    if (ALL && k == 0 && r9 is not null) {    // every change in a text with others, then those that helped, those without a stretch of their own, and half the usual number alone
+                        var wide = new List<int>(); var S9 = suspects(st, r9, full.Select(c => (c.name, c.f, c.o)).ToList(), bunch, () => over(lim), wide);
+                        first1 = S9.Concat(wide.Take((int)fdiv(cap, 3))).Select(i => full[i]).ToLst(); var had = first1.Select(c => c.o).ToHashSet();
+                        C = full.Where(c => !had.Contains(c.o)).ToLst(); m = Math.Max(fdiv(cap, 2) - first1.Count, fdiv(cap, 6));
+                    }
                     if (C.Count > m) {                        // near ones first, every kind keeps its share
                         var by = new Dict<string, Lst<(long d, string kind, string name, Alt f, Src o)>>();
                         foreach (var c in sorted(C, c => min(c.d, 9))) by.SetDefault(c.kind, () => []).Add(c);
                         C = [];
                         while (C.Count < m && any(by.Values, q => q.Count > 0)) foreach (var q in by.Values) if (q.Count > 0) C.Add(q.Pop(0));
+                    }
+                    if (first1 is not null) C = first1 + C;
+                    else if (GROUP && k == 0 && r9 is not null && full.Count > C.Count) {      // the others, many in one text (rcread.group.cs)
+                        var had = C.Select(c => c.o).ToHashSet(); var rest = full.Where(c => !had.Contains(c.o)).ToList();
+                        foreach (int i in suspects(st, r9, rest.Select(c => (c.name, c.f, c.o)).ToList(), bunch, () => over(lim), [])) C.Add(rest[i]);
                     }
                     if (C.Count == 0) continue;
                     var sk = key(sc);
@@ -1242,7 +1308,7 @@ public static partial class rcread {
                             }
                         }
                     }
-                    var up = G.Where(i => lt(R[i], sk)).ToLst().Cut(0, 14);
+                    var up = G.Where(i => lt(R[i], sk)).ToLst().Cut(0, GROUP ? 30 : 14);
                     var flat = G.Where(i => R[i] == sk && LATENT.Has(C[i].kind)).ToLst().Cut(0, 14);
                     chain(up);
                     chain(flat);
@@ -1260,25 +1326,34 @@ public static partial class rcread {
                             if (lt(r, FAIL) && !@new.Has(o.text())) @new[o.text()] = (key(r), o, nm);
                 }
                 var L = sorted(@new.Values, x => (x.r, (long)x.o.decl.Count, (long)x.nm.Count));
-                foreach (var (_, o, nm) in L.Cut(0, 40)) {
+                foreach (var (_, o, nm) in NEAR > 0 ? L : L.Cut(0, 40)) {
                     o.log = nm;
                     text[o.text()] = o;
                 }
                 if (L.Count == 0) break;
                 Cost was(Src o) => cost[o.text()]!.Value;
                 var old = key(top.c);
+                if (SAY) print($"round {rd} {(early ? "structure" : "rows")}: {tried} texts, {time() - t0:0.0} s, {rcbatch.runs} runs ({string.Join(", ", rcbatch.spent.Select(q => $"{q.Key} {q.Value:0.0}"))}), best {L[0].r} before {old}, {G0} changes known, {string.Join("; ", L[0].nm.Skip((int)top.s.log.Count).Take(12)).Cut(0, 300)}");
                 if (lt(L[0].r, old)) {
                     top = (was(L[0].o), L[0].o);
                     log?.Add((rd, top.c.rows, top.s.log.Copy()));
                 }
                 stale = lt(key(top.c), old) ? 0 : stale + 1;
-                if (stale > 1) break;
                 var zero = L.Cut(0, 40).Where(q => was(q.o).rows == 0).Select(q => q.o).ToLst();
                 if (zero.Count > 0) {
                     top = (was(zero[0]), zero[0]);
                     break;
                 }
                 beam = L.Where(q => q.r.rows <= key(top.c).rows + 2 && !done.Has((early, q.o.text()))).Select(q => (was(q.o), q.o)).ToLst().Cut(0, width);
+                bool dry = stale > (isnear() ? 12 : 1) || beam.Count == 0;
+                if (dry && !late && !early && NEAR > 0 && top.c.rows <= NEAR) { late = true; stale = 0; dry = false; }
+                if (dry) break;
+                if (isnear()) {                               // one text for every machine code that was no starting point yet, from all that were compiled
+                    var got = new HashSet<string>(from); var N = new Lst<(Cost, Src)>();
+                    foreach (var q in sorted(known().Where(q => q.c.rows <= key(top.c).rows + 2 && text[q.t].log is not null), q => (key(q.c), (long)text[q.t].decl.Count, (long)text[q.t].log.Count)))
+                        if (N.Count < 6 && !done.Has((early, q.t)) && got.Add(sig.GetValueOrDefault(q.t, q.t))) N.Add((q.c, text[q.t]));
+                    if (N.Count > 0) beam = N;
+                }
                 if (beam.Count == 0) break;
             }
             if (top.c.rows == 0) break;
@@ -1404,6 +1479,14 @@ public static partial class rcread {
     public static string ROOTS = env("RC_REG", "1");
     /// <summary>named pointers for accesses that keep their place</summary>
     public static string LOCKS = env("RC_LOCK", "1");
+    /// <summary>weight of a row that differs in more than registers, order and frame places, in the second phase of the search (RC_SKEL)</summary>
+    public static readonly long SKELETON = int64(env("RC_SKEL", "0"));
+    /// <summary>up to this many differing rows the search goes on, when its usual rounds find nothing more, from texts with different machine code (RC_NEAR, 0: off)</summary>
+    public static readonly long NEAR = int64(env("RC_NEAR", "0"));
+    /// <summary>up to this many differing rows every single type of a text is exchanged as well (rcmut.cs; RC_MUT=0: off)</summary>
+    public static readonly long MUT = int64(env("RC_MUT", "8"));
+    /// <summary>how many times the usual number of texts per round and of rounds</summary>
+    public static readonly long WIDER = int64(env("RC_WIDER", "5"));
     /// <summary>"1": the search looks at the lines of that decision first (no gain measured)</summary>
     public static string FOCUS = env("RC_FOCUS", "0");
 
@@ -1414,13 +1497,14 @@ public static partial class rcread {
         Obj O = opts ?? new();
         var p = new Obj(q.Items.Where(x => x.v is not (null or "")).Select(x => (x.k, (Val)x.v)));
         string? take(string k) => p.Has(k) ? (string)p.Pop(k) : null;
-        string? kn = take("known"), ix = take("idx");
+        string? kn = take("known"), ix = take("idx"), lp = take("loopix");
         string wh = take("whole") ?? O.StrOr("whole", WHOLE)!;
         string mm = p.StrOr("mm", "")!;
         var up = new Obj(p.Items.Where(x => !rclow.PRINT.Contains(x.k) && !(ARG.Is(x.k) && (string)x.v == A[x.k][0])));
         Obj with(Obj more) { var r = new Obj(O.Items); r.Update(more); return r; }
         p = with(p);
         var L = up.Count > 0 ? new rclow.Lift(addr, with(up), dec: L0.dec) : L0;
+        if (lp is null or "" && L.fn.unrolls != 0 && L.fn.stepped && L.opts.Get("unr") != "0") lp = "p";      // the pointer went on from the main loop into the rest loop: the source steps it
         string t = rclow.text(addr, p, L);
         Src s, c;
         if (L.rv is not null) {                               // an object returned by value
@@ -1450,11 +1534,13 @@ public static partial class rcread {
             if (o is not null) t = o.text();
         }
         if (on(kn)) t = rcalt.knowns(new Src(t)).text();
+        if (rcloop.WHY) rcloop.FOR.Value = L.addr;
+        if (lp != "0" && O.Get("loopix") != "0" && t.Contains("do {")) t = rcloop.natural(new Src(t), w => w == "vec" ? L.fn.packed && L.opts.Get("unr") != "0" : O.Get("lp_" + w) != "0" && !(lp is "c" or "p" && w == "elem") && !(lp == "p" && w == "move")).text();     // "c": the constant stays in the stepped address
         if (ix != "0" && O.Get("idx") != "0" && t.Contains("do {")) t = rcloop.indexed(new Src(t)).text();
         if (p.Get("mm") != "0" && t.Contains("*(__m128*)")) t = rcagg.vectors(t, mm, L.ins);
         string van = p.StrOr("van") is { Length: > 0 } vn ? vn : "25";
         if (van != "0" && on(rckeep.empty(L.fn))) t = rckeep.objects(new Src(t), DEF, CALL, block, opens, simple, int64(van)).text();
-        if (L.wides != 0) t = rckeep.truth(t);
+        if (L.wides != 0) t = rckeep.truth(t, L.opts.Get("ret4") != "0");
         if (O.Get("iv") != "0" && t.Contains(" * ")) t = rckeep.product(new Src(t)).text();
         if (p.Get("ended") != "0" && any(L.fn.blocks, b => b.term == "tail") && TAKEN.Has(t)) t = ended(new Src(t), p.Get("inner") != "0").text();
         if (p.Get("fork") != "0" && env("RCOBJ_fork") != "0") {
@@ -1482,7 +1568,7 @@ public static partial class rcread {
         var A = rclow.axes(L0).Items.Select(x => (x.k, x.v.Copy())).ToDict(x => x.k, x => x.Item2);
         long size = rctruth.size_of(addr) ?? throw new TypeError("the size of " + addr + " is not known");
         long va = int64(addr, 16);
-        var seen = new Dict<string, Low>();
+        var seen = new Dict<string, Low>(); var known = new Dict<string, (long r, Lst<string> f)>();
         var fl = L0_flags(addr);
 
         string make(Dict<string, string> q) => made(own, q, A, L0);
@@ -1498,11 +1584,14 @@ public static partial class rcread {
                 catch (Exception e) { seen[k] = (1 << 20, q, null, $"{errname(e)}: {e.Message.Cut(0, 80)}"); }    // an alternative the lifter or printer cannot do
             }
             var T = new Dict<string, Lst<string>>();
-            foreach (var (k, t) in todo.Items) T.SetDefault(t, () => []).Add(k);
-            foreach (var f in fl) {
+            foreach (var (k, t) in todo.Items)
+                if (known.TryGet(t, out var u)) seen[k] = (u.r, choices(k), u.f, t);                      // the same text under other choices
+                else T.SetDefault(t, () => []).Add(k);
+            foreach (var f in T.Count > 0 ? fl : []) {
                 var res = rcbatch.run(new(T.Keys.Select(t => ((Val)t, t, va, size))), f);
                 foreach (var (t, ks) in T.Items) {
                     long r = dist(res[t]);
+                    if (!known.Has(t) || r < known[t].r) known[t] = (r, f);
                     foreach (string k in ks) if (!seen.Has(k) || r < seen[k].r) seen[k] = (r, choices(k), f, t);
                 }
             }
@@ -1518,7 +1607,13 @@ public static partial class rcread {
                 A["known"] = ["", "1"];
                 cur["known"] = "";
             }
-            if (best.t.Contains("do {") && make(with(cur, "idx", "0")) != best.t) {
+            bool loops = best.t.Contains("do {") || best.t.Contains("while ("); string asleft = loops ? make(with(cur, "loopix", "0")) : best.t;
+            if (loops) {                                     // the loops as the loop phase left them (rcloop.natural); it may show only together with another choice
+                A["loopix"] = make(with(cur, "loopix", "c")) != best.t ? ["", "0", "c"] : ["", "0"];
+                if (L0.fn.unrolls != 0) A["loopix"].Add(L0.fn.stepped ? "i" : "p");         // "p": the pointer steps in the source, "i": it is the address of an element
+                cur["loopix"] = "";
+            }
+            if (best.t.Contains("do {") && make(with(cur, "idx", "0")) != best.t || asleft != best.t && asleft.Contains("do {") && make(with(with(cur, "loopix", "0"), "idx", "0")) != asleft) {
                 A["idx"] = ["", "0"];
                 cur["idx"] = "";
             }
@@ -1527,21 +1622,30 @@ public static partial class rcread {
                 cur["whole"] = "";
             }
         }
-        foreach (long _ in range(tries)) {
-            var Q = A.Items.SelectMany(x => x.v.Where(v => v != cur[x.k]).Select(v => with(cur, x.k, v))).ToLst();
-            if (best.r == 0 || Q.Count == 0) break;
-            var R = judge(Q);
-            var good = sorted(enumerate(R).Where(x => x.x.r < best.r).Select(x => (x.x.r, x.i)));
-            if (good.Count == 0) break;
-            var @new = R[good[0].i].q.Copy();
-            var top = R[good[0].i];
-            foreach (var (_, i) in good.Cut(1)) {             // improvements on other axes together
-                var d = dict(R[i].q.Items.Where(x => x.v != cur[x.k]));
-                if (all(d.Keys, k => @new[k] == cur[k])) @new.Update(d);
+        // the loops turned back and the loops as they stand: both ways through the other axes, because what helps one form need not help the other
+        var cur0 = cur.Copy();
+        foreach (string form in A.Has("loopix") ? new[] { "", "0" } : [""]) {
+            if (form != "") {
+                if (best.r == 0) break;
+                cur = with(cur0, "loopix", form);
+                best = judge([cur])[0];
             }
-            var both = judge([@new])[0];
-            best = both.r < top.r ? both : top;
-            cur = best.q.Copy();
+            foreach (long _ in range(tries)) {
+                var Q = A.Items.SelectMany(x => x.v.Where(v => v != cur[x.k] && !(x.k == "loopix" && (form == "0" || v == "0"))).Select(v => with(cur, x.k, v))).ToLst();
+                if (best.r == 0 || Q.Count == 0) break;
+                var R = judge(Q);
+                var good = sorted(enumerate(R).Where(x => x.x.r < best.r).Select(x => (x.x.r, x.i)));
+                if (good.Count == 0) break;
+                var @new = R[good[0].i].q.Copy();
+                var top = R[good[0].i];
+                foreach (var (_, i) in good.Cut(1)) {             // improvements on other axes together
+                    var d = dict(R[i].q.Items.Where(x => x.v != cur[x.k]));
+                    if (all(d.Keys, k => @new[k] == cur[k])) @new.Update(d);
+                }
+                var both = judge([@new])[0];
+                best = both.r < top.r ? both : top;
+                cur = best.q.Copy();
+            }
         }
         var @out = sorted(seen.Values.Where(v => v.f is not null), v => v.r);
         if (@out.Count > 0 && @out[0].r != 0) {               // struct copies that do not settle it hide the member copies from the search
@@ -1624,6 +1728,11 @@ public static partial class rcread {
             var F = new Dict<string, Low>();                  // the best text of every partition of the frame
             foreach (var v in L) if (v.r <= L[0].r * 1.5 + 6) F.SetDefault(v.q.Get("fit", ""), v);
             var S = tops.Cut(0, whole(opts.Get("tops", 2))).Select(v => (v, s: (Src?)null, lg: new Lst<(long, long, Lst<string>)>())).ToLst();
+            bool form(Low v) => v.q.Get("loopix", "") == "0";     // one start with the loops turned back, one with the loops as they stand: the alternatives reach different texts from them
+            if (L[0].r != 0 && S.Count > 0 && S.All(x => form(x.v) == form(S[0].v)) && L.FirstOrDefault(v => form(v) != form(S[0].v) && v.r <= L[0].r * 1.5 + 6) is { f: not null } other) {
+                if (S.Count > 1) S.Pop();
+                S.Add((other, null, new Lst<(long, long, Lst<string>)>()));
+            }
             if (F.Count > 1 && L[0].r != 0) {                 // a short look from each, then on from the two best
                 var P = new Lst<(long b, Low v, Src? s, Lst<(long, long, Lst<string>)> lg)>();
                 foreach (var v in sorted(F.Values, v => v.r)) {

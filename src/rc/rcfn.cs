@@ -564,6 +564,69 @@ public static partial class rcfn {
             reach = seen;
         }
 
+        /// <summary>how many unrolled or vectorized loops unroll() finds</summary>
+        public long unrolls;
+        /// <summary>does a rest loop take its pointer over from the main loop?  Then the source steps a pointer, else it has `a[i]`</summary>
+        public bool stepped;
+        /// <summary>is the main loop vectorized (Vectorize 101637f0)?  Then no address of an element was a variable in the source: VECT_LoopIsGoodCandidate 10163320 refuses such a loop (probe unr/addv.cpp)</summary>
+        public bool packed;
+        /// <summary>blocks whose test is asked again by the rest test of an unrolled loop</summary>
+        public Set<long> twice = [];
+        /// <summary>LurUnroll 100866b0 and Vectorize make two loops of one: a main loop with several copies of the body (or packed instructions) behind guards (`n >= 4`, the arrays do not overlap), and the loop of the source for
+        /// the rest, which every guard jumps to and the main loop falls into.  The rest loop alone is the loop of the source: the first guard goes there always, and what only the guards led to falls away.
+        /// A main loop is a region without a call or a return that is entered at the first guard only and left to the rest only, with a compare against a constant from 2 to 64 among its guards and a loop inside;
+        /// the rest must have a loop of its own (LurDetermineDoUnrollAmount 10086ac0: 4 copies when the number of rounds is unknown)</summary>
+        public void unroll(bool act) {
+            unrolls = 0;
+            for (bool again = true; again;) {
+                again = false;
+                var L = blocks; var at = L.ToDict(b => b.idx, b => b);
+                bool loops(long lo, long hi) => L.Any(b => lo <= b.idx && b.idx <= hi && b.succ.Any(t => lo <= t && t <= b.idx));
+                foreach (var g in L) {
+                    if (g.term != "jcc" || g.succ[0] <= g.idx + 1) continue;
+                    long T = g.succ[0]; var M = L.Where(b => g.idx < b.idx && b.idx < T).ToLst();
+                    if (M.Count == 0 || !loops(g.idx + 1, T - 1) || M.Any(b => b.term is not ("jcc" or "jmp" or "fall") || b.succ.Any(t => t != T && (t <= g.idx || t > T)) || b.pred.Any(q => q < g.idx || q >= T))) continue;
+                    if (M.Any(b => range(b.start, b.end).Any(k => ins[(int)k].mn is "call"))) continue;
+                    bool guard(Block b) => b.term == "jcc" && b.succ.Contains(T) && ins[(int)b.end - 1].mn is "jl" or "jb" or "jle" or "jbe" or "jge" or "jae" or "jg" or "ja" && range(max(b.start, b.end - 4), b.end - 1).Any(k => ins[(int)k] is { mn: "cmp" } x && x.ops[1] is { k: "i" } i && 2 <= i.val && i.val <= 64);
+                    if (!guard(g) && !M.Any(b => guard(b) && !loops(g.idx + 1, b.idx) && !L.Any(c => b.idx <= c.idx && c.idx < T && c.succ.Any(t => g.idx < t && t <= b.idx)))) continue;
+                    // the rest: a test and a loop, no call in front of the loop
+                    long h = -1; foreach (var b in L) if (b.idx >= T && b.succ.Any(t => T <= t && t <= b.idx)) { h = b.succ.Where(t => T <= t && t <= b.idx).Min(); break; }
+                    if (h < 0 || L.Count(b => T <= b.idx && b.idx < h) > 3) continue;
+                    unrolls += 1;
+                    if (!act) continue;
+                    // the pointer of the rest loop: taken from a pointer that went on through the main loop, or made anew from the index
+                    foreach (var k in L.Where(b => T <= b.idx && b.idx < h).SelectMany(b => range(b.start, b.end)))
+                        if (ins[(int)k] is { mn: "lea" } q && q.ops[1] is { k: "m" } m && m.@base is not (null or "rip" or "rsp")) stepped = m.index is null;
+                    if (M.Any(b => range(b.start, b.end).Any(k => ins[(int)k].mn is "movups" or "movdqu" or "movupd" or "movdqa" or "addps" or "mulps" or "subps" or "paddd" or "unpcklps" or "shufps"))) packed = true;
+                    // LurHoistConverts 10049d40 took the extensions of the index and of its limit out of the loop: `movsxd a, i; movsxd b, n; cmp a, b` was `i < n` of 4 bytes
+                    var t0 = at[T]; bool inM(long k) => M[0].start <= k && k < M[^1].end;
+                    // is the register the extension of a 4-byte value (or one that needs none) where instruction k reads it?
+                    bool four(Op o, long k) {
+                        for (long q = k - 1; q >= 0; q--) if (!inM(q) && ins[(int)q] is { ops.Count: > 0 } x && x.ops[0].k == "r" && x.ops[0].reg == o.reg && x.mn is not ("cmp" or "test" or "comiss" or "ucomiss" or "push" or "nop")) return x.mn == "movsxd" || x.ops[0].w == 32;
+                        return false;
+                    }
+                    var cm = t0.end - 2 >= t0.start && ins[(int)t0.end - 1].mn[0] == 'j' && ins[(int)t0.end - 2] is { mn: "cmp" } cm0 && cm0.ops.All(o => o.k == "r" && o.w == 64) ? cm0 : null;
+                    // the tests in front of it all that the rest test asks again: `n > 0`, the zero-trip test of the loop (LgZtripTest1), or the rest test of a vectorized loop whose rest was unrolled in turn
+                    if (g.pred.Count == 1 && at[g.pred[0]] is { term: "jcc" } p0 && t0.term == "jcc" && p0.succ[0] == t0.succ[0] && p0.succ[0] > T && p0.end - 2 >= p0.start && ins[(int)p0.end - 2] is var z &&
+                        (z.mn == "test" && z.ops[0].k == "r" && z.ops[1].k == "r" && z.ops[0].reg == z.ops[1].reg && ins[(int)p0.end - 1].mn is "jle" or "je" or "jbe" ||
+                         cm is not null && z.mn == "cmp" && ins[(int)p0.end - 1].mn == ins[(int)t0.end - 1].mn && z.ops[0].k == "r" && z.ops[1].k == "r" && z.ops[0].reg == cm.ops[0].reg && z.ops[1].reg == cm.ops[1].reg)) {
+                        twice.Add(p0.idx);                    // the lifter drops it: whether every way to the end sets rax is asked with this way in place
+                    }
+                    if (cm is not null && cm.ops.All(o => four(o, t0.end - 2))) cm.ops = new(cm.ops.Select(o => new Op("r") { reg = o.reg, w = 32 }));      // the low halves: the 4-byte registers themselves may be gone by now
+                    var j = ins[(int)g.end - 1];
+                    (j.mn, j.text) = ("jmp", F("jmp 0x%x", at[T].addr)); j.ops[0].val = at[T].addr;
+                    (g.term, g.succ) = ("jmp", [T]);
+                    foreach (var b in M) foreach (var k in range(b.start, b.end)) (ins[(int)k].mn, ins[(int)k].ops, ins[(int)k].text) = ("nop", [], "nop");
+                    blocks = new(L.Where(b => !(g.idx < b.idx && b.idx < T)));
+                    foreach (var b in blocks) b.pred = [];
+                    foreach (var b in blocks) foreach (var t in b.succ) all_blocks[(int)t].pred.Add(b.idx);
+                    reach = new(blocks.Select(b => b.idx));
+                    again = true;
+                    break;
+                }
+            }
+        }
+
         // ---- stack pointer
         /// <summary>rsp offset (relative to the entry value) before each instruction; the frame size; the frame register</summary>
         // rcfn.py:550

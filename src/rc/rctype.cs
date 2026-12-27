@@ -209,6 +209,53 @@ public static partial class rctype {
     static readonly Rx LOCAL = re.compile(@"^v\d+$");
     static readonly Rx DECLARED = re.compile(@"\b(v\d+);$");
 
+    /// <summary>switch for `follow` (RC_FOLLOW=0: off)</summary>
+    static readonly bool FOLLOW = (System.Environment.GetEnvironmentVariable("RC_FOLLOW") ?? "1") != "0";
+    static readonly Rx NAMED = re.compile(@"^(?:\*?\(?&?)?(DAT_\w+|FUN_\w+(?=\())"), CALLEE = re.compile(@"\b(FUN_\w+|v)\("), VIRTUAL = re.compile(@"\(\((VC\d+)\*\)[^;]*?\)->$");
+    /// <summary>the type a named global or the result of a named function is declared with; the type of another variable</summary>
+    static string? declared(Src s, string e) {
+        if (LOCAL.Is(e)) return s.type(e).Item1;
+        if (NAMED.match(e) is not M m) return null;
+        var rx = re.compile($@"^extern ""C"" (\w+) {m.g(1)}(?:;|\()");
+        return s.head.Select(h => rx.match(h)).Where(h => h is not null).Select(h => h!.g(1)).FirstOrDefault();
+    }
+
+    /// <summary>retype, and the parameters v is handed to get its new type as well.  A narrow value handed to a wider parameter is extended in front of
+    /// the call (chapter 02: the front end converts every argument to the type of the parameter); without that extension in the bytes the parameter is as narrow as the value</summary>
+    public static Alt follow(string v, string T) => s0 => {
+        if (retype(v, T)(s0) is not Src s || of(s0, v) is not string T0) return null;
+        var o = s.copy(); o.head = list(s.head); bool some = false;
+        string old = $"(({T0}){v})";
+        foreach (long i in range(o.body.Count)) {
+            foreach (var m in CALLEE.finditer(o.body[i]).ToLst().AsEnumerable().Reverse()) {
+                string x = o.body[i]; long c = m.end() - 1, d = 0, b = -1;
+                foreach (long j in range(c, x.Length)) {
+                    d += (x.At(j) == '(' ? 1 : 0) - (x.At(j) == ')' ? 1 : 0);
+                    if (d == 0) { b = j + 1; break; }
+                }
+                if (b < 0) continue;
+                var A = rccall.handed(x, c, b);
+                foreach (long k in range(A.Count)) {
+                    if (x.Cut(A[k].Item1, A[k].Item2).Strip() is not string y || y != old && y != $"({T0}){v}") continue;
+                    string? name = m.g(1) == "v" ? VIRTUAL.search(x.Cut(null, m.start()))?.g(1) : m.g(1);
+                    if (name is null) continue;
+                    var rx = re.compile(m.g(1) == "v" ? $@"^(struct {name} : .*? v\()([^()]*)(\).*)$" : $@"^(extern ""C"" .*\b{name}\()([^()]*)(\);)$");
+                    foreach (long h in range(o.head.Count)) {
+                        if (rx.match(o.head[h]) is not M q) continue;
+                        var K = q.g(2).SplitBy(",").Select(z => z.Strip()).ToLst();
+                        if (k >= K.Count || K[k] != T0) continue;
+                        K[k] = T;
+                        o.head[h] = q.g(1) + ", ".Join(K) + q.g(3);
+                        o.body[i] = x.Cut(null, A[k].Item1) + v + x.Cut(A[k].Item2);
+                        some = true;
+                        break;
+                    }
+                }
+            }
+        }
+        return some ? o : null;
+    };
+
     /// <summary>the types v can have instead, from the conversions that stand at its definitions and at its uses, the likeliest first.
     /// 
     /// A conversion is written once in the source, the bytes show it at the place where it was needed: at the definition when the variable has
@@ -242,6 +289,7 @@ public static partial class rctype {
                 }
                 var k = LOAD.match(r);
                 if (k is not null && whole(r)) add(k.g(1));
+                else if (whole(r) && declared(s, r) is string D) add(D);
             } else if (sets(v).Has(ln)) flag = false;
             foreach (var q in rx.finditer(e))
                 foreach (var X in CONV.findall(q.g(1))) add(X);
@@ -310,7 +358,10 @@ public static partial class rctype {
         var V = narrowed(s);
         if (V.Count > 1) M.Add(("type", "type all " + string.Join(" ", V.Select(q => q.Item1)), together(V)));
         foreach (var v in locals(s) + list(s.formals()))
-            foreach (var T in kinds(s, v)) M.Add(("type", $"type {v} {T}", retype(v, T)));
+            foreach (var T in kinds(s, v)) {
+                M.Add(("type", $"type {v} {T}", retype(v, T)));
+                if (FOLLOW) M.Add(("type", $"type {v} {T} and its parameters", follow(v, T)));
+            }
         return M;
     }
 }

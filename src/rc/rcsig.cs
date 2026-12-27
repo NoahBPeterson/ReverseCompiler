@@ -64,6 +64,7 @@ public static partial class rcsig {
                 if (same || mn == "or" && ops.Count == 2 && ops[0].type == capstone.X86_OP_REG && ops[1].type == capstone.X86_OP_IMM &&
                         ops[1].imm is -1 or 0xffffffff)                                                                // `or r, -1` sets a constant
                     rr.Discard(_canon(ins, ops[0].reg));
+                if (mn.StartsWith("cmov")) rr.Add(_canon(ins, ops[0].reg));      // the target keeps its value where the condition does not hold: a read, which capstone does not say
                 // stack parameters
                 foreach (var (n, o) in enumerate(ops)) {
                     if (o.type != capstone.X86_OP_MEM || o.mem.index != 0) continue;

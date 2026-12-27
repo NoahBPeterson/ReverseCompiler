@@ -23,7 +23,7 @@ public static partial class rcil2c {
     public static readonly Ty S8 = (1, 8), U8 = (2, 8), S4 = (1, 4), U4 = (2, 4);
     public const string TYPES = "typedef signed char s1; typedef short s2; typedef int s4; typedef __int64 s8;\n" +
         "typedef unsigned char u1; typedef unsigned short u2; typedef unsigned int u4; typedef unsigned __int64 u8;\n" +
-        "typedef float f4; typedef double f8; struct P_; typedef P_* P; typedef P_* __restrict PR; typedef char* PC;";
+        "typedef float f4; typedef double f8; struct P_; typedef P_* P; typedef P_* __restrict PR; typedef char* PC; typedef char* __restrict PCR; typedef void (*PF)();";
     public const string Z = "template<int N> struct Z { char p[N]; char f; }; template<> struct Z<0> { char f; };";
     /// <summary>helpers a text can need, in the order they are printed</summary>
     public static readonly Dict<string, string> HELP = new([("TG", "struct TG0 {}; struct TG1 { char b; TG1(bool x) : b(x) {} TG1(char x) : b(x) {} };"),
@@ -34,11 +34,15 @@ public static partial class rcil2c {
         ("fo", "template<int N> static __forceinline s8 fo(s8 p) { return p + N; }"),
         ("fr", "template<int N, class T> static __forceinline s8 fr(T& p) { return (s8)&((Z<N>*)p)->f; }"),
         ("mv", "template<class T> static __forceinline T mv(T x) { return x; }"),
+        ("wr", "template<class T, unsigned __int64 N, class S> static __forceinline T wr(S k) { T i = k % N; __assume(i < N); return i; }"),
         ("at", "template<class T> static __forceinline void at(T &) {}"),
         ("kk", "template<class T, __int64 N> static __forceinline T kk() { return (T)N; }"),
         ("cv", "template<class T, class S> static __forceinline T cv(S x) { return x; }"),
+        ("rr", "template<class T> static __forceinline const T& rr(const T& x) { return x; }"),
         ("sat", "template<int N> struct NA { char c[N]; static __forceinline void* operator new[](unsigned __int64 n) { return (void*)n; } };\n" +
             "template<int N> static __forceinline u8 sat(u8 n) { return (u8)new NA<N>[n]; }"),
+        ("Dd", "template<int N> struct Pd { char p[N]; }; struct Bb { char f; }; template<int N> struct Dd : Pd<N>, Bb {};"),
+        ("Zu", "template<int N> struct Zu { char p[N]; union { char f; signed char g; }; }; template<> struct Zu<0> { union { char f; signed char g; }; };"),
         ("VB", "template<int N> struct T_ {}; template<int N> struct VB : VB<N-1> { virtual void p(T_<N>*); }; template<> struct VB<0> {};")]);
     public static readonly Rx ADDRNAME = re.compile(@"((?:FUN|DAT|PTR|LAB)_[0-9a-fA-F]{6,16})");
     public static readonly Dict<(Val, Val), string> VCAST = new([((13, 14), "_mm_castpd_si128"), ((12, 14), "_mm_castps_si128"), ((14, 12), "_mm_castsi128_ps"), ((12, 13), "_mm_castps_pd"),
@@ -49,7 +53,7 @@ public static partial class rcil2c {
     public const long FLAG = 0x40000;
     public static Obj? _INTR;
     static readonly Rx IDENT = re.compile(@"^\??([A-Za-z_]\w*)"), MEMBER = re.compile(@"^\?.*?@@([A-Z])"), WORD = re.compile(@"^\w+$"), OWN = re.compile(@"^[vt]\d+$"), VT = re.compile(@"\b[vt]\d+\b"),
-        LABEL = re.compile(@"L\d+: ;$"), GOTO = re.compile(@"goto L(\d+);"), AVT = re.compile(@"(?<![\w.])[avt]\d+\b"), TAKEN = re.compile(@"(?<!&)&([avt]\d+)\b"), HELPER = re.compile(@"\bh\d+(?=\()"),
+        LABEL = re.compile(@"L\d+: ;$"), GOTO = re.compile(@"goto L(\d+);"), ARMSET = re.compile(@"([vt]\d+) = (.*);$"), AVT = re.compile(@"(?<![\w.])[avt]\d+\b"), TAKEN = re.compile(@"(?<!&)&([avt]\d+)\b"), HELPER = re.compile(@"\bh\d+(?=\()"),
         RETURN = re.compile(@"\breturn\b"), GIVEN = re.compile(@"(?:\(\w+\))?([avt]\d+)(?:\.\w+)*$"), LOOPS = re.compile(@"(?:for|while|do|switch)\b"), LOOP = re.compile(@"(?:for|while|do)\b.*\{$"),
         LEAVE = re.compile(@"\b(break|continue);"), CASTS = re.compile(@"\((?:s8|u8|P|PC)\)|[() ]");
 
@@ -58,6 +62,9 @@ public static partial class rcil2c {
         _INTR ??= Json.obj(path(rcpath.ROOT, "data", "intrin.json"));
         return n is long k && _INTR.Get(str(k)).As<Lst<Val>>() is { Count: > 0 } L ? L[0].As<Obj>() : null;
     }
+
+    /// <summary>a form of the printer can be switched off for a measurement: environment RCPR_&lt;form>=0</summary>
+    public static bool on_(string form) => Environment.GetEnvironmentVariable("RCPR_" + form) != "0";
 
     // rcil2c.py:64
     public static Ty rty(rcil.Row r) => (r.ty >> 12 & 0x1f, r.ty & 0xfff);
@@ -68,7 +75,7 @@ public static partial class rcil2c {
     /// <summary>print once more: these tests are no early exits, the address of this variable is taken, or this parameter of an inlined function is a local</summary>
     // rcil2c.py:72
     public partial class Again : PyError {
-        public readonly Lst<long>? rows; public readonly long? taken, bind;
+        public readonly Lst<long>? rows; public readonly long? taken, bind; public long? group;
         public Again(Lst<long> rows) : base(repr(rows)) => this.rows = rows;
         public Again(long? taken = null, long? bind = null) : base(taken is null ? str(bind) : F("(%d,)", taken)) => (this.taken, this.bind) = (taken, bind);
     }
@@ -85,7 +92,9 @@ public static partial class rcil2c {
     // rcil2c.py:84
     public partial class Printer {
         /// <summary>kept from one round of text() to the next: parameters printed as locals, tests that are no early exits, variables whose address the text takes</summary>
-        public Set<long> nobind = [], noearly = [], taken = [];
+        public Set<long> nobind = [], noearly = [], taken = [], nogroup = [];
+        /// <summary>first variable of a run of copies that one expansion made -> all of them in the order of the list (last argument first); how often a helper reads its parameters</summary>
+        public Dict<long, Lst<long>> group = new(); Dict<string, Lst<long>> hreads = new();
         public rcil.Fun F = null!;
         public string name = null!, form_ = null!;
         public rcil0.Stmts S = null!;
@@ -107,6 +116,11 @@ public static partial class rcil2c {
         public Dict<long, rcil.Leaf>? _at;
         /// <summary>rows whose value goes through an unnamed object, and that value for the object</summary>
         public Set<long>? moved;
+        /// <summary>ques: diamonds that set a variable and could have been a ?: are written as one: 1 those whose variable only the next statement
+        /// reads, 2 the others (option of the reader); quests: the kinds there are; made: how many ?: were written</summary>
+        public long ques, quests, made, sels;
+        /// <summary>object -> rows that name it</summary>
+        Dict<long, Lst<long>> occ = new();
         public Dict<long, X> subst = null!;
         /// <summary>rotated loops: row in front of the header -> label, last test -> label, last test -> (header, exit), header tests</summary>
         public Dict<long, long> top = null!, again = null!;
@@ -128,10 +142,17 @@ public static partial class rcil2c {
         public Dict<long, string> decls = null!;
         public Lst<long> inloop = null!;
         public Set<string> noret = null!;
+        /// <summary>statement -> tuples it was made from, in the order of the text</summary>
+        Dict<string, Lst<long>> origin = new();
+        /// <summary>bound variables whose value was calculated in front of the call (unmoved)</summary>
+        Set<long> straight = [];
+        /// <summary>functions declared `__declspec(noalias)`</summary>
+        public Set<string> quiet = null!;
 
         // rcil2c.py:90
         public Printer(rcil.Fun F, string name = "rt_fn", string form = "") => init(F, name, form);
         void init(rcil.Fun F, string name = "rt_fn", string form = "") {
+            (F, guarded) = unshadowed(F);
             (this.F, this.name, form_) = (F, name, form);
             S = new rcil0.Stmts(F);
             syms = F.syms;
@@ -139,6 +160,32 @@ public static partial class rcil2c {
             (cn, used, need, tls) = (new(), [], [], new(F.tls ?? []));
             vec = intr = false;
             collect();
+        }
+
+        /// <summary>parameters that had a protected copy in the list</summary>
+        public Set<long> guarded = [];
+
+        /// <summary>/GS: a parameter an overrun of a local array could reach is copied to a local in front of the first statement, marked dead there, and the
+        /// copy stands in its place everywhere (GSShadowPtrParams 100967f0, GSMakeProtectedCopy 1016e610). Taken back: the copy becomes the parameter</summary>
+        static (rcil.Fun, Set<long>) unshadowed(rcil.Fun F) {
+            long root(rcil.Leaf o) => F.syms.Get(o.sym!.Value)?.@base is long x && x != 0 ? x : o.sym.Value;
+            bool param(rcil.Leaf o) => o.k == 2 && on(o.sym) && F.syms.Get(root(o))?.kind == 5;
+            var dead = F.rows.Where(r => (r.fl & 1) != 0 && r.op == 0x577 && r.src!.Count == 0 && r.dst!.Count > 0 && r.dst.All(param)).ToLst();
+            var gone = new Set<long>(dead.SelectMany(r => r.dst!).Select(root));
+            if (gone.Count == 0 || F.formals is null) return (F, []);
+            var copy = new Dict<long, long>(); var drop = new Set<long>(dead.Select(r => r.i!.Value));
+            foreach (var r in F.rows)
+                if ((r.fl & 1) != 0 && r.op is 0x510 or 0x525 && r.dst!.Count == 1 && r.dst[0].k == 2 && param(r.src![0]) && gone.Has(root(r.src[0])) && !copy.Has(root(r.src[0]))) {
+                    copy[root(r.src[0])] = root(r.dst[0]);
+                    drop.Add(r.i!.Value);
+                }
+            if (copy.Count != gone.Count) return (F, []);
+            var syms = F.syms.Copy();
+            foreach (var (p, l) in copy.Items) syms[l] = syms[l] with { kind = 5, hex = syms[p].hex, id = syms[p].id };
+            return (F with {
+                syms = syms, formals = new(F.formals.Select(o => copy.TryGet(root(o), out long l) ? o with { sym = l } : o)),
+                rows = new(F.rows.Select(r => r.i is long i && drop.Has(i) ? r with { fl = 0, kind = 0x16, op = 0, src = null, dst = null } : r))      // a row is found by its number: it stays as one that does nothing
+            }, new Set<long>(copy.Values));
         }
 
         // ---- symbols
@@ -163,7 +210,7 @@ public static partial class rcil2c {
                         var a = acc.SetDefault(b, () => []);
                         if (o.k == 2) a.Add((off, o.cls, o.size));
                         else if (b != s) a.Add((off, d?.cls ?? 6, d?.tsize ?? 0));
-                        if (r.op == 0x511 && o.k == 2 && !mem) vol[b] = vol.Get(b, 0) + 1;
+                        if (r.op == 0x511 && o.k == 2 && !mem && (!MIXED || side(r, o))) vol[b] = vol.Get(b, 0) + 1;
                         else plain.Add(b);
                     } else if (o.k is 5 or 6 && on(o.msym)) acc.SetDefault(@base(o.msym!.Value), () => []);
             }
@@ -181,20 +228,24 @@ public static partial class rcil2c {
             foreach (var (i, b) in enumerate(locals)) nm[b] = (syms[b].kind == 3 ? "t" : "v") + (i + 1);
         }
 
+        /// <summary>o is the volatile operand of a 0x511 between two objects: leaf flag 0x100 (+0x1c) in a list of the compiler; in the reader's own lists the destination, a temporary's source</summary>
+        bool side(rcil.Row r, rcil.Leaf o) => on(F.low) || o.lfl is null ? r.dst!.Any(q => ReferenceEquals(q, o)) || r.dst!.All(q => q.k == 1) : (o.lfl & 0x100) != 0;
+
         /// <summary>P / PC (char*) for a parameter or local the front end declared as a pointer (symbol byte +0xb: 0x20, char 1):
         /// the alias analysis (EnumerateDefinitions, AllocateSymAliasInfoStructs) reads that bit</summary>
         // rcil2c.py:144
         public string? ptype(long b) {
             var d = syms.Get(b);
-            if (d is null || d.kind is not (3 or 4 or 5) || d.cls != 1 || d.tsize != 8 || !on(d.hex)) return null;
+            if (d is null || d.kind is not (3 or 4 or 5) || d.cls is not (1 or 2) || d.tsize != 8 || !on(d.hex)) return null;
             long f = int64(d.hex.Cut(22, 24), 16);
+            if (d.cls == 2) return !on(F.low) && (f & 0x20) != 0 && on_("ptrarg") ? "PF" : null;                    // a pointer to code: class 4, which RdrFinalCleanup 100debc0 l.500 makes unsigned (class 3: signed)
             return (f & 0x20) == 0 ? null : (f & 1) != 0 ? "PC" : "P";
         }
 
         // rcil2c.py:153
         public string tn(Ty T) {
             var (k, n) = T;
-            if (k == "P" || k == "PC") return (string)k;
+            if (k == "P" || k == "PC" || k == "PF") return (string)k;
             long c = (long)k;
             if (c is 1 or 2 or 5 && n is 1 or 2 or 4 or 8) return (c == 1 ? "s" : c == 2 ? "u" : "f") + n;
             if (c == 8) return "void";
@@ -220,6 +271,18 @@ public static partial class rcil2c {
             return cn[dec] = n;
         }
 
+        /// <summary>alignment MdmSizeBasedAlignment 10197f60 gives a local of n bytes that is declared without one</summary>
+        public static long bysize(long n) => n >= 64 ? 16 : n >= 8 ? 8 : n > 1 ? 4 : 1;
+        /// <summary>the alignment to write for a local, 0 = none.  getsym 10123ee0 l.361-377 raises a declared local to the size table's alignment, one with an alignment written in the source keeps it.
+        /// A temporary of the front end (a function's result, `V3(a, b, c)`) has the natural alignment of its type, a parameter of an inlined function that of its slot, a struct handed over by value 16:
+        /// the record says it (+0x30 = log2 + 1)</summary>
+        public long align(long b) {
+            var d = syms[b];
+            if (d.kind is not (3 or 4) || (d.hex ?? "").Length < 0x62) return 0;
+            long e = int64(d.hex!.Cut(0x60, 0x62), 16), n = d.tsize ?? 0;
+            return e == 0 || e > 5 || n < 2 || 1L << (int)(e - 1) == bysize(n) ? 0 : 1L << (int)(e - 1);
+        }
+
         /// <summary>declaration text (type before the name, suffix behind it) and the member path of every access</summary>
         // rcil2c.py:182
         public (string, string, Dict<(long, long, long), string>) layout(long b, string name) {
@@ -228,7 +291,11 @@ public static partial class rcil2c {
             var A = sorted(acc.Get(b) ?? []);
             if (cls is 1 or 2 or 5 or 12 or 13 or 14 && n != 0 && A.All(a => a.Item1 == 0 && a.Item3 <= n)) return (ptype(b) ?? tn((cls, n)), "", new());
             var mem = A.Where(a => !(a.Item1 == 0 && a.Item2 == 6 && (a.Item3 == 0 || a.Item3 == n))).ToList();
-            if (mem.Count == 0) return n != 0 ? (tn((6, n)), "", new()) : ("char", "[]", new());
+            long al = align(b);
+            if (mem.Count == 0) {
+                if (n == 0) return ("char", "[]", new());
+                return ((al != 0 ? $"__declspec(align({al})) " : "") + tn((6, n)), "", new());    // (the type stays: copies name it)
+            }
             long end = 0; bool over = false;
             foreach (var (o, _, z) in mem) {
                 over = over || o < end;
@@ -256,6 +323,14 @@ public static partial class rcil2c {
                 L.Add($"char all[{n}];");
                 kw = "union";
             }
+            if (al != 0) {                                      // written inside the braces: the declaration keeps its form
+                long i = kw == "union" ? "struct { ".Length : 0;
+                L[0] = L[0].Cut(null, i) + $"__declspec(align({al})) " + L[0].Cut(i);
+                if (mem.Any(a => min(a.Item3, 8) > al)) {
+                    L[0] = $"__pragma(pack(push, {al})) " + L[0];
+                    L.Add("__pragma(pack(pop))");
+                }
+            }
             return ($"{kw} U_{name} {{ {" ".Join(L)} }}", "", path);
         }
 
@@ -266,6 +341,7 @@ public static partial class rcil2c {
             var d = syms.Get(b) ?? throw new Unsupported("unknown object");
             string n = nm[b] = cid(on(d.name) ? d.name! : "g?" + x(b), "g");
             var (ty, suf, path) = layout(b, n);
+            ty = aligned(b, ty);
             if (ty.Contains('{')) {
                 tdecl["U_" + n] = ty + ";";
                 ty = "U_" + n;
@@ -291,7 +367,7 @@ public static partial class rcil2c {
         // rcil2c.py:248
         public X cast(X x, Ty want) {
             var have = x.T;
-            if (want.c == "P" || want.c == "PC") return ($"({(string)want.c}){wrap(cast(x, S8), 2)}", want, 2);
+            if (want.c == "P" || want.c == "PC" || want.c == "PF") return ($"({(string)want.c}){(on(F.low) ? wrap(cast(x, S8), 2) : pure(wrap(cast(x, S8), 2)))}", want, 2);
             if (VCAST.TryGet((have.c, want.c), out var f)) return ($"{f}({x.t})", want, 1);
             if (have == want || cls(want) is 6 or 8 or 9 or 12 or 13 or 14 || cls(have) is 6 or 12 or 13 or 14) return x;
             return ($"({tn(want)}){wrap(x, 2)}", want, 2);
@@ -335,13 +411,25 @@ public static partial class rcil2c {
             Ty T = (o.cls, o.size);
             var paths_ = paths.Get(b);
             if (paths_?.Get((off, o.cls, o.size)) is string p) return (n + p, T, 1);
-            if (subst.TryGet(b, out var got)) return got;
+            if (subst.TryGet(b, out var got)) return cls(got.T) is 1 or 2 && o.cls is 1 or 2 && got.T != T ? ($"({tn(T)}){wrap(got, 2)}", T, 2) : got;
             bool same = d?.cls == o.cls && d?.tsize == o.size;
             if (same && off == 0 && ptype(b) is string pt) return lhs ? (n, (pt, 8), 1) : ("(s8)" + n, T, 2);
             if (same && off == 0) return o.cls != 6 || !on(paths_) ? (n, T, 1) : ($"*({tn(T)}*)&{n}", T, 2);
             if (off != 0) throw new Unsupported("member access");
             if (d?.cls is 1 or 2 && o.cls is 1 or 2 && !lhs) return ($"({tn(T)}){n}", T, 2);
             return ($"*({tn(T)}*)&{n}", T, 2);
+        }
+
+        /// <summary>a volatile access straight to an object that has plain accesses as well. `SubstituteActualAddresses` 1008ba80 L63-87 leaves it: `h(&amp;x)` with `*(volatile T*)p`
+        /// in h is an access to x itself, typed like the use, volatile kept. Declaring x volatile would make the plain ones volatile too, so the access gets the cast</summary>
+        public bool mixed(rcil.Row r, rcil.Leaf o) => o.k == 2 && MIXED && vol.Get(@base(o.sym!.Value), 0) != 0 && plain.Has(@base(o.sym!.Value)) && side(r, o);
+        /// <summary>RC_MIXED=0: such an access is written like a plain one, as before 2026-12-24</summary>
+        static readonly bool MIXED = env("RC_MIXED") != "0";
+        X within(rcil.Leaf o) {
+            long s = o.sym!.Value, b = @base(s), off = b != s ? syms.Get(s)?.off ?? 0 : 0;
+            string n = obj(b), p = paths.Get(b)?.Get((off, o.cls, o.size)) ?? "";
+            if (p == "" && off != 0) throw new Unsupported("member access");
+            return ($"*(volatile {tn((o.cls, o.size))}*)&{n}{p}", (o.cls, o.size), 2);
         }
 
         // rcil2c.py:306
@@ -362,9 +450,11 @@ public static partial class rcil2c {
         /// <summary>operands evaluated right to left: the tree was moved by the inline expansion (MoveExpr puts the definition of
         /// every operand in front of the ones before it); a written expression is evaluated left to right</summary>
         // rcil2c.py:321
-        public bool turned(rcil.Row r) {
+        public bool turned(rcil.Row r) => order(r) == 1;
+        /// <summary>1: the operands of r were calculated right to left (moved), 2: left to right although more than one is calculated (never moved), 0: nothing to see</summary>
+        int order(rcil.Row r) {
             if (r.op == 0x552) r = defrow(r.src![0]) ?? r;
-            if (r.op is 0x545 or 0x553) return false;
+            if (r.op is 0x545 or 0x553) return 0;
             var (src, _, by_p) = S.tops(r);
             var w = new Lst<long>();                                                  // as written: the address parts of a load at the load's place
             void put(rcil.Leaf o) { if (defrow(o) is { } q) w.Add(q.i!.Value); }
@@ -374,13 +464,24 @@ public static partial class rcil2c {
                     if (o.@base is long b && by_p.TryGet(b, out var x)) put(x);
                     if (o.index is long i && by_p.TryGet(i, out var y)) put(y);
                 }
-            if (w.Count <= 1 || w == sorted(w)) return false;
+            if (w.Count <= 1) return 0;
+            if (w == sorted(w)) return 2;
             var m = new Lst<long>(r.src!.Select(defrow).Where(q => q is not null).Select(q => q!.i!.Value));   // moved: the raw operand list from its end
-            return m == sorted(m, reverse: true);
+            return m == sorted(m, reverse: true) ? 1 : 0;
+        }
+
+        /// <summary>the value variable b gets first was calculated left to right: it was never an argument that ActualsToFormals 10060930 moved (MoveExpr 100b8d10
+        /// always leaves right to left), but got a variable of its own in front of the call: the object a `const T&amp;` parameter names, or the result of another expanded call</summary>
+        bool unmoved(rcil.Row first) {
+            for (var q = first; ; ) {
+                if (q.op != 0x510 && order(q) == 2) return true;
+                var D = (q.src ?? []).Where(o => o.k == 1).Select(defrow).Where(z => z is not null).ToLst(); if (D.Count != 1 || D[0]!.op is 0x545 or 0x553) return false;
+                q = D[0]!;
+            }
         }
 
         // rcil2c.py:336
-        public X leaf(rcil.Leaf o, Dict<long, rcil.Leaf> by_p, bool vol = false, bool lhs = false) {
+        public X leaf(rcil.Leaf o, Dict<long, rcil.Leaf> by_p, bool vol = false, bool lhs = false, bool cast_ = false) {
             long k = o.k;
             Ty T = (o.cls, o.size);
             if (k == 1) {
@@ -395,7 +496,7 @@ public static partial class rcil2c {
                 } else x = expr(r);
                 return o.cls is 6 or 8 or 9 ? x : cast(x, T);
             }
-            if (k == 2) return place(o, lhs);
+            if (k == 2) return vol && cast_ ? within(o) : place(o, lhs);
             if (k == 3) return addr(o);
             if (k == 4) {
                 if (o.label is not null) throw new Unsupported("label address");
@@ -414,7 +515,12 @@ public static partial class rcil2c {
                 part(o.index, o.scale ?? 0);
                 if (on(o.disp) || parts.Count == 0) parts.Add((o.disp!.Value + "i64", S8, 1));
                 X a = parts.Count == 1 ? parts[0] : (" + ".Join(parts.Select(x => wrap(x, 4))), S8, 4);
+                if (k == 6 && on(F.low) && MEMB && parts.Count == 2 && on(o.@base) && !on(o.index) && !on(o.msym) && o.disp > 0) {                    // as a member access: its offset is marked (mark), its sum a pointer
+                    need.Add("Z");
+                    a = ($"&((Z<{o.disp}>*){wrap(parts[0], 2)})->f", S8, 2);
+                }
                 if (k == 5) return a;
+                if (parts.Count == 1 && o.@base is { } bp && by_p.Get(bp) is { } bq && pointer(bq) is not null) a = (pure(a.t), a.T, a.p);
                 if (widened(o, by_p)) a = ($"(s8)&(({tn((6, T.n))}*){wrap(a, 2)})[0]", S8, 2);
                 return ($"*({(vol ? "volatile " : "")}{tn(T)}*){wrap(a, 2)}", T, 2);
             }
@@ -440,6 +546,16 @@ public static partial class rcil2c {
         // rcil2c.py:403
         public static Int? constval(rcil.Leaf o) => o.k == 7 ? o.val : null;
 
+        /// <summary>a vector straight from an intrinsic, a function or one of the casts between vector types (these are intrinsics to the front end)</summary>
+        bool returned(rcil.Row r) {
+            var o = S.tops(r).Item1[0];
+            if (r.op == 0x510 && defrow(o) is { } q) (r, o) = (q, q.op == 0x514 ? S.tops(q).Item1[0] : o);
+            return r.op is 0x553 or 0x545 || r.op == 0x514 && VCAST.Has((o.cls, r.ty >> 12 & 0x1f));
+        }
+
+        /// <summary>what a temporary that was put in directly (temps) was set to</summary>
+        rcil.Leaf? defval(rcil.Leaf o) => o.k == 2 && on(o.sym) && occ.Get(o.sym!.Value) is { Count: 2 } u && moved!.Has(u[0]) ? S.tops(rowat(u[0])).Item1[0] : null;
+
         /// <summary>value of a constant argument (arguments go through a 0x50d temporary)</summary>
         // rcil2c.py:406
         public Int? argconst(rcil.Leaf o) {
@@ -456,7 +572,13 @@ public static partial class rcil2c {
             var (src, _, by_p) = S.tops(r);
             var T = rty(r);
             if (src.Count != 2) throw new ValueError("operands of a compare");
-            string a = wrap(cast(leaf(src[0], by_p), T), 5), b = wrap(cast(leaf(src[1], by_p), T), 5);
+            if (r.cases is { Count: > 0 } g) {                                        // rclow.ranges: both ends of a range (GoptRangeCmpFold 10155b40) or every value (BtCodeGen 10043d60)
+                string v = wrap(cast(leaf(src[0], by_p), T), 5); bool within = (rel & 0xff) == 5;
+                string num(Int x) => wrap(@const(x, T), 5);
+                if (g.Count > 1) return (string.Join(within ? " || " : " && ", g.Select(q => $"{v} {(within ? "==" : "!=")} {num(q.Item1)}")), S4, within ? 12 : 11);
+                return within ? ($"{v} >= {num(g[0].Item1)} && {v} <= {num(g[0].Item2)}", S4, 11) : ($"{v} < {num(g[0].Item1)} || {v} > {num(g[0].Item2)}", S4, 12);
+            }
+            string a = wrap(cast(putin(r, false).a ? given(src[0]) : leaf(src[0], by_p), T), 5), b = wrap(cast(leaf(src[1], by_p), T), 5);
             return ($"{a} {REL[rel & 0xff]} {b}", S4, 7);
         }
 
@@ -498,6 +620,12 @@ public static partial class rcil2c {
             return _at.Get(p);
         }
 
+        /// <summary>the mark the reader of the back end leaves on a constant: 0x1e = offset of a member access (RdrOpField 100b86e0), 0x1f = element size of a subscript (RdrOpIndex 10176030), 0 = plain; null in a list
+        /// that was lifted from the bytes.  GoptConstantFold 10061140 and OptApplyIntArith 10061980 leave a marked constant alone until Vectorize_Finish 1009b380 takes the marks off and folds again, so
+        /// what the first passes fold, move and put in order depends on it (record: rc path; `&v + 56` with the mark is not folded, a cast to a base class is)</summary>
+        static readonly bool MEMB = env("RCPR_memb") == "1";
+        static long? mark(rcil.Leaf o) => o.k == 7 && on(o.hex) && o.hex!.Length >= 0x20 && on_("marks") ? int64(o.hex.Cut(0x1e, 0x20), 16) & 0x1f : null;
+
         /// <summary>X + #c and X + #size * #index: which member / element / accessor form the front end read</summary>
         // rcil2c.py:456
         public X? address_sum(rcil.Row r, Lst<rcil.Leaf> src, Dict<long, rcil.Leaf> by_p) {
@@ -509,12 +637,33 @@ public static partial class rcil2c {
                     nest = p.op == 0x52c && constval(s[1]) is not null || p.op == 0x510 && s[0].k == 3;
                 }
                 var x = cast(leaf(src[0], by_p), S8);
+                if (flag && on_("unionacc") && mark(src[1]) is { } mu) {
+                    // RdrSetUnionAccess 100b8920, asked by RdrOpField 100b86e0 for every member of a union: behind a calculated address the flag is always set, behind a plain variable the
+                    // variable's own bit is copied (front-end symbol +0x3f bit 6, so mostly none).  RdrBinaryOp hands it on through sums.  A sum without the mark 0x1e is no member access:
+                    // the way to a member of a base class, which carries the flag behind a calculated address, union or not (probe un/u3.cpp)
+                    if (mu != 0x1e) { if (!plain && c > 0) { need.Add("Dd"); return ($"(s8)&((Dd<{c}>*){wrap(x, 2)})->f", S8, 2); } flag = false; }
+                    else if (!plain && c >= 0) { need.Add("Zu"); return ($"(s8)&((Zu<{c}>*){wrap(x, 2)})->f", S8, 2); }
+                }
+                if (!flag && c > 0 && mark(src[1]) is { } mk) {
+                    if (mk == 0x1e) {
+                        need.Add("Z");
+                        if (plain) return ($"(s8)&((Z<{c}>*){x.t})->f", S8, 2);
+                        need.Add("fa");
+                        return ($"fa<{c}>({x.t})", S8, 1);
+                    }
+                    if (nest) { need.Add("fo"); return ($"fo<{c}>({x.t})", S8, 1); }          // a cast to a base class, or a sum of pointers behind a parameter
+                    return null;
+                }
                 if (flag && c >= 0) {
                     if (plain) {
                         need.Add("Z"); need.Add("fr");
                         return ($"fr<{c}>({leaf(src[0], by_p, lhs: true).t})", S8, 1);
                     }
                     need.Add("Z");
+                    if (src[0].k == 3 && c > 0 && on_("addrsum")) {      // the front end folds &v.m into the address; the sum is left when an inline function's pointer became &v behind it (putin)
+                        need.Add("fa");
+                        return ($"fa<{c}>({x.t})", S8, 1);
+                    }
                     return ($"(s8)&((Z<{c}>*){wrap(x, 2)})->f", S8, 2);
                 }
                 if (c == 0 && plain) {
@@ -530,6 +679,15 @@ public static partial class rcil2c {
             var q = defrow(src[1]);
             if (q is not null && q.op == 0x52e) {
                 var (m, _, by2) = S.tops(q);
+                if (on_("rdridx") && constval(m[1]) is Int k && k > 0 && constval(m[0]) is null && (kept(q) || mark(m[1]) == 0x1f)) {
+                    // only in the index of a subscript RdrBinaryOp 10148f10 leaves `x - 0`, `x * 1`, `(x + c1) + c2` as they are (putin).  The value of a parameter
+                    // (`p + (x - kk<T, 0>())`) gives the same list: a choice, [] is the plain form
+                    var x = cast(leaf(src[0], by_p), S8);
+                    inidx += 1;
+                    string at = cast(leaf(m[0], by2), rty(q)).t;
+                    inidx -= 1;
+                    return ($"(s8)&(({tn((6, (long)k))}*){wrap(x, 2)})[{at}]", S8, 2);
+                }
                 if (m.All(y => constval(y) is not null) && constval(m[0]) > 0) {
                     var x = cast(leaf(src[0], by_p), S8);
                     return ($"(s8)&(({tn((6, (long)constval(m[0])!.Value))}*){wrap(x, 2)})[{constval(m[1])!.Value}]", S8, 2);
@@ -542,11 +700,74 @@ public static partial class rcil2c {
             return tlsaddr(src);
         }
 
+        /// <summary>which constants of `a op b` cannot be plain constants of the text, because the list would come out another way.  Read whole: RdrBinaryOp 10148f10 (reader of the back end; every
+        /// operator and compare, third parameter 0), crush_bcons_worker 100bd290 (front end).
+        /// * two constants: the front end works them out (a quotient by 0 excepted);
+        /// * a constant in front of + * &amp; | ^: the reader puts it behind, always;
+        /// * behind the operator + - | ^ &lt;&lt; >> 0, * / 1, &amp; with all ones of the type: the reader leaves the operation out; | with all ones: only the constant is left;
+        /// * `(x + c1) + c2` with one type for both sums (EquivType 100cce90: class, sign and size): the reader adds the constants.  Differences and products are not joined.
+        /// The last two not inside the index of a subscript at any depth (stream operator 0x28, second operand) and not for the offset a member access adds itself (0x27).  `x * 0`, `x &amp; 0`, `x % 1` stay.
+        /// Such a constant was none to the reader: it was put in later for a parameter of an expanded function (SubstituteActualAddresses 1008ba80) or was its value.  Written kk&lt;T, c>()</summary>
+        (bool a, bool b) putin(rcil.Row r, bool index) {
+            var src = S.tops(r).Item1; Ty T = rty(r); long op = r.op;
+            if (!FROMCALL || on(F.low) || src.Count != 2 || op != 0x53d && !BIN.Has(op) || cls(op == 0x53d ? (src[0].cls, src[0].size) : T) is not (1 or 2)) return (false, false);
+            Int? a = constval(src[0]), b = constval(src[1]);
+            if (op == 0x53d) return (a is not null && b is not null, false);
+            bool first = a is not null && (b is not null || op is 0x52c or 0x52e or 0x531 or 0x532 or 0x533);
+            if (b is not Int c || index) return (first, false);
+            Int ones = Py.mask(8 * src[1].size);
+            bool gone = op switch { 0x52c or 0x52d or 0x530 or 0x533 or 0x537 => c == 0, 0x52e or 0x534 => c == 1, 0x531 => (c & ones) == ones, 0x532 => c == 0 || (c & ones) == ones, _ => false };
+            return (first, gone || op == 0x52c && a is null && inner(src[0]) is { op: 0x52c } q && S.tops(q).Item1 is { Count: 2 } t && constval(t[1]) is not null && !putin(q, false).b &&
+                (cls((t[0].cls, t[0].size)), t[0].size) == (cls(T), T.n));
+        }
+        /// <summary>the operation whose text stands for this operand, copies left out</summary>
+        rcil.Row? inner(rcil.Leaf o) {
+            for (int n = 0; n < 8; n++) {
+                var r = defrow(o);
+                if (r is null && o.k == 2 && on(o.sym) && occ.Get(o.sym!.Value) is { Count: 2 } u && moved!.Has(u[0])) r = rowat(u[0]);
+                if (r is null || r.op is not (0x510 or 0x50d) || S.tops(r).Item1 is not { Count: > 0 } s) return r;
+                o = s[0];
+            }
+            return null;
+        }
+        /// <summary>is the text that is written now the index of a subscript?</summary>
+        long inidx;
+        /// <summary>RC_GIVEN=0: such constants are written as they are, as before 2026-12-24</summary>
+        static readonly bool FROMCALL = env("RC_GIVEN") != "0";
+        X given(rcil.Leaf o) { need.Add("kk"); Ty T = (o.cls, o.size); return ($"kk<{tn(T)}, {rclow.sx(o.val!.Value, 8)}>()", T, 1); }
+
+        /// <summary>the row with this number: a captured list counts from 1, a lifted one from 0</summary>
+        rcil.Row rowat(long i) => F.rows[i - (F.rows[0].i ?? 0)];
+
+        /// <summary>the tree under a scaled index holds an operation that RdrBinaryOp 10148f10 would have dropped or joined anywhere else (putin)</summary>
+        bool kept(rcil.Row q) => tree(q).Select(rowat).Any(r => r.i != q.i && putin(r, false).b && !(r.op == 0x52e && scale(r)));
+        /// <summary>an index of a ring, `(x + C) & (N - 1)` with the C the mask would have changed (OptPushCstMask 1016fa40): the source holds the remainder in a variable that an assertion reads, `i = (x + C) % N; __assume(i < N);`.
+        /// The reader inside the assumption (0x58d) keeps GoptSingleUseCopyProp 1010c770 away from i until GoptRemoveAssumes 10155fc0 at the end of GlobalOptimize 1009c270; the mask is built on a variable then and is not
+        /// handed down, and AddrModes 10062620 finds a named variable under `i + C2`: `lea r,[r+C2]` (rc_passes 67)</summary>
+        X? wrapped(rcil.Row r, Ty T, Lst<rcil.Leaf> src, Dict<long, rcil.Leaf> by_p) {
+            if (src.Count != 2 || constval(src[1]) is not Int m || src[0].size is not (4 or 8)) return null;
+            need.Add("wr");
+            Ty S0 = (2, src[0].size);
+            return ($"wr<{tn(T)}, {(ulong)(m + 1)}, {tn(S0)}>({cast(leaf(src[0], by_p), S0).t})", T, 1);
+        }
+        /// <summary>a multiplication that is the scale of a further index</summary>
+        bool scale(rcil.Row r) => F.rows.Any(p => p.op == 0x52c && (p.fl & 1) != 0 && S.tops(p).Item1 is { Count: 2 } s && defrow(s[1]) is { } d && d.i == r.i);
+
         // rcil2c.py:492
         public X expr(rcil.Row r) {
             var (src, _, by_p) = S.tops(r);
             long op = r.op; var T = rty(r); long c = r.ty >> 12 & 0x1f;
-            if (op is 0x510 or 0x50d or 0x524 or 0x525 or 0x527 or 0x511 && src.Count == 1) return leaf(src[0], by_p, vol: op is 0x511 or 0x527);
+            if (on_("rdrref") && op == 0x525 && src[0].k == 2 && r.dst!.Count > 0 && (r.dst[0].k == 1 || moved!.Has(r.i!.Value))) {
+                // RdrAssign 100a6be0 puts a struct value into a temporary only when it is read through a pointer: here the pointer
+                // was a reference bound to the variable, which the inliner has put in since
+                need.Add("rr");
+                return ($"rr({leaf(src[0], by_p).t})", T, 1);
+            }
+            if (op is 0x510 or 0x50d or 0x524 or 0x525 or 0x527 or 0x511 && src.Count == 1) return leaf(src[0], by_p, vol: op is 0x511 or 0x527, cast_: op == 0x511 && mixed(r, src[0]));
+            if (F.wraps is { } W) {
+                if (W.Has(r.p!.Value) && wrapped(r, T, src, by_p) is X w1) return w1;
+                if (op == 0x514 && src.Count == 1 && c == 2 && r.ty % 0x1000 == 8 && src[0].k == 1 && defrow(src[0]) is { } wq && W.Has(wq.p!.Value)) { var (ws, _, wb) = S.tops(wq); if (wrapped(wq, T, ws, wb) is X w2) return w2; }
+            }
             if (op == 0x514 && src.Count == 1 && VCAST.TryGet((src[0].cls, T.c), out var vc)) {
                 vec = true;
                 return ($"{vc}({leaf(src[0], by_p).t})", T, 1);
@@ -570,14 +791,15 @@ public static partial class rcil2c {
             }
             if (op == 0x517 && src.Count == 1) return ($"({leaf(src[0], by_p).t})", T, 1);
             if (src.Count == 1 && rcil0.UNOP.TryGet(op, out var un)) {
-                string t = wrap(cast(leaf(src[0], by_p), T), 2);
+                string t = wrap(cast(FROMCALL && !on(F.low) && constval(src[0]) is not null ? given(src[0]) : leaf(src[0], by_p), T), 2);      // -c, ~c: worked out by the front end (RdrUnaryOp 10164be0 does not)
                 return ($"{un}{(t.StartsWith("-") ? " " : "")}{t}", T, 2);
             }
             if (src.Count == 2 && BIN.TryGet(op, out var bin)) {
                 if (op == 0x52c && T == S8 && address_sum(r, src, by_p) is X got) return got;
                 long lv = LEVEL[bin];
-                string a = wrap(cast(leaf(src[0], by_p), T), lv);
-                var b = leaf(src[1], by_p);
+                var (ka, kb) = putin(r, inidx > 0);
+                string a = wrap(cast(ka ? given(src[0]) : leaf(src[0], by_p), T), lv);
+                var b = kb ? given(src[1]) : leaf(src[1], by_p);
                 if (op is not (0x530 or 0x537)) b = cast(b, T);
                 string t = $"{a} {bin} {wrap(b, lv - 1)}";
                 return T.n < 4 ? ($"({tn(T)})({t})", T, 2) : (t, T, lv);
@@ -593,17 +815,20 @@ public static partial class rcil2c {
             long code = S.relcode(r);
             var q = defrow(src[0]);
             if (q is null || q.op != 0x53d) throw new Unsupported("question without a compare");
-            if (constval(src[1]) == 1 && constval(src[2]) == 0) {
-                X x;
-                if ((code & 0x100) != 0) {                                            // made by the operator !
-                    var (s2, _, by2) = S.tops(q);
-                    x = ("!" + wrap(cast(leaf(s2[0], by2), rty(q)), 2), S4, 2);
-                } else x = cond(q, code);
-                return ($"({tn(T)}){wrap(x, 2)}", T, 2);
-            }
+            var x = (code & 0x100) != 0 ? not(q, code & 0xff) : cond(q, code);
+            if (constval(src[1]) == 1 && constval(src[2]) == 0) return ($"({tn(T)}){wrap(x, 2)}", T, 2);
             var a = cast(leaf(src[1], by_p), T);
             var b = cast(leaf(src[2], by_p), T);
-            return ($"{cond(q, code).t} ? {wrap(a, 12)} : {wrap(b, 12)}", T, 13);
+            return ($"{wrap(x, 12)} ? {wrap(a, 12)} : {wrap(b, 12)}", T, 13);
+        }
+
+        /// <summary>a condition with the bit of the operator `!`: 0x1a in RdrGetTuples 10129be0 inverts the relation of the compare in front of it and flips the bit,
+        /// RdrQuestionOp 10112720 hands both on to the choice.  (A bare value is `x != 0` before that: RdrGetCondCode 1008c880.)  Under /fp:precise the bit
+        /// decides on which side of an order test an unordered result falls (LoCorrectRelativeCCForNanCompare 10186360)</summary>
+        X not(rcil.Row q, long rel) {
+            var (src, _, by_p) = S.tops(q);
+            if (rel == 1 && src.Count == 2 && q.cases is not { Count: > 0 } && src[1].cls != 5 && constval(src[1]) == 0) return ("!" + wrap(cast(leaf(src[0], by_p), rty(q)), 2), S4, 2);
+            return ($"!({cond(q, INV[rel]).t})", S4, 2);
         }
 
         // rcil2c.py:554
@@ -686,6 +911,15 @@ public static partial class rcil2c {
             return null;
         }
 
+        /// <summary>an address without the conversion to an integer: the variable of the sum stays a pointer (+0xb & 0x20), and ComputeSymPointsAtSets 100708f0 l.52 follows only definitions of pointers</summary>
+        static string pure(string t) => t.StartsWith("(s8)&((") && on_("pure") ? t.Cut(4) : t;
+        /// <summary>is this argument a pointer?  RdrFinalCleanup 100debc0 l.500-546 makes pointer operands integers and leaves the mark +0xb & 0x20 at their symbol (& 1: char*); ItfBuildCallInterf 100d0d40 l.226-245 collects the
+        /// pointer arguments of a call: what they point to may be read and written by it</summary>
+        string? pointer(rcil.Leaf o) {
+            if (!on_("ptrarg") || on(F.low) || !on(o.sym) || o.size != 8 || syms.Get(o.sym!.Value)?.hex is not { } h) return null;
+            long w = word(h, 8);
+            return (w >> 24 & 0x20) == 0 ? null : (defrow(o)?.ty >> 12 & 0x1f ?? o.cls) == 2 ? "PF" : (w >> 24 & 1) != 0 ? "PC" : "P";
+        }
         // rcil2c.py:635
         public X call(rcil.Row r) {
             var (src, _, by_p) = S.tops(r);
@@ -708,21 +942,36 @@ public static partial class rcil2c {
             var g = src[0];
             long gs = on(g.sym) ? g.sym!.Value : g.msym ?? 0;
             string imp = syms.Get(@base(gs))?.name ?? "";
+            var given = new Lst<string>(args);                                         // as the object of a call through a table of functions is compared with it
+            foreach (var (i, o) in enumerate(src.Skip(1)))
+                if (!(r.tags?.Has(i) ?? false) && pointer(o) is { } pt) (ts[i], args[i]) = (pt, $"({pt}){pure(wrap(a[(int)i], 2))}");
             if (g.k == 4 && g.callee == F.name && args.Count == formals.Count &&
                 (T.c == 8 || F.rows.Any(q => (q.fl & 1) != 0 && q.op == 0x528 && q.src!.Count > 0))) {
                 // a call of the function itself: the compiler knows which registers it keeps
                 var P = new Lst<string>(formals.Select(b => decls[b].RSplitBy(" ", 1)[0]));
-                if (P.All(p => WORD.match(p) is not null && !p.StartsWith("U_"))) {
-                    string s = $"{name}({", ".Join(zip(P, a).Select(t => tn(t.b.T) == t.a ? t.b.t : $"({t.a}){wrap(t.b, 2)}"))})";
+                // a struct parameter is handed on whole: the argument is the parameter itself
+                bool same(int i) => src[i + 1] is { k: 2 } o && on(o.sym) && @base(o.sym!.Value) == @base(formals[i]);
+                if (P.All(p => WORD.match(p) is not null) && enumerate(P).All(p => !p.x.StartsWith("U_") || same((int)p.i))) {
+                    string s = $"{name}({", ".Join(enumerate(zip(P, a)).Select(q => q.x is var t && t.a.StartsWith("U_") ? decls[formals[(int)q.i]].RSplitBy(" ", 1)[1] : tn(t.b.T) == t.a ? t.b.t : $"({t.a}){wrap(t.b, 2)}"))})";
                     return T.c == 8 ? (s, T, 1) : ($"({ret}){s}", T, 2);
                 }
             }
             long? va = r.var;
             string f;
-            if (g.k == 4 && g.callee is not null) f = func(g.callee, ret, ts, va);
+            if (g.k == 4 && g.callee is not null) {
+                f = func(g.callee, ret, ts, va);
+                // the alias pass asks the callee's record (FE+0x20) whether the call can reach memory the arguments do not name (05.7.14)
+                if (((g.vow ?? 0) & 0x8000000) != 0 && on_("noalias") && fdecl.Has(f)) quiet.Add(f);
+            }
             else if (g.k is 2 or 6 && imp.StartsWith("__imp_")) f = func(imp, ret, ts, va);
             else {
-                if (args.Count > 0 && slot(g, by_p) is (X, long) v && (v.Item1.t == args[0] || on(F.low) && bare(v.Item1.t) == bare(args[0]))) {
+                string self = args.Count > 0 ? given[0] : "";
+                if (on_("rdrobj") && self.Contains("mv<") && !moving) {                 // the object as slot() writes it
+                    moving = true;
+                    self = cast(leaf(src[1], by_p), S8).t;
+                    moving = false;
+                }
+                if (args.Count > 0 && slot(g, by_p) is (X, long) v && (v.Item1.t == given[0] || v.Item1.t == self || on(F.low) && bare(v.Item1.t) == bare(given[0]))) {
                     string n = vc.SetDefault((v.Item2, ret, ", ".Join(ts.Skip(1))), "VC" + vc.Count);
                     need.Add("VB");
                     return ($"(({n}*){wrap(v.Item1, 2)})->v({", ".Join(args.Skip(1))})", T, 1);
@@ -736,7 +985,7 @@ public static partial class rcil2c {
         /// <summary>struct values that go through an unnamed object: `T = value; X = T` is written `X = value`</summary>
         // rcil2c.py:679
         public void temps() {
-            var occ = new Dict<long, Lst<long>>();
+            occ = new Dict<long, Lst<long>>();
             foreach (var r in F.rows)
                 if ((r.fl & 1) != 0)
                     foreach (var o in r.src!.Concat(r.dst!)) {
@@ -745,6 +994,16 @@ public static partial class rcil2c {
                     }
             (moved, subst) = ([], new());
             foreach (var r in F.rows) {
+                if ((r.fl & 1) != 0 && r.dst!.Count > 0 && r.dst[0] is { k: 2 } v && @base(v.sym!.Value) == v.sym && occ[v.sym.Value] is { Count: 2 } u && u[0] == r.i) {
+                    long kd = syms[v.sym.Value].kind ?? 0;
+                    // c1xx keeps every plain class a function or an intrinsic returns, so every vector, in a temporary of its own (FinishFunctionCallTree
+                    // 100d0ac0 -> temp_tree 100b4ce0, for a function type with 0x4000 from FixUDTReturnTypes 100c8da0; stream operator 0x9b, do_allotemp
+                    // 10116630: an ordinary local) and reads it from there: a named variable gets its value by a copy of that temporary, never directly.
+                    // (A list lifted from the bytes does not tell them apart.)
+                    if (on_("rdrvec") && !on(F.low) && kd == 4 && v.cls is 12 or 13 or 14 && returned(r)) moved.Add(r.i!.Value);
+                    // an intrinsic whose tuple RdrFunction 1014a5a0 hoists (MscHoistIntrinTuple 1018f3c0) leaves its value in a temporary
+                    if (on_("rdrint") && kd == 3 && r.op == 0x553) moved.Add(r.i!.Value);
+                }
                 if ((r.fl & 1) == 0 || r.op is not (0x525 or 0x527) || r.dst!.Count == 0) continue;
                 var (src, dst, _) = S.tops(r);
                 if (dst[0].k != 2) continue;
@@ -752,6 +1011,59 @@ public static partial class rcil2c {
                 bool call = defrow(src[0])?.op == 0x545;
                 if (occ[b].Count == 2 && occ[b][0] == r.i && (syms[b].kind == 3 || call)) moved.Add(r.i!.Value);
             }
+            if (on(F.low)) slots(occ);                                           // rcil2c.sw.cs: the same for a list lifted from the bytes
+            else if (NEST) nested(occ);
+        }
+        /// <summary>RC_NEST=0: every vector value in a local of its own, as before 2026-12-24</summary>
+        static readonly bool NEST = env("RC_NEST") != "0";
+
+        /// <summary>vector intrinsics written into each other. The front end gives the value of every one of them a variable without a name (`T = in(..)`) and puts these
+        /// definitions in front of the statement that uses them: the ones of an argument list from the last argument to the first, the ones of an ordinary expression from
+        /// left to right (probes inl_probes/p2, p3). A T read once whose definition stands where that order puts it was never a variable of the source; written as
+        /// one it would get a copy more (`v = T`). A float an intrinsic returns is a compiler temporary (kind 3) computed at its place in the expression</summary>
+        void nested(Dict<long, Lst<long>> occ) {
+            var row = new Dict<long, rcil.Row>(F.rows.Where(r => (r.fl & 1) != 0).Select(r => (r.i!.Value, r)));
+            var done = new Set<long>();
+            // the rows of a statement's own tree and the values T it reads, in the order they are computed
+            void walk(rcil.Row r, Set<long> own, Lst<long> T, Lst<long>? K) {
+                own.Add(r.i!.Value);
+                var L = r.op is 0x545 or 0x553 ? r.src!.AsEnumerable().Reverse() : r.src!.Concat(r.dst!.Where(o => o.k is 5 or 6));
+                foreach (var o in L) {
+                    if (o.k == 2 && value(o.sym!.Value, o)) T.Add(o.sym!.Value);
+                    else if (o.k == 2 && K is not null && scalar(o) is { } z && !own.Has(z.i!.Value)) { K.Add(z.i!.Value); walk(z, own, T, K); }
+                    if (defrow(o) is { } q && !own.Has(q.i!.Value)) walk(q, own, T, K);
+                    if (o.k is 5 or 6) foreach (var x in S.tops(r).Item3.Values) if (defrow(x) is { } y && !own.Has(y.i!.Value)) walk(y, own, T, K);
+                }
+            }
+            bool value(long b, rcil.Leaf use) {
+                if (!syms.TryGet(b, out var d) || @base(b) != b || !nameless(b) || d.cls is not (12 or 13 or 14) || use.cls != d.cls || use.size != d.tsize || occ[b].Count != 2) return false;
+                return row.TryGet(occ[b][0], out var r) && r.op == 0x510 && r.dst!.Count == 1 && r.dst[0].k == 2 && r.dst[0].sym == b && defrow(r.src![0])?.op is 0x553 or 0x545;
+            }
+            rcil.Row? scalar(rcil.Leaf o) {
+                long b = o.sym!.Value;
+                return syms.TryGet(b, out var d) && @base(b) == b && d.kind == 3 && d.cls == o.cls && d.tsize == o.size && d.cls < 6 && occ[b].Count == 2
+                    && row.TryGet(occ[b][0], out var r) && r.op == 0x553 && r.dst!.Count == 1 && r.dst[0].k == 2 && r.dst[0].sym == b ? r : null;
+            }
+            long block(rcil.Row u) {
+                var own = new Set<long>(); var T = new Lst<long>(); var K = new Lst<long>();
+                walk(u, own, T, K);
+                if (K.Count > 0 && row.Keys.Count(i => own.Min() <= i && i <= u.i) != own.Count) { (own, T, K) = ([], [], []); walk(u, own, T, null); }
+                moved!.Update(K);
+                done.Update(own);
+                long p = own.Min() - 1;
+                for (int k = T.Count - 1; k >= 0; k--) {
+                    long d = occ[T[k]][0];
+                    if (d != p) continue;
+                    moved!.Add(d);
+                    p = block(row[d]) - 1;
+                }
+                return p + 1;
+            }
+            for (int i = F.rows.Count - 1; i >= 0; i--) if ((F.rows[i].fl & 1) != 0 && !done.Has(F.rows[i].i!.Value)) block(F.rows[i]);
+            // `switch (e)`: the back end's reader puts e into a compiler temporary first, always (RdrGetTuples 10129be0, stream operator 0x3b; probe inl_probes/p5 s1-s4)
+            foreach (var r in F.rows)
+                if (r.op == 0x550 && (r.fl & 1) != 0 && r.src![0] is { k: 2 } o && syms.TryGet(o.sym!.Value, out var d) && d.kind == 3 && d.cls == o.cls && d.tsize == o.size && @base(o.sym!.Value) == o.sym
+                    && occ[o.sym!.Value] is { Count: 2 } u && u[0] == r.i - 1 && row[u[0]].op == 0x510 && row[u[0]].dst is { Count: 1 } w && w[0].k == 2 && w[0].sym == o.sym) moved!.Add(u[0]);
         }
 
         /// <summary>labels directly in front of the function's exit</summary>
@@ -780,8 +1092,9 @@ public static partial class rcil2c {
             long op = r.op;
             if (op is 0x545 or 0x553 && dst.Count == 0) return expr(r).t + ";";
             if (op == 0x577 && src.Count > 0) return leaf(src[0], by_p).t + ";";      // a struct with volatile members read for nothing
-            if (op == 0x577 && dst.Count > 0 && dst[0].k == 2) {                      // an aggregate declared inside a loop body
+            if (op == 0x577 && dst.Count > 0 && dst[0].k == 2) {                      // start of the scope of an address-taken local over 16 bytes (ItfRemoveScopes 100cc6d0); only marks in loops are left (MscRemoveAcyclicScopeEntryKills 100822e0)
                 long b = @base(dst[0].sym!.Value);
+                if (scopeof().Has(b)) return $"// {nm[b]}";                           // scoped opens the block here
                 inloop.Add(b);
                 return decls[b] + ";";
             }
@@ -795,24 +1108,16 @@ public static partial class rcil2c {
                 string y = cond(q, rel).t, n = cond(q, INV[rel]).t;
                 return item("if", item("", neg ? $"({y})" : $"(!({n}))", neg ? $"(!({y}))" : $"({n})"), lab.label, form, neg);
             }
-            if (op == 0x550) {
-                var cs = new Lst<string>();
-                foreach (var (lo, hi, lb) in r.cases ?? []) {
-                    if (hi - lo > 300 || lb is null) throw new Unsupported("switch case");
-                    var w = new Lst<string>();
-                    for (Int v = lo; v <= hi; v++) w.Add($"case {v}:");
-                    cs.Add(" ".Join(w) + " " + @goto(lb.Value));
-                }
-                return $"switch ({leaf(src[0], by_p).t}) {{ {" ".Join(cs)} default: {@goto(r.@default ?? throw new TypeError("a switch without a default"))} }}";
-            }
+            if (op == 0x550) return Val.Of(dispatch(r, src, by_p));
             if (dst.Count > 0) {
                 var d = dst[0];
-                bool vol = op == 0x511 && d.k == 6;
-                var l = leaf(d, by_p, vol: vol, lhs: true);
+                bool mix = op == 0x511 && src.All(o => o.k != 6) && mixed(r, d), vol = op == 0x511 && (d.k == 6 || mix);
+                var l = leaf(d, by_p, vol: vol, lhs: true, cast_: mix);
                 if (op is 0x52c or 0x52d && (r.ty & 0xfff) < 4 && src.Count == 2 && constval(src[1]) == 1 && leaf(src[0], by_p, lhs: true).t == l.t)
                     return $"{wrap(l, 1)}{(op == 0x52c ? "++" : "--")};";
                 var x = vol ? leaf(src[0], by_p) : expr(r);
                 string v = cast(x, l.T).t;
+                if (d.cls == 6 && on(d.hex) && copied(r, d, l.t, v) is { } w) return w;
                 if (F.keep is { Count: > 0 } keep && d.sym is long s && keep.Has(s) && OWN.match(l.t) is not null) return $"{l.t} = {v}; {l.t} = {l.t} ? {l.t} : {l.t};";
                 if (on(r.keep)) return $"{{ auto k = {v}; k = k ? k : k; {l.t} = k; }}";
                 return $"{l.t} = {v};";
@@ -822,9 +1127,12 @@ public static partial class rcil2c {
 
         /// <summary>rows of the tests written as `if (R) return / goto`: such a jump makes a block of its own, FgJumpInvert turns
         /// the test over it and the emptied block goes; the arc that replaces it is put at the head of the list, so the
-        /// way straight on stands in front of the jump. (An `if` with a body: the jump stands first.)</summary>
+        /// way straight on stands in front of the jump. (An `if` with a body: the jump stands first.)  The jump to one place behind (`elabs`) is a `goto`,
+        /// a `break` out of `do .. while (0)` or a `return` of a function put in line: one and the same list (probe el1: a1, a2, a7); written as the last one, because
+        /// a `goto` over the declaration of a variable is an error.  RC_PRINT=early, RC_PRINT=elabs switch the two off</summary>
         // rcil2c.py:763
         public Set<long> early() {
+            if (off("early")) return [];
             var G = F.cfg ?? []; var @out = new Set<long>(); long b0 = -1; var test = new Dict<long, rcil.Row>();
             foreach (var r in F.rows)
                 if (r.kind == 0x19) b0 += 1;
@@ -867,6 +1175,7 @@ public static partial class rcil2c {
                 long m = 0;
                 while (g - m - 1 >= 0 && st[g - m - 1].Item1 is not ("if" or "goto" or "label" or "ret" or "switch") &&
                        st[g - m - 1].Item1 == st[i - m - 1].Item1 && st[g - m - 1].Item2 == st[i - m - 1].Item2 && i - m - 1 > g) m += 1;
+                if (m > 0 && st[i - m - 1] is ("if", _, var b) && target(b) is long bt && !(g < lab.Get(bt, -1) && lab.Get(bt, -1) <= i)) m -= 1;   // LgUsefulZtripTest 10102a90: not turned round when the tail holds the jump alone and the test in front of it leaves the loop
                 long @new = 1000 + again.Count;
                 hdr.Add(st[g].Item3.i!.Value);
                 top[st[g - m].Item3.i!.Value] = @new;
@@ -911,6 +1220,9 @@ public static partial class rcil2c {
         static Lst<Val> list(params ReadOnlySpan<Val> a) { var L = new Lst<Val>(a.Length); foreach (var x in a) L.Add(x); return L; }
         static Val item(params ReadOnlySpan<Val> a) => Val.Of(list(a));
 
+        /// <summary>sees the flow items behind each step of body (script flowitems)</summary>
+        public Action<string, Lst<Lst<Val>>>? watch;
+
         /// <summary>statement lines; sets self.ret</summary>
         // rcil2c.py:862
         public Lst<string> body() {
@@ -919,6 +1231,7 @@ public static partial class rcil2c {
             (ret, @ref, last) = (null, [], null);
             temps();
             forms();
+            switches();
             var early = this.early();
             (head, elabs) = (new(), new());
             foreach (var r in F.rows) {
@@ -936,6 +1249,7 @@ public static partial class rcil2c {
                 if ((r.fl & 1) == 0) {
                     if (r.kind == 0x1a) {
                         long l = F.labels[r.p!.Value];
+                        if (on_("rdrq") && !(on_("upcast") && upcast(L, l))) diamond(L, l);
                         L.Add(list("lab", l));
                         head[l] = i;
                         prev = null;
@@ -970,25 +1284,129 @@ public static partial class rcil2c {
                 } else {
                     var x = statement(r, src, dst, by_p);
                     var it = x.As<Lst<Val>>();
-                    if (it is not null && early.Has(i) && it[3] == "exit") it.Add(i);
-                    if (op == 0x550) L.Add(list("switch", x, Val.Of(new Lst<Val>((r.cases ?? []).Select(c => (Val)c.Item3).Append(r.@default)))));
-                    else L.Add(it ?? list("txt", x, Val.Of(r)));
+                    if (it is not null && it[0] == "if" && early.Has(i) && it[3] == "exit") it.Add(i);
+                    L.Add(it ?? list("txt", x, Val.Of(r)));
                 }
                 prev = null;
             }
             var @out = new Lst<Val>();
             if (form_ == "flat")
                 foreach (var x in L)
-                    @out.Add(x[0] == "goto" ? @goto((long)x[1]) : x[0] != "if" ? x[1] : $"if {cf(cond_(x))} {{}} else {@goto((long)x[2])}");
+                    @out.Add(x[0] == "goto" ? @goto((long)x[1]) : x[0] == "switch" ? jumps(x) : x[0] != "if" ? x[1] : $"if {cf(cond_(x))} {{}} else {@goto((long)x[2])}");
             else {
-                L = bottoms(shortcut(breaks(L)));
+                watch?.Invoke("list", L);
+                L = breaks(L);
+                watch?.Invoke("breaks", L);
+                L = bottoms(shortcut(L));
+                watch?.Invoke("joined", L);
                 at = places(L);
                 block(L, 0, L.Count, @out, [], []);
             }
             return new(@out.Where(x => x.IsStr || @ref.Has((long)x)).Select(x => x.IsStr ? (string)x : $"L{(long)x}: ;"));
         }
 
-        // items: ["lab", l], ["txt", s], ["ret", s], ["switch", s, targets], ["goto", l, opcode],
+        /// <summary>The cast of a pointer to a base class that does not begin where the object begins (or back from it): the front end tests the pointer, and p + offset is written straight into the temporary of the
+        /// value.  A `?:` and an if / else leave a copy behind the sum (probes runs/low/main/unr/up.cpp; the list differs in this one tuple, which rcprint.Canon does not show)</summary>
+        bool upcast([As(typeof(rcil.Row))] Lst<Lst<Val>> L, long end) {
+            static rcil.Row? row(Lst<Val> x) => x[0] == "txt" && x.Count > 2 ? x[2].As<rcil.Row>() : null;
+            long j = L.Count - 1;
+            if (j < 4 || row(L[j]) is not { op: 0x510 } r2 || r2.dst!.Count == 0 || r2.dst[0] is not { k: 2, sym: long t } || syms.Get(t)?.kind != 3 || occ.Get(t)?.Count != 3 || constval(r2.src![0]) is not Int z || z != 0) return false;
+            long e = j;
+            while (e > 0 && L[e - 1][0] == "lab") e -= 1;
+            if (e == j || e < 3 || L[e - 1][0] != "goto" || (long)L[e - 1][1] != end || row(L[e - 2]) is not { op: 0x52c or 0x52d } r1 || r1.dst!.Count == 0 || r1.dst[0].k != 2 || r1.dst[0].sym != t) return false;
+            if (constval(r1.src![1]) is not Int c || c == 0 || r1.src[0] is not { k: 2 or 3 } o || L[e - 3][0] != "if" || L[e - 3][3] != "exit" || !run(L, e).Has((long)L[e - 3][2])) return false;
+            long at = F.rows.FindIndex(q => ReferenceEquals(q, r1)) - 1; var B = new Lst<rcil.Row>();         // the test: the same pointer against 0
+            for (; at >= 0 && B.Count < 2; at--) if ((F.rows[at].fl & 1) != 0) B.Add(F.rows[at]);
+            if (B.Count < 2 || B[0].op != 0x546 || B[1].op != 0x53d || B[1].src![0].k != o.k || B[1].src![0].sym != o.sym || constval(B[1].src![1]) is not Int y || y != 0) return false;
+            if (r1.op == 0x52d) c = -c;                              // back from the base class to the object
+            need.Add("Dd"); made += 1;
+            var (src, _, by) = S.tops(r1);
+            string x = cast(leaf(src[0], by), S8).t;
+            subst[t] = cast((c > 0 ? $"(s8)static_cast<Bb*>((Dd<{c}>*){x})" : $"(s8)static_cast<Dd<{-c}>*>((Bb*){x})", S8, 2), (r1.dst[0].cls, r1.dst[0].size));
+            L.SetCut(e - 3, L.Count, []);
+            return true;
+        }
+        /// <summary>inverse of RdrQuestionOp 10112720: a ?: that becomes no select is written as a branch around two stores into a
+        /// temporary of the compiler (symbol kind 3) with a jump over the second; the value is read once behind the end
+        /// label. At that label the items of the diamond leave the list and the read becomes `condition ? A : B`.
+        /// The kind matters later: GoptCanCopyValue 1010f280 puts a variable of the source in the place of another one that was set from it, a temporary
+        /// of the compiler only in the place of a further temporary or of a variable without a name (`nameless`), or into a compare.</summary>
+        void diamond([As(typeof(rcil.Row))] Lst<Lst<Val>> L, long end) {
+            (long b, rcil.Row r)? store(long i) {                                     // T = value; as an item
+                if (i < 0 || L[i][0] != "txt" || L[i].Count < 3 || L[i][2].As<rcil.Row>() is not { } r || r.dst!.Count == 0 || r.dst[0].k != 2 || !on(r.dst[0].sym)) return null;
+                long s = r.dst[0].sym!.Value;
+                if (@base(s) != s || r.op != 0x510) return null;
+                var u = occ.Get(s);
+                if (syms.Get(s)?.kind == 3) return u?.Count == 3 ? (s, r) : null;
+                return syms.Get(s)?.kind == 4 && syms[s].cls is not (6 or 7) ? (s, r) : null;
+            }
+            bool next(long use) {                                                     // a variable read by the first statement behind the diamond only: written as ?: it is a temporary as well
+                long q = S.@out.FindIndex(x => x.Item1 == "label" && F.labels[x.Item3.p!.Value] == end);
+                return q >= 0 && q + 1 < S.@out.Count && S.@out[q + 1].Item1 != "label" && tree(S.@out[q + 1].Item3).Contains(use);
+            }
+            long j = L.Count - 1;
+            if (store(j) is not var (t, r2)) return;
+            long p = j;
+            while (p > 0 && comma(L[p - 1])) p -= 1;                                  // the second part's own statements
+            long e = p;
+            while (e > 0 && L[e - 1][0] == "lab") e -= 1;
+            if (e == p || e < 3 || L[e - 1][0] != "goto" || (long)L[e - 1][1] != end || store(e - 2) is not var (t1, r1) || t1 != t) return;
+            var other = run(L, e);                                                    // where the condition jumps
+            long k = e - 2;
+            while (k > 0 && comma(L[k - 1])) k -= 1;                                  // the first part's own statements
+            long a1 = k;
+            var near = new Set<long>();                                               // labels right behind the last test: targets of ||
+            while (k > 0 && L[k - 1][0] == "lab") near.Add((long)L[--k][1]);
+            long n = k;                                                               // tests [k, n)
+            while (true) {
+                long m = k;
+                while (m > 0 && m < n && comma(L[m - 1])) m -= 1;
+                if (m == 0 || L[m - 1][0] != "if" || L[m - 1][3] != "exit" || !(other.Has((long)L[m - 1][2]) || near.Has((long)L[m - 1][2]))) break;
+                k = m - 1;
+            }
+            if (k == n) return;
+            var us = users(L);
+            if (other.Union(near).Any(l => (us.Get(l) ?? []).Any(i => i < k || i >= n))) return;   // somebody else jumps in
+            var c = shortcut(new Lst<Lst<Val>>(L.Cut(k, n).Select(x => x[0] == "if" ? x.Cut(0, 5) : x)) + L.Cut(n, a1) + [list("txt", ";")] + L.Cut(e, p), all: true);
+            if (c.Count < 2 || c[0][0] != "if" || c[1][0] != "txt" || c[1][1] != ";") return;   // not one condition
+            Ty T = (r1.dst![0].cls, r1.dst[0].size), T0 = T;
+            bool two = constval(S.tops(r1).Item1[0]) is not null && constval(S.tops(r2).Item1[0]) is not null && T.n < 4 && cls(T) is 1 or 2;
+            bool sel = n == k + 1 && a1 == e - 2 && p == j && selects(L[k], r1, r2);
+            if (sel) sels += 1;
+            if (syms[t].kind != 3) {                                                  // if / else or ?: : the bytes do not tell
+                if (sel && on_("rdrsel")) return;
+                bool once = occ[t].Count == 3 && next(occ[t][2]);
+                quests |= once ? 1L : 2L;
+                if ((ques & (once ? 1 : 2)) == 0) return;
+                if (two) T = S4;                                                      // constants are int
+                string A2 = part(r1, joined(L.Cut(a1, e - 2))), B2 = part(r2, joined(L.Cut(p, j)));
+                X q = ($"{cf(cond_(c[0]))} ? {A2} : {B2}", T, 13);
+                made += 1;
+                var to = place(r1.dst[0], true);
+                if (once) subst[t] = cast(q, T0);
+                L.SetCut(k, L.Count, once ? [] : [list("txt", $"{to.t} = {cast(cast(q, T0), to.T).t};", Val.Of(r2))]);
+                return;
+            }
+            string part(rcil.Row r, string pre) => pre == "" ? wrap(cast(expr(r), T), 12) : $"({pre}{cast(expr(r), T).t})";
+            string A = part(r1, joined(L.Cut(a1, e - 2))), B = part(r2, joined(L.Cut(p, j)));
+            made += 1;
+            subst[t] = ($"{cf(cond_(c[0]))} ? {A} : {B}", T, 13);
+            L.SetCut(k, L.Count, []);
+        }
+
+        /// <summary>would a ?: with this test and these arms be a select and no diamond? RdrQuestionOp 10112720 asks RdrUnsafeQuestionArm 101132f0
+        /// (a load, a division, a call in an arm: no) and MscIsQuestionable 100ce380 -> QuesNoJumpsNeeded 10045050: an integer result, no
+        /// == / != between floats, and built for speed every arm a constant, an address or a variable, nothing computed.
+        /// So a diamond that fulfils all this was an if / else.</summary>
+        bool selects([As(typeof(rcil.Row))] Lst<Val> test, rcil.Row r1, rcil.Row r2) {
+            var (a, b) = (S.tops(r1).Item1[0], S.tops(r2).Item1[0]);
+            if (!(r1.dst![0].cls is 1 or 2 or 3 or 4) || !(a.k is 2 or 3 or 4 or 7) || !(b.k is 2 or 3 or 4 or 7)) return false;
+            var r = F.rows.FirstOrDefault(r => (r.fl & 1) != 0 && r.op == 0x546 && target(r) == (long)test[2] && r.i < r1.i && r.i > r1.i - 40);
+            var c = r?.src!.FirstOrDefault(o => o.k != 4) is { } l ? defrow(l) : null;
+            return c is not null && c.op == 0x53d && (cls(rty(c)) is 1 or 2 or 3 or 4 || (r!.cc!.Value & 0x1f) is not (1 or 2));
+        }
+
+        // items: ["lab", l], ["txt", s], ["ret", s], ["switch", "", targets, head, cases] (rcil2c.sw.cs), ["goto", l, opcode],
         //        ["if", condition, target, form, parity bit]; condition: [comma part, text that jumps, text that goes on]
         //        or [kind, x, y]: "a" x jumps right behind y, "b" x and y have one target, "n" not x
         static Lst<Val> cond_(Lst<Val> x) => sub(x[1]);
@@ -1041,10 +1459,16 @@ public static partial class rcil2c {
             return @out;
         }
 
-        /// <summary>inverse of LgRemoveBreakBlocks1: a block between a loop's last jump and the place its other exits go to,
-        /// reached by one test inside the loop, was the body of that test</summary>
+        /// <summary>inverse of LgRemoveBreakBlocks1 1004a6b0: each run of blocks that stands inside a loop and does not belong to it goes
+        /// behind the loop's tail, the runs in their old order and in front of all that stood behind the loop.  FgMoveBlock 1004b190
+        /// turns the test in front of a run round (LgInvertBreak 101a92e0).  A tail that fell through into the code behind the loop
+        /// is turned round as well and gets a jump back of its own, opcode 0x103 (FgBreakFallThrough 101070e0): a test directly in
+        /// front of such a jump is the loop's own, all others that lead to a run had it as their body.  A run that several tests lead
+        /// to stood behind the last of them.  The runs keep their order: one whose last test stands in front of a run taken back before
+        /// is the code behind the loop</summary>
         // rcil2c.py:981
         public Lst<Lst<Val>> breaks([As(typeof(rcil.Row))] Lst<Lst<Val>> L) {
+            var done = new Dict<long, long>();                                            // top label of a loop -> label behind the last run taken back
             while (true) {
                 var at = places(L); var us = users(L);
                 Lst<long> uses(long t) => us.Get(t) ?? [];
@@ -1052,28 +1476,20 @@ public static partial class rcil2c {
                 foreach (var (q, y) in enumerate(L)) {
                     if (y[0] != "goto" || at.Get((long)y[1], q) >= q) continue;
                     long p = at[(long)y[1]]; var run = this.run(L, q + 1);
-                    var u = new Lst<long>(run.SelectMany(uses));
+                    if (this.run(L, p).SelectMany(uses).Any(i => i > q)) continue;       // not the tail: a later jump goes back as well
+                    var u = sorted(set(run.SelectMany(uses)));
                     long r = q + 1 + run.Count;
-                    if (u.Count != 1 || !(p < u[0] && u[0] < q) || L[u[0]][0] != "if" || L[u[0]][3] == "back" || sub(L[u[0]][1])[0] == "n") continue;
-                    long e = r; Lst<Lst<Val>>? tail = null;
-                    while (e < L.Count && tail is null) {
-                        var x = L[e];
-                        if (x[0] == "lab" && uses((long)x[1]).Any(i => r > i)) tail = [list("goto", x[1], 0x547)];   // falls into the place behind the loop
-                        else if ((x[0] == "goto" || x[0] == "ret") && (e + 1 == L.Count || L[e + 1][0] == "lab") &&
-                                 !(x[0] == "goto" && at.Get((long)x[1], -1) is long a0 && r <= a0 && a0 <= e)) {
-                            bool inner = range(r, e).Any(i => L[i][0] == "if" && at.Get((long)L[i][2], 0) > e);
-                            (tail, e) = ([], e + 1);
-                            if (inner) {
-                                tail = null;
-                                break;
-                            }
-                        } else e += 1;
-                    }
-                    if (tail is null || !at.Items.Any(t => t.v >= e && uses(t.k).Any(i => p < i && i < q))) continue;   // the loop's only way out is no break block
-                    long z = u[0], @new = 2000 + L.Count;
+                    if (u.Count == 0 || u[0] <= p || u[-1] >= q || u.Any(i => L[i][0] != "if" || L[i][3] == "back" || sub(L[i][1])[0] == "n")) continue;
+                    long z = u[-1];
+                    if (z == q - 1 && (long)y[2] == 0x103) continue;                     // the loop's own test
+                    if (done.TryGet((long)y[1], out long l0) && z < at[l0]) continue;
+                    if (stretch(L, r, uses) is not var (e, tail)) continue;
+                    if (!at.Items.Any(t => t.v >= e && uses(t.k).Any(i => p < i && i < q))) continue;   // the loop's only way out is no break block
+                    long @new = 2000 + L.Count;
                     while (at.Has(@new)) @new += 1;
+                    done[(long)y[1]] = @new;
                     var w = L[z];
-                    L = L.Cut(0, z) + [list("if", item("n", w[1]), @new, "exit", w[4])] + L.Cut(r, e) + tail + [list("lab", @new)] + L.Cut(z + 1, q + 1) + L.Cut(e);
+                    L = L.Cut(0, z) + [list("if", item("n", w[1]), @new, "exit", w[4])] + L.Cut(u.Count > 1 ? q + 1 : r, e) + tail + [list("lab", @new)] + L.Cut(z + 1, q + 1) + L.Cut(e);
                     again = true;
                     break;
                 }
@@ -1081,10 +1497,33 @@ public static partial class rcil2c {
             }
         }
 
+        /// <summary>the blocks from r on that are reached only from each other: where they end, and the jump to write when the last one falls
+        /// into what stands behind them; null: they run off the end, or something behind them jumps in</summary>
+        static (long, Lst<Lst<Val>>)? stretch([As(typeof(rcil.Row))] Lst<Lst<Val>> L, long r, Func<long, Lst<long>> uses) {
+            static bool leaves(Lst<Val> x) => x[0] == "goto" || x[0] == "ret" || x[0] == "switch";
+            long e = r; Lst<Lst<Val>>? tail = null;
+            while (e < L.Count && tail is null) {
+                if (L[e][0] != "lab") {
+                    e += 1;
+                    continue;
+                }
+                long f = e;
+                while (f < L.Count && L[f][0] == "lab") f += 1;
+                var by = L.Cut(e, f).SelectMany(x => uses((long)x[1])).ToLst();
+                bool falls = !leaves(L[e - 1]);
+                if (by.Any(i => i < r)) tail = falls ? [list("goto", L[e][1], 0x547)] : [];
+                else if (!falls && !by.Any(i => i < e)) tail = [];
+                else e = f;
+            }
+            if (tail is null && !leaves(L[-1])) return null;
+            if (L.Cut(r, e).Any(x => x[0] == "lab" && uses((long)x[1]).Any(i => i < r || i >= e))) return null;
+            return (e, tail ?? []);
+        }
+
         /// <summary>`A || B`, `A &amp;&amp; B` out of neighbouring tests: x jumps right behind y: control goes on when x jumps or y does
         /// not; x and y with one target: it goes on when neither jumps.  Statements between them become comma operands.</summary>
         // rcil2c.py:1020
-        public Lst<Lst<Val>> shortcut([As(typeof(rcil.Row))] Lst<Lst<Val>> L) {
+        public Lst<Lst<Val>> shortcut([As(typeof(rcil.Row))] Lst<Lst<Val>> L, bool all = false) {
             while (true) {
                 var us = users(L);
                 L = new(L.Where(x => x[0] != "lab" || us.Has((long)x[1])));
@@ -1098,7 +1537,7 @@ public static partial class rcil2c {
                     string pre = joined(L.Cut(i + 1, j));
                     Lst<Val> c;
                     if (after.Has((long)x[2])) c = list("a", x[1], Val.Of(before(sub(y[1]), pre)));
-                    else if (x[2] == y[2] && pre == "") c = list("b", x[1], y[1]);
+                    else if (x[2] == y[2] && (pre == "" || all)) c = list("b", x[1], Val.Of(before(sub(y[1]), pre)));
                     else continue;
                     L.SetCut(i, j + 1, [list("if", Val.Of(c), y[2], y[3], y[4])]);
                     again = true;
@@ -1111,12 +1550,13 @@ public static partial class rcil2c {
         static string joined(Lst<Lst<Val>> L) => string.Concat(L.Select(t => ((string)t[1]).Cut(0, -1) + ", "));
 
         /// <summary>a loop's last test with the jump back behind it: the setup phase joins them unless a break block stood
-        /// between; so it is the loop's own test, and the exits with the parity bit are breaks</summary>
+        /// between.  Jump back 0x103: made for the loop's own test when the break block came between (FgBreakFallThrough 101070e0),
+        /// `do {..} while`; 0x547 is the jump of an endless loop, the test in front of it a break.  (A list from bytes has no 0x103.)</summary>
         // rcil2c.py:1046
         public Lst<Lst<Val>> bottoms([As(typeof(rcil.Row))] Lst<Lst<Val>> L) {
             for (long i = 0; i + 1 < L.Count; i++) {
                 var x = L[i]; var y = L[i + 1];
-                if (x[0] == "if" && x[3] == "exit" && y[0] == "goto" && places(L).Get((long)y[1], i) < i && (long)y[1] is < 1000 or >= 2000 && run(L, i + 2).Has((long)x[2]))
+                if (x[0] == "if" && x[3] == "exit" && y[0] == "goto" && (y[2] == 0x103 || on(F.low)) && places(L).Get((long)y[1], i) < i && (long)y[1] is < 1000 or >= 2000 && run(L, i + 2).Has((long)x[2]))
                     L.SetCut(i, i + 2, [list("if", item("n", x[1]), y[1], "back", x[4])]);
             }
             return L;
@@ -1127,7 +1567,7 @@ public static partial class rcil2c {
         public bool comma([As(typeof(rcil.Row))] Lst<Val> x) {
             if (x[0] != "txt") return false;
             string t = (string)x[1];
-            return !t.StartsWith("if", "__") && !decls.Values.Contains(t.Cut(0, -1));
+            return !t.StartsWith("if", "__", "//") && !decls.Values.Contains(t.Cut(0, -1));
         }
 
         /// <summary>the labels standing at L[i:]</summary>
@@ -1154,7 +1594,6 @@ public static partial class rcil2c {
                 string c = cf(before(cond_(L[z]), joined(L.Cut(k, z))));
                 return (z + 1, w, inc != "" ? $"for (; {c}; {inc}) {{" : $"while {c} {{", "}");
             }
-            for (long y = k; y < q; y++) if (L[y][0] == "if" && L[y][3] == "exit" && end.Has((long)L[y][2])) return null;   // leaves in the middle without a jump block: no break
             return (k, w, $"for (;; {inc}) {{", "}");
         }
 
@@ -1234,7 +1673,11 @@ public static partial class rcil2c {
                 var x = L[i];
                 if (x[0] == "lab") {
                     var top = run(L, i);
-                    foreach (long l in sorted(top)) @out.Add(l);
+                    foreach (long l in sorted(top)) {
+                        if (swat.Get(l) is { } cs) @out.Add(" ".Join(cs) + " ;");
+                        swat.Pop(l, null!);
+                        @out.Add(l);
+                    }
                     var lp = loop(L, i, hi);
                     i += top.Count;
                     if (lp is var (k, q, head, tail)) {
@@ -1254,7 +1697,14 @@ public static partial class rcil2c {
                     @out.Add(jump((long)x[1], brk, cont));
                     continue;
                 }
+                if (x[0] == "switch") {
+                    long e_ = bodied(L, x, i, hi, @out, cont, after);
+                    if (e_ < 0) @out.Add(jumps(x));
+                    else i = e_;
+                    continue;
+                }
                 if (x[0] != "if") {
+                    if (x.Count > 2 && x[2].As<rcil.Row>() is { p: long tuple }) origin.SetDefault((string)x[1], () => []).Add(tuple);
                     @out.Add(x[1]);
                     continue;
                 }
@@ -1265,7 +1715,7 @@ public static partial class rcil2c {
                     continue;
                 }
                 if (x[3] != "exit" || !(i <= t && t <= hi) || x.Count > 5) {
-                    if (x.Count > 5) elabs.SetDefault(to, () => []).Add((long)x[5]);
+                    if (x.Count > 5 && !off("elabs")) elabs.SetDefault(to, () => []).Add((long)x[5]);
                     @out.Add($"if {cj(cond_(x))} {jump(to, brk, cont)}");
                     continue;
                 }
@@ -1277,6 +1727,12 @@ public static partial class rcil2c {
                     var s = run(L, p);
                     if (L.Cut(p, hi).All(y => y[0] == "lab")) s.Update(after);
                     return s;
+                }
+                for (long j = i; e != 0; i = j) {                                       // more tests that lead to the other part, statements between them: two ifs in each other could not share it
+                    while (j < t && comma(L[j])) j += 1;
+                    if (j >= t - 1 || L[j][0] != "if" || L[j][3] != "exit" || L[j].Count > 5 || at.Get((long)L[j][2], -1) != t) break;
+                    x = list("if", item("b", x[1], Val.Of(before(sub(L[j][1]), joined(L.Cut(i, j))))), x[2], x[3], x[4]);
+                    j += 1;
                 }
                 var (a1, b1, a2, b2) = (i, e != 0 ? t - 1 : t, t, e);
                 if (e != 0 && L[t - 1][2] == 0x103) {
@@ -1293,11 +1749,32 @@ public static partial class rcil2c {
             }
         }
 
+        /// <summary>the variables to be named once at the top (`(void)x;`): operands of equal weight are ordered by the number of
+        /// their symbol (OptCmpHashVal 100aabb0), a number is given at the first mention in the body (getsym 10123ee0), those
+        /// of an expanded callee come later; the statement itself leaves nothing (RdrGetTuples, SduRemoveNoEffect)</summary>
+        public (Lst<string> L, Lst<string> top) numbered(Lst<string> L, IEnumerable<long> own) {
+            var first = new Dict<string, long>(); long at = 0; var home = new Dict<long, (int line, long at)>();      // where a variable is declared
+            foreach (long b in own) home[b] = (-1, 0);
+            foreach (var (k, x) in enumerate(L)) {
+                if (x.StartsWith("{ ")) foreach (var (b, d) in decls.Items) if (!home.Has(b) && nm.Has(b) && x.Contains(" " + d + ";")) home[b] = ((int)k, at);
+                foreach (string w in AVT.findall(x.StartsWith("{ ") ? "" : x)) { at++; if (!first.Has(w)) first[w] = at; }
+            }
+            var B = home.Keys.Where(b => nm.Has(b) && first.Has(nm[b]) && syms[b].id is > 0).OrderBy(b => syms[b].id).ToList(); var early = new HashSet<long>();
+            double place(long b) => early.Contains(b) ? home[b].at + 0.5 : first[nm[b]];
+            for (bool more = true; more;) {
+                more = false;
+                for (int i = 0; i < B.Count; i++) if (!early.Contains(B[i]))                                 // one with a higher number stands in front, and naming this one goes in front of it
+                    if (B.Skip(i + 1).Any(c => place(c) < place(B[i]) && home[B[i]].at + 0.5 <= place(c))) { early.Add(B[i]); more = true; }
+            }
+            var Q = new Lst<string>(L); foreach (var g in B.Where(early.Contains).GroupBy(b => home[b].line)) if (g.Key >= 0) Q[g.Key] += string.Concat(g.Select(b => $" (void){nm[b]};"));
+            return (Q, [.. B.Where(b => early.Contains(b) && home[b].line < 0).Select(b => nm[b])]);
+        }
+
         /// <summary>locals of inner scopes are declared in a block around the lines that use them. The compiler keeps the front
         /// end's scopes until the alias analysis (ItfRemoveScopes); an address-taken local is alive only inside its scope,
         /// which decides shared frame slots, tail calls and stores that may be dropped</summary>
         // rcil2c.py:1211
-        public (Lst<string>, Set<long>) scoped(Lst<string> L) {
+public (Lst<string>, Set<long>) scoped(Lst<string> L, Lst<long> at) {
             var S = F.scopes ?? [];
             var of = scopeof();
             var mine = new Dict<long, Lst<long>>();
@@ -1329,9 +1806,12 @@ public static partial class rcil2c {
                 return k == j;
             }
             var span = new Dict<long, (long, long)>();
+            // the address of a variable counts as "anywhere" between the two marks of its scope (ComputeReachesAndAliases 101ca080), so the block reaches as far as they do
+            var home = new Dict<long, long>(); if (on_("reach")) foreach (var (i, s) in enumerate(S)) foreach (long p in s.rows) home[p] = i;
             foreach (long i in sorted(mine)) {
                 var u = new Lst<long>();
                 foreach (var (j, B) in mine.Items) if (under(j, i)) foreach (long b in B) u.Extend(use.Get(nm[b]) ?? []);
+                if (u.Count > 0 && mine[i].Any(b => (syms[b].f9 & 2) != 0)) foreach (var (k, p) in enumerate(at)) if (home.TryGet(p, out long h) && under(h, i)) u.Add(k);
                 if (u.Count > 0) span[i] = hull(min(u), max(u));
             }
             var ok = new Lst<long>();
@@ -1369,14 +1849,21 @@ public static partial class rcil2c {
             return @out;
         }
 
-        /// <summary>parameters of inlined functions the compiler bound to a variable (symbol byte +9 bit 0): only these have no
-        /// name, and only into a variable without a name GoptCanCopyValue puts the common subexpression it was given; a
-        /// local of the text keeps its own copy. {variable: (row that binds it, rows from there to its last use)}</summary>
+        /// <summary>a local without a name in its front-end record: the variable of a parameter (`ActualsToFormals` 10060930: the formal's own symbol gets a new
+        /// record without a name) or of the result (`InlineInlinee` 100ba7b0) of an expanded call.  `GoptCanCopyValue` 1010f280 asks for the name (record +4), not for
+        /// symbol byte +9 bit 0: that one marks the first formal of a member function (`RdrEntry` 100bed50) and goes with it into the caller.  In lists the reader
+        /// makes nothing has a name; there the bit is the mark (rcun.param, rclow)</summary>
+        public bool nameless(long b) { var d = syms[b]; return d.kind == 4 && (((d.f9 ?? 0) & 1) != 0 || !on(F.low) && !on(d.name) && NAMELESS); }
+        /// <summary>RC_NAMELESS=0: only the marked ones, as before 2026-12-24</summary>
+        static readonly bool NAMELESS = env("RC_NAMELESS") != "0";
+
+        /// <summary>parameters of inlined functions the compiler bound to a variable (`nameless`): only into a variable without a name
+        /// GoptCanCopyValue 1010f280 puts the common subexpression it was given; a local of the text keeps its own copy. {variable: (row that binds it, rows from there to its last use)}</summary>
         // rcil2c.py:1286
         public Dict<long, (long, Set<long>)> bindings() {
             var @out = new Dict<long, (long, Set<long>)>();
-            bool can(long b) { var d = syms[b]; return d.kind == 4 && ((d.f9 ?? 0) & 1) != 0 && !(d.cls > 5) && !nobind.Has(b); }
-            if (!locals.Any(can)) return @out;
+            bool can(long b) { var d = syms[b]; return nameless(b) && !(d.cls > 5) && !nobind.Has(b) && !(F.keep is { } k && k.Has(b)); }
+            if (env("RC_NOHELP") == "1" || !locals.Any(can)) return @out;
             var st = new Lst<(rcil.Row r, Set<long> rows, Set<long> seen)>();
             foreach (var (_, _, r) in S.@out) {
                 var t = tree(r); var seen = new Set<long>();
@@ -1395,6 +1882,7 @@ public static partial class rcil2c {
             foreach (var (j, x) in enumerate(st)) if (x.r.kind == 0x1a) lab[F.labels[x.r.p!.Value]] = j;
             var back = new Lst<(long, long)>();
             foreach (var (j, x) in enumerate(st)) foreach (var o in x.r.src ?? []) if (o.k == 4 && o.label is long l && lab.TryGet(l, out long a) && a < j) back.Add((a, j));
+            var at0 = new Dict<long, long>(); group = new(); hreads = new(); hkills = []; straight = [];
             foreach (long b in locals) {
                 if (!can(b)) continue;
                 var u = new Lst<long>(enumerate(st).Where(t => t.x.seen.Has(b)).Select(t => t.i));
@@ -1404,9 +1892,24 @@ public static partial class rcil2c {
                 long lo = u[0], hi = u[-1];
                 foreach (var (a, z) in back) if (lo <= a && a <= hi && hi < z) hi = z;   // a loop belongs to the region as a whole
                 @out[b] = (r.i!.Value, new(st.Cut(lo, hi + 1).SelectMany(x => x.rows)));
+                at0[lo] = b; if (unmoved(r)) straight.Add(b);
+            }
+            // ActualsToFormals 10060930 puts the copies of one expansion directly one behind the other, the last argument's first (every one goes in behind the same
+            // tuple, L155), and MergeSymTab 100ba1a0 gives their variables one scope: such a run is ONE call
+            if (GROUP && !on(F.low)) {
+                var of = scopeof();
+                bool same(long a, long b) => of.TryGet(a, out long x) && of.TryGet(b, out long y) && x == y;
+                foreach (long j in sorted(at0.Keys)) {
+                    if (at0.Has(j - 1) && same(at0[j - 1], at0[j])) continue;
+                    var g = new Lst<long> { at0[j] };
+                    for (long k = j + 1; at0.Has(k) && same(at0[k - 1], at0[k]); k++) g.Add(at0[k]);
+                    if (g.Count > 1 && !nogroup.Has(g[0])) group[g[0]] = g;
+                }
             }
             return @out;
         }
+        /// <summary>RC_GROUP=0: a helper of its own for every parameter, as before 2026-12-24</summary>
+        static readonly bool GROUP = env("RC_GROUP") != "0";
 
         static long labelof(string x) => int64(x.Cut(1, x.Index(":")));
 
@@ -1422,7 +1925,8 @@ public static partial class rcil2c {
             foreach (string x in L) foreach (string n in TAKEN.findall(x)) if (name.TryGet(n, out long b)) taken.Add(b);
 
             static Set<string> words(string x) => set(AVT.findall(x));
-            bool writes(string n, string x) => re.search($@"(?<![\w.]){n}(?:\.\w+|\[[^\]]*\])*\s*(?:=(?!=)|\+\+|--)", x) is not null ||
+            // (`*(s8*)(s8)v = e` stores through v and does not write it)
+            bool writes(string n, string x) => re.search($@"(?<![\w.{(REASON ? ")*" : "")}]){n}(?:\.\w+|\[[^\]]*\])*\s*(?:=(?!=)|\+\+|--)", x) is not null ||
                 re.search($@"&{n}\b", x) is not null || HELPER.findall(x).Any(h => hout[h].Has(n));
             Lst<long> levels() {
                 var lev = new Lst<long>(); long d = 0;
@@ -1439,10 +1943,13 @@ public static partial class rcil2c {
                 foreach (var (i, x) in enumerate(L)) if (LABEL.match(x) is not null) w[labelof(x)] = i;
                 return w;
             }
-            var todo = new Lst<(long n, long kind, long b)>(bind.Items.Select(t => ((long)t.v.Item2.Count, 0L, t.k)));
+            var grouped = new Set<long>(group.Values.SelectMany(g => g));
+            var todo = new Lst<(long n, long kind, long b)>(bind.Items.Where(t => !grouped.Has(t.k)).Select(t => ((long)t.v.Item2.Count, 0L, t.k)));
+            todo.Extend(group.Items.Select(g => ((long)new Set<long>(g.v.SelectMany(b => bind[b].Item2)).Count, 0L, g.k)));
             todo.Extend(elabs.Select(g => ((long)L.Count, 1L, g)));
             foreach (var (_, kind_, b) in sorted(todo, t => (t.n, t.kind))) {
                 bool kind = kind_ != 0;
+                if (!kind && group.TryGet(b, out var G)) { L = together(L, G, name, of, done, levels, where, words, writes); continue; }
                 var lev = levels(); long lo, hi; string? v = null;
                 if (kind) {                                                           // early exits to one place: returns of an inlined function
                     var have = where();
@@ -1492,6 +1999,9 @@ public static partial class rcil2c {
                 // a parameter read once and never written is put in directly; it stays a variable when the function also
                 // returns it (a constructor returns this): the second read, gone with the unused result
                 bool once = !kind && sum(R, x => re.findall($@"(?<![\w.]){v}\b", x).Count) == 1 && !R.Any(x => writes(v!, x));
+                bool stays = !kind && REASON && !on(F.low) && !R.Any(x => writes(v!, x)) && stands(L[lo].Cut(v!.Length + 3, -1), R, fail);
+                bool named = !kind && on_("unmoved") && syms[b].cls < 6 && !arr.Get(b, false) && !taken.Has(b) && straight.Has(b) && !R.Any(x => writes(v!, x));
+                if (stays || named) once = false;
                 foreach (long g in @out) R = new(R.Select(x => x.Replace($"goto L{g};", once ? $"return {v};" : "return;")));
                 if (once) R.Add($"return {v};");
                 var rest = L.Cut(0, lo) + L.Cut(hi + 1);
@@ -1505,14 +2015,14 @@ public static partial class rcil2c {
                     var w = new Lst<string>(vars().Where(n => name.Get(n, 0) != 0 && R.Any(x => writes(n, x)) && !R.Any(x => x.Contains(decls[name[n]] + ";")) && rest.Any(x => words(x).Has(n))));
                     if (w.Count == 1 && syms[name[w[0]]].cls <= 5 && decls[name[w[0]]].EndsWith(" " + w[0]) && result(R, w[0]) is { Count: > 0 } q) (R, res) = (q, w[0]);
                 }
-                // a variable given to a parameter that is only read is put in directly, unless its address is taken
-                // somewhere (BuildArgMap: leaf flag 0x100): then the parameter is a copy
+                // a variable given to a parameter that is only read is put in directly, unless its address is taken and the body
+                // stores through memory or calls (ExamineInlinee 100bb180 L115-117, InstrKills 100bb710): then the parameter is a copy
                 string given = kind ? "" : L[lo].Cut(v!.Length + 3, -1);
-                if (!kind && !once && !R.Any(x => writes(v!, x)) && GIVEN.match(given) is { } m) {
+                if (!kind && !once && !R.Any(x => writes(v!, x)) && (stays ? GIVENS : GIVEN).match(given) is { } m) {
                     if (!taken.Has(name[m.g(1)])) throw new Again(taken: name[m.g(1)]);
                     at_.Add(m.g(1));
                 }
-                Lst<string> pr = kind ? [] : [decls[b]], own = [], arg = kind ? [] : [given]; var wr = new Set<string>();
+                Lst<string> pr = kind ? [] : [named ? "const " + unaligned(decls[b]).Cut(0, -v!.Length) + "&" + v : unaligned(decls[b])], own = [], arg = kind ? [] : [given]; var wr = new Set<string>();
                 foreach (string n in sorted(vars(), n => (n[0], int64(n.Cut(1))))) {   // (without the one that `result` made the return value)
                     if (!name.TryGet(n, out long c)) throw fail;
                     if (R.Any(x => x.Contains(decls[c] + ";"))) continue;             // declared in the region
@@ -1522,7 +2032,7 @@ public static partial class rcil2c {
                         continue;
                     }
                     bool w = R.Any(x => writes(n, x));
-                    string t = decls[c];
+                    string t = unaligned(decls[c]);
                     if (w || syms[c].cls > 5 || arr.Get(c, false) || taken.Has(c)) {
                         if (arr.Get(c, false) || syms[c].cls > 5 || !t.EndsWith(" " + n)) throw fail;
                         if (!taken.Has(c)) throw new Again(taken: c);                 // by reference its address is taken
@@ -1533,7 +2043,9 @@ public static partial class rcil2c {
                 }
                 string h = "h" + (helpers.Count + 1);
                 hout[h] = wr;
-                string type = once ? decls[b].Cut(0, -v!.Length - 1) : on(res) ? decls[name[res]].Cut(0, -res.Length - 1) : "void";
+                hreads[h] = new(pr.Select(x => reads(AVT.findall(x).Last(), R)));
+                if (kills(R)) hkills.Add(h);
+                string type = once ? unaligned(decls[b]).Cut(0, -v!.Length - 1) : on(res) ? unaligned(decls[name[res]]).Cut(0, -res.Length - 1) : "void";
                 helpers.Add($"static __forceinline {type} {h}({", ".Join(pr)})\n{{\n{string.Concat((own + R).Select(x => (LABEL.match(x) is not null ? "" : "    ") + x + "\n"))}}}");
                 L = L.Cut(0, lo) + [$"{(on(res) ? res + " = " : "")}{h}({", ".Join(arg)});"] + L.Cut(hi + 1);
                 if (kind) continue;
@@ -1544,16 +2056,212 @@ public static partial class rcil2c {
                     }
                 done.Add(b);
             }
+            if (on_("arms")) while (armed(ref L, name, of, done, words, writes)) { }
             var left = new Set<long>(L.SelectMany(x => GOTO.findall(x)).Select(m => int64(m)));
             L = new(L.Where(x => LABEL.match(x) is null || left.Has(labelof(x)) || x.StartsWith("L20")));
             if (at_.Count > 0) {
                 need.Add("at");
                 foreach (string n in sorted(at_)) {
+                    if (REASON && inhelper(n, decls[name[n]])) continue;
                     long i = next(enumerate(L).Where(t => t.x.StartsWith("{ ") && t.x.Contains(" " + decls[name[n]] + ";")).Select(t => t.i), -1);
                     L.Insert(i + 1, $"at({n});");
                 }
             }
             return (L, inner | done);
+        }
+
+        /// <summary>A temporary of the compiler set at the end of both arms of an if / else and read by the next statement is a `?:` that needs jumps
+        /// (RdrQuestionOp 10112720).  An arm that holds more than an expression is the body of an expanded function: `p ? new (p) T(x) : 0`,
+        /// the constructor returns this.  It becomes a helper, the pair the operand of the next statement.</summary>
+        static void say(string t) { if (Environment.GetEnvironmentVariable("RCPR_say") == "2") Console.WriteLine("// arms: " + t); }
+        bool armed(ref Lst<string> L, Dict<string, long> name, Dict<long, long> of, Set<long> done, Func<string, Set<string>> words, Func<string, string, bool> writes) {
+            for (int e = 1; e < L.Count - 1; e++) {
+                if (L[e] != "}" || ARMSET.match(L[e - 1]) is not { } m2 || !name.TryGet(m2.g(1), out long t) || syms[t].kind != 3 || done.Has(t)) continue;
+                string n = m2.g(1); int d = 0, mid = -1, lo = -1;
+                for (int i = e - 1; i >= 0; i--) {                                    // back to `} else {` and `if (..) {` of the same level
+                    string y = L[i].Strip();
+                    if (y == "} else {" && d == 0) { if (mid >= 0) break; mid = i; continue; }
+                    if (y.EndsWith("{") && !y.StartsWith("}") || y.StartsWith("{ ")) { if (d == 0) { lo = i; break; } d--; }
+                    else if (y.StartsWith("}") && !y.EndsWith("{")) d++;
+                }
+                if (lo < 0 || mid < 0 || !L[lo].StartsWith("if (") || !L[lo].EndsWith(") {") || ARMSET.match(L[mid - 1]) is not { } m1 || m1.g(1) != n) continue;
+                int use = e + 1; var all = enumerate(L).Where(x => words(x.x).Has(n) && !x.x.Contains(decls[t] + ";")).Select(x => (int)x.i).ToList();
+                say($"{n} at {lo} {mid} {e}, all {string.Join(" ", all)}: {L[use].Cut(0, 60)}"); bool unread = all.Count == 2;                                     // `new T(x);`: nobody reads the value
+                if (all.Count is not (2 or 3) || all[0] != mid - 1 || all[1] != e - 1 || !unread && (all[2] != use || writes(n, L[use]) || re.findall($@"(?<![\w.]){n}\b", L[use]).Count != 1)) continue;
+                var A = L.Cut(lo + 1, mid - 1); var B = L.Cut(mid + 1, e - 1); var whole = L; (string call, string? h, Set<long> own)? one = null, two = null;
+                (string, string?, Set<long>)? part(Lst<string> R, string x, int from, int to) {
+                    if (R.Count == 0) return (x, null, []);
+                    if (R.Any(y => RETURN.search(y) is not null || GOTO.search(y) is not null || LABEL.match(y) is not null)) { say("jumps"); return null; }
+                    var rest = whole.Cut(0, from) + whole.Cut(to); var S = R + [$"return {x};"]; Lst<string> pr = [], arg = [], own = []; var mine = new Set<long>(); var wr = new Set<string>();
+                    foreach (string v in sorted(new Set<string>(S.SelectMany(words)), v => (v[0], int64(v.Cut(1))))) {
+                        if (!name.TryGet(v, out long c)) return null;
+                        if (R.Any(y => y.Contains(decls[c] + ";"))) continue;
+                        if (!rest.Any(y => words(y).Has(v)) && v[0] != 'a' && (of.Has(c) || !on(F.scopes) || syms[c].cls <= 5)) { own.Add(decls[c] + ";"); mine.Add(c); continue; }
+                        string ty = unaligned(decls[c]); if (!ty.EndsWith(" " + v)) { say("type " + ty); return null; }
+                        if (S.Any(y => writes(v, y)) || syms[c].cls > 5 || taken.Has(c)) { if (!taken.Has(c)) return null; pr.Add(ty.Cut(0, -v.Length) + "&" + v); wr.Add(v); } else pr.Add(ty);
+                        arg.Add(v);
+                    }
+                    string h = "h" + (helpers.Count + 1); hout[h] = wr; hreads[h] = new(pr.Select(y => reads(AVT.findall(y).Last(), S))); if (kills(S)) hkills.Add(h);
+                    helpers.Add($"static __forceinline {unaligned(decls[t]).Cut(0, -n.Length - 1)} {h}({", ".Join(pr)})\n{{\n{string.Concat((own + S).Select(y => "    " + y + "\n"))}}}");
+                    return ($"{h}({", ".Join(arg)})", h, mine);
+                }
+                int had = helpers.Count;
+                if ((one = part(A, m1.g(2), lo + 1, mid)) is not { } P1 || (two = part(B, m2.g(2), mid + 1, e)) is not { } P2) { while (helpers.Count > had) helpers.RemoveAt(helpers.Count - 1); continue; }
+                string to2 = $"(({L[lo].Cut(4, -3)}) ? {P1.call} : {P2.call})";
+                if (unread) L = L.Cut(0, lo) + [to2[1..^1] + ";"] + L.Cut(e + 1); else L = L.Cut(0, lo) + [System.Text.RegularExpressions.Regex.Replace(L[use], $@"(?<![\w.]){n}\b", _ => to2)] + L.Cut(use + 1);
+                foreach (long c in P1.own.Union(P2.own)) done.Add(c); done.Add(t); made += 1;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>how often the lines read the variable; given on to a helper it counts as often as that one reads its parameter (nested calls are expanded first, DoInline 1010b440)</summary>
+        long reads(string v, Lst<string> R) {
+            long n = 0; var rx = re.compile($@"(?<![\w.]){v}\b");
+            foreach (string x in R) {
+                n += rx.findall(x).Count;
+                foreach (var m in HELPER.finditer(x)) {
+                    if (!hreads.TryGet(m.g(), out var hr)) continue;
+                    long d = 0, a = 0; int i0 = (int)m.end() + 1;
+                    for (int i = i0; i < x.Length; i++) {
+                        char c = x[i];
+                        if (c == '(' || c == '<') d++;
+                        else if (c == ')' && d == 0 || c == ',' && d == 0) {
+                            if (x[i0..i].Trim() == v && a < hr.Count) n += hr[a] - 1;
+                            (a, i0) = (a + 1, i + 1);
+                            if (c == ')') break;
+                        } else if (c == ')' || c == '>') d--;
+                    }
+                }
+            }
+            return n;
+        }
+
+        /// <summary>`at(n);` behind the declaration of n when that stands in a helper: a parameter by value, a variable of its own or one of a block</summary>
+        bool inhelper(string n, string decl) {
+            for (int h = 0; h < helpers.Count; h++) {
+                var T = new Lst<string>(helpers[h].Split('\n'));
+                long i = T[0].Contains($"({decl},") || T[0].Contains($"({decl})") || T[0].Contains($" {decl},") || T[0].Contains($" {decl})") ? 1
+                    : next(enumerate(T).Where(t => t.i > 1 && (t.x == $"    {decl};" || t.x.StartsWith("    { ") && t.x.Contains($" {decl};"))).Select(t => t.i), -1);
+                if (i < 0) continue;
+                T.Insert(i + 1, $"    at({n});");
+                helpers[h] = "\n".Join(T);
+                return true;
+            }
+            return false;
+        }
+        /// <summary>the lines store through memory or call: what `KilledBetween` 100bb090 / `InstrKills` 100bb710 look for between the call and the use of the formal</summary>
+        bool kills(Lst<string> R) => R.Any(x => KILLS.search(x) is not null || HELPER.findall(x).Any(h => hkills.Has(h)));
+        /// <summary>a parameter that is only read, given a variable or an address. True: a variable, and it stays a copy when its address is taken, because the lines store or call (BuildArgMap
+        /// 100b9e10). Fails, so that the value is written as a named local: a variable without a kill goes into the uses, an address always does (`PrepareInlinee` 100951f0 ->
+        /// `SubstituteActualAddresses` 1008ba80), so the copy in the list had a reason the text does not have. False: an expression, whose reasons are `ExamineInlinee`'s</summary>
+        bool stands(string given, Lst<string> R, Again fail) {
+            if (!REASON) return GIVEN.match(given) is not null;
+            if (ADDRESS.match(given) is not null) throw fail;
+            if (GIVENS.match(given) is null) return false;
+            return kills(R) ? true : throw fail;
+        }
+        /// <summary>RC_REASON=0: without this check, as before 2026-12-24</summary>
+        static readonly bool REASON = env("RC_REASON") != "0";
+        Set<string> hkills = [];
+
+        static readonly Rx GIVENS = re.compile(@"(?:\(\w+\))*([avt]\d+)(?:\.\w+)*$"), ADDRESS = re.compile(@"(?:\(\w+\))*&\w+(?:\.\w+)*$"),
+            KILLS = re.compile(@"^\*?\(.*\) = |^\*\(.*\)\S* = |\b(?:FUN_|x\d+_)|\(\*\)\(|->v\(|_Interlocked"), LOADS = re.compile(@"\*\(|\bDAT_|\bg\d+_|\b(?:FUN_|x\d+_)\w*\(|->v\(|\bh\d+\(");
+
+        /// <summary>all copies of one expansion as one helper with that many parameters: `v1 = e1; .. vk = ek;` -> `h(ek, .., e1)`. A parameter stays a variable for one of the reasons
+        /// of ExamineInlinee 100bb180: read more than once or written, or its value holds a load or a call and the body stores or calls (L115-172). A parameter without a reason was
+        /// returned as well (`return this;`); there can be only one of these</summary>
+        Lst<string> together(Lst<string> L, Lst<long> G, Dict<string, long> name, Dict<long, long> of, Set<long> done, Func<Lst<long>> levels, Func<Dict<long, long>> where, Func<string, Set<string>> words, Func<string, string, bool> writes) {
+            var fail = new Again(bind: 0L) { group = G[0] };
+            var V = new Lst<string>(G.Select(b => nm[b])); int k = V.Count;
+            var lev = levels();
+            long lo = -1;
+            foreach (var (i, x) in enumerate(L)) if (x.StartsWith(V[0] + " = ")) { lo = i; break; }
+            if (lo < 0) throw fail;
+            for (int j = 0; j < k; j++) if (lo + j >= L.Count || !L[lo + j].StartsWith(V[j] + " = ")) throw fail;
+            var use = enumerate(L).Where(t => V.Any(v => words(t.x).Has(v)) && !t.x.StartsWith("{ ")).Select(t => t.i).ToLst();
+            if (use[0] != lo || use[-1] < lo + k) throw fail;
+            long hi = use[-1];
+            if (min(lev.Cut(lo, hi + 1)) < lev[lo]) throw fail;
+            long close(long hi) {
+                while (hi < L.Count && (lev[hi] > lev[lo] || L[hi].Strip().EndsWith("{") || L[hi].StartsWith("{ "))) hi += 1;
+                if (hi >= L.Count) throw fail;
+                return hi;
+            }
+            hi = close(hi);
+            Dict<long, long> at; Set<long> @out;
+            while (true) {                                                            // jumps out of the region: to the label behind it only
+                var got = new Set<long>(L.Cut(lo, hi + 1).SelectMany(x => GOTO.findall(x)).Select(m => int64(m)));
+                at = where();
+                @out = new(got.Where(g => !(at.Get(g, -1) is long p && lo <= p && p <= hi)));
+                long nxt = hi + 1; var behind = new Set<long>();
+                while (nxt < L.Count && (LABEL.match(L[nxt]) is not null || L[nxt] == "}")) { if (L[nxt] != "}") behind.Add(labelof(L[nxt])); nxt += 1; }
+                if (@out <= behind) break;
+                long far = max(@out.Select(g => at.Get(g, -1)));
+                if (far <= hi || lev[far] != lev[lo] || min(lev.Cut(lo, far)) < lev[lo] || @out.Any(g => !at.Has(g))) throw fail;
+                long was = hi;
+                hi = close(far - 1);
+                if (hi <= was) throw fail;
+            }
+            foreach (var (g, i) in at.Items) if (lo <= i && i <= hi && enumerate(L).Any(t => !(lo <= t.i && t.i <= hi) && t.x.Contains($"goto L{g};"))) throw fail;
+            var R = L.Cut(lo + k, hi + 1);
+            if (leaves(R) || R.Any(x => RETURN.search(x) is not null)) throw fail;
+            var E = new Lst<string>(V.Select((v, j) => L[lo + j].Cut(v.Length + 3, -1)));
+            foreach (string e in E) if (V.Any(v => words(e).Has(v))) throw fail;      // the value of one is made of another: no list of arguments
+            bool kill = kills(R);
+            string? once = null; var ats = new Lst<string>();
+            foreach (var (j, v) in enumerate(V)) {
+                if (R.Any(x => writes(v, x))) continue;
+                if (stands(E[j], R, fail) && GIVENS.match(E[j]) is { } m) {                                     // a variable stays put in however often it is read: only a kill makes the copy
+                    if (!taken.Has(name[m.g(1)])) throw new Again(taken: name[m.g(1)]);
+                    ats.Add(m.g(1));
+                    continue;
+                }
+                if (reads(v, R) > 1 || kill && LOADS.search(E[j]) is not null) continue;
+                if (once is not null) throw fail;
+                once = v;
+            }
+            foreach (long g in @out) R = new(R.Select(x => x.Replace($"goto L{g};", once is not null ? $"return {once};" : "return;")));
+            if (once is not null) R.Add($"return {once};");
+            var rest = L.Cut(0, lo) + L.Cut(hi + 1);
+            Set<string> vars() { var s = new Set<string>(R.SelectMany(words)); foreach (string v in V) s.Discard(v); return s; }
+            string? res = null;
+            if (once is null) {
+                var w = new Lst<string>(vars().Where(n => name.Get(n, 0) != 0 && R.Any(x => writes(n, x)) && !R.Any(x => x.Contains(decls[name[n]] + ";")) && rest.Any(x => words(x).Has(n))));
+                if (w.Count == 1 && syms[name[w[0]]].cls <= 5 && decls[name[w[0]]].EndsWith(" " + w[0]) && result(R, w[0]) is { Count: > 0 } q) (R, res) = (q, w[0]);
+            }
+            foreach (string n in ats) at_.Add(n);
+            var pr = new Lst<string>(G.Select(b => decls[b]).Reverse()); var own = new Lst<string>(); var arg = new Lst<string>(E.AsEnumerable().Reverse()); var wr = new Set<string>();
+            var given = new Set<string>(E.SelectMany(words));
+            foreach (string n in sorted(vars(), n => (n[0], int64(n.Cut(1))))) {
+                if (!name.TryGet(n, out long c)) throw fail;
+                if (R.Any(x => x.Contains(decls[c] + ";"))) continue;
+                if (!rest.Any(x => words(x).Has(n)) && !given.Has(n) && n[0] != 'a' && (of.Has(c) || !on(F.scopes) || syms[c].cls <= 5)) { own.Add(decls[c] + ";"); done.Add(c); continue; }
+                bool w = R.Any(x => writes(n, x)); string t = decls[c];
+                if (w || syms[c].cls > 5 || arr.Get(c, false) || taken.Has(c)) {
+                    if (arr.Get(c, false) || syms[c].cls > 5 || !t.EndsWith(" " + n)) throw fail;
+                    if (!taken.Has(c)) throw new Again(taken: c);
+                    pr.Add(t.Cut(0, -n.Length) + "&" + n);
+                    wr.Add(n);
+                } else pr.Add(t);
+                arg.Add(n);
+            }
+            string h = "h" + (helpers.Count + 1);
+            hout[h] = wr;
+            hreads[h] = new(pr.Select(x => reads(AVT.findall(x).Last(), R)));
+            if (kill) hkills.Add(h);
+            string type = once is not null ? decls[name[once]].Cut(0, -once.Length - 1) : on(res) ? decls[name[res]].Cut(0, -res.Length - 1) : "void";
+            helpers.Add($"static __forceinline {type} {h}({", ".Join(pr)})\n{{\n{string.Concat((own + R).Select(x => (LABEL.match(x) is not null ? "" : "    ") + x + "\n"))}}}");
+            L = L.Cut(0, lo) + [$"{(on(res) ? res + " = " : "")}{h}({", ".Join(arg)});"] + L.Cut(hi + 1);
+            foreach (long b in G) {
+                for (int i = 0; i < L.Count; i++)
+                    if (L[i].StartsWith("{ ") && L[i].Contains(decls[b] + ";")) {
+                        L[i] = L[i].ReplaceN(" " + decls[b] + ";", "", 1);
+                        if (L[i] == "{") L[i] = "{ ;";
+                    }
+                done.Add(b);
+            }
+            return L;
         }
 
         /// <summary>the lines with every `n = e;` as `return e;`, when these stand at the ends of the region and at all of them;
@@ -1615,6 +2323,7 @@ public static partial class rcil2c {
             foreach (string x in R) {
                 string y = x.Strip();
                 if (y.StartsWith("}") && st.Count > 0) st.Pop();
+                if (y.StartsWith("case ", "default:") && !st.Contains("switch")) return true;
                 bool loop = LOOP.match(y) is not null;
                 foreach (string m in LEAVE.findall(y)) if (!st.Any(z => z == "loop" || m == "break" && z == "switch") && !y.Contains("switch (")) return true;
                 if (y.EndsWith("{") || y.StartsWith("{ ")) st.Add(loop ? "loop" : y.StartsWith("switch") ? "switch" : "");
@@ -1624,39 +2333,55 @@ public static partial class rcil2c {
 
         // rcil2c.py:1543
         public string text() {
-            (nobind, noearly, taken) = ([], [], []);
+            (nobind, noearly, taken, nogroup) = ([], [], [], []);
             while (true)
                 try {
                     return text1();
                 } catch (Again e) {
                     if (e.rows is not null) noearly.Update(e.rows);                   // tests that are no early exits after all
+                    else if (e.group is long g) nogroup.Add(g);                       // the copies are written one by one
                     else if (e.taken is long c) taken.Add(c);                         // a variable whose address the text takes
                     else nobind.Add(e.bind!.Value);
-                    init(F, name);
+                    init(F, name, form_);                                             // (the form of the flow was lost here before 2026-12-24)
                 }
         }
 
         // rcil2c.py:1557
         public string text1() {
-            (paths, arr, subst, moving) = (new(), new(), new(), false);
+            (paths, arr, subst, moving, quests, made, sels) = (new(), new(), new(), false, 0, 0, 0);
             (helpers, hout, plainrows, at_) = ([], new(), [], []);
             bind = bindings();
             foreach (var (_, rows) in bind.Values) plainrows.Update(rows);
-            (decls, inloop, noret) = (new(), [], []);
+            (decls, inloop, noret, quiet) = (new(), [], [], []);
             foreach (long b in formals + locals) {
                 string n = nm[b];
                 var (ty, suf, path) = layout(b, n);
                 (paths[b], arr[b]) = (path, suf != "");
+                if (syms[b].kind == 4) ty = aligned(b, ty);
                 if (ty.Contains('{')) {
+                    // GSMarkParamCands 100511e0 (last part): plain data passed by value gets a protected copy as soon as a part of it is used as an address; a class with a
+                    // constructor never does.  Without a copy in the list it is written as one (probe gs/p.cpp fa, fb against fc, fe); without a local buffer it changes nothing
+                    if (syms[b].kind == 5 && !guarded.Has(b)) ty = ty.Cut(0, -1).TrimEnd() + $" U_{n}(); }}";
                     tdecl["U_" + n] = ty + ";";
                     ty = "U_" + n;
                 }
                 if (vol.Get(b, 0) != 0 && !plain.Has(b)) ty = "volatile " + ty;
+                if (syms.Get(b)?.vow is 1 && on_("restrict")) ty = ty == "P" ? "PR" : ty == "PC" ? "PCR" : ty;    // the mark WpaBottomUpLocalProcessFunc 1010daf0 reads
                 decls[b] = $"{ty} {n}{suf}";
             }
-            var L = body();
-            (L, var inner) = scoped(L);
+            origin = new(); var L = body();
+            var at = L.Select(x => origin.Get(x.Strip()) is { Count: > 0 } q ? q.Pop(0) : 0).ToLst();
+            foreach (long b in F.byref ?? [])                                    // a variable whose address was taken: `u1 v[1]`, read and written as v[0]; where a loop tests it
+                if (nm.TryGet(b, out var nb) && locals.Contains(b) && !arr[b] && decls[b].EndsWith(" " + nb)) {      // or a condition sets it a reference to a variable (an object of
+                    bool loop = L.Any(x => (x.Contains("while (") || x.Contains("if (") && x.Contains(nb + " = ")) &&      // the whole function would keep its cell in a loop)
+                        re.search($@"\b{nb}\b", x) is not null);
+                    string t = decls[b].Cut(0, -nb.Length - 1);
+                    decls[b] += loop ? $"; {t}& r{nb} = {nb}" : "[1]";
+                    L = [.. L.Select(x => re.sub($@"\b{nb}\b", loop ? "r" + nb : nb + "[0]", x))];
+                }
+            (L, var inner) = scoped(L, at);
             (L, inner) = outlined(L, inner);
+            foreach (string n in quiet) fdecl[n] = fdecl[n].Replace("extern \"C\" ", "extern \"C\" __declspec(noalias) ");
             foreach (string n in noret) fdecl[n] = fdecl[n].Replace("extern \"C\" ", "extern \"C\" __declspec(noreturn) ");
             var @out = new Lst<string>();
             if (vec || intr) @out.Add("#include <intrin.h>");
@@ -1671,12 +2396,13 @@ public static partial class rcil2c {
             if (fr.Count > 0) @out.Add("// frame " + " ".Join(sorted(fr).Select(t => $"{t.Item2}:{t.Item1}:{t.Item3}")));
             if (on(F.result)) @out.Add("// result");                             // an object returned by value (rcobj)
             if (helpers.Count > 0) @out.Add("#pragma inline_depth(255)");
+            string sig = $"extern \"C\" {ret ?? "void"} {name}({", ".Join(formals.Select(b => decls[b]))})";
+            if (helpers.Any(h => h.Contains(name + "("))) @out.Add(sig + ";");                 // the function calls itself from a part that is written as a helper
             @out.Extend(helpers);
-            @out.Add($"extern \"C\" {ret ?? "void"} {name}({", ".Join(formals.Select(b => decls[b]))})\n{{");
+            @out.Add(sig + "\n{");
             foreach (long b in locals) if (!inloop.Contains(b) && !subst.Has(b) && !inner.Has(b)) @out.Add($"    {decls[b]};");
-            if (inloop.Count > 0) @out.Add("    for (;;) {");
-            foreach (string x in L) @out.Add(LABEL.match(x) is not null ? x : "    " + x);
-            if (inloop.Count > 0) @out.Add("    }");
+            if (Environment.GetEnvironmentVariable("RCPR_numbers") == "1") { (L, var top) = numbered(L, locals.Where(b => !inloop.Contains(b) && !subst.Has(b) && !inner.Has(b))); foreach (string n in top) @out.Add($"    (void){n};"); }
+            foreach (string x in L) if (!x.StartsWith("// ")) @out.Add(LABEL.match(x) is not null ? x : "    " + x);
             @out.Add("}");
             return "\n".Join(@out) + "\n";
         }

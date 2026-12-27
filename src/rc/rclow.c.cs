@@ -185,7 +185,7 @@ public static partial class rclow {
                         ranks += 1;
                         continue;
                     }
-                    if (twob.Has(s.dw) || unfolded(s, q, n)) continue;
+                    if (twob.Has(s.dw) || unfolded(s, q, n) || aliased(s, q)) continue;
                     if (s.e!.op == "in" && s.e.s.StartsWith("_Inter", StringComparison.Ordinal)) {
                         sides += 1;
                         bool half = s.e.s.Contains("ExchangeAdd") && any(q.nodes(), m =>
@@ -262,6 +262,17 @@ public static partial class rclow {
         // rclow.py:4373
         public void cleared() {
             clears = 0;
+            if (mcpy.Count > 0)
+                foreach (var i in order) {
+                    var S = B[i].S;
+                    foreach (var s in list(S)) {
+                        if (!mcpy.Has(s.k) || s.kind is not ("eff" or "ret") || s.e is not { op: "call", a: { Count: >= 3 } A } || A[2]!.op != "c") continue;
+                        var n = new N("in", A.Cut(null, 3), (8, 0), "memcpy");
+                        if (s.kind == "eff") { s.e = n; continue; }
+                        S.Insert(S.Index(s), new St("eff", default, n, s.k));     // `jmp memcpy`: the way through the loop leaves its counter in rax, nothing is handed back
+                        s.e = null;
+                    }
+                }
             if (opts.Get("mset") == "0") return;
             var Z = zerostores();
             if (Z.Count > 0)
@@ -317,7 +328,7 @@ public static partial class rclow {
         }
         /// <summary>a compare of bytes whose operand was made as 4 bytes: SzoResizeCmp 10142bc0 cuts the compare down when both sides have no
         /// more than 7 bits (8 for == != and the unsigned relations: SzoUnsignedCC 101aa370), while the operation that made the value keeps its width
-        /// (SmdResizeWorthIt 10142330: an `and` is cut only in front of a compare with 0 or with its own single bit)</summary>
+        /// (SmdResizeWorthIt 10142330: an `and` is cut only in front of a compare with 0 or with a power of two that is not its mask)</summary>
         // rclow.py:4437
         public void squeezed() {
             squeezes = 0;
@@ -342,17 +353,22 @@ public static partial class rclow {
                     }
         }
         /// <summary>`xor eax,eax; cmp ..; setcc al; ret`: the register is cleared for a result that is widened to int (`return a == b`
-        /// in C++ is made as int); a byte result has no use for it.  The text writes the way over int down</summary>
+        /// in C++ is made as int); a byte result has no use for it.  The text writes the way over int down.
+        /// Option `ret4`: QuesTrySetCCPattern 10045940 (L149, L201-205) makes the zero for every result wider than a byte, `return a == b` of a bool function
+        /// too; LgoDeadCode 1007bb90 takes it out again when nobody needs it. A bool function with ONE return reads al alone at its exit: no zero is left
+        /// there. So a zero that is still there, that the comparison does not read, in a function of one return: the result has 4 bytes.  With several
+        /// returns the zero stays in a bool function too (probes zero2.cpp, zero3.cpp)</summary>
         // rclow.py:4465
         public void widened() {
-            wides = 0;
+            wides = wide4s = 0;
             if (opts.Get("wide") == "0") return;
+            long n = sts().Count(s => s.kind == "ret");
             foreach (var s in sts()) {
                 if (s.kind != "ret" || s.e is null || s.e.T.n != 1) continue;
                 var e = s.e;
                 while (e.op is "cv" or "bits" && e.a[0]!.T.n == 1) e = e.a[0]!;
                 if (e.op is not ("bool" or "cmp")) continue;
-                long k = s.k - 1, st = 0;
+                long k = s.k - 1, st = 0; bool read = false;
                 while (k >= B0[blk[s.k]].start && st < 3) {
                     var x = ins[k];
                     var o = x.ops.Count > 0 ? x.ops[0] : null;
@@ -362,11 +378,50 @@ public static partial class rclow {
                         else if (st == 1) st = x.mn == "xor" && x.ops[1].k == "r" && x.ops[1].reg == "rax" ? 3 : 4;
                         else if (st == 0) break;
                     }
+                    if (st == 1 && !x.mn.StartsWith("set", StringComparison.Ordinal)) read |= reads(x).Has("rax");
                     k -= 1;
                 }
-                if (st == 3) {
+                if (st == 3 && n == 1 && !read && ret is (0, 0) && opts.Get("ret4") != "0") {
+                    s.e = new N("cv", [s.e], (1, 4));
+                    ret = (1, 4);
+                    wide4s += 1;
+                } else if (st == 3) {
                     s.e = new N("cv", [new N("cv", [s.e], (1, 4))], (s.e.T.c != 0 ? s.e.T.c : 2, 1));        // (the text gets the type bool: rckeep.truth)
                     wides += 1;
+                }
+            }
+        }
+        /// <summary>twice: `setcc r8; test r8,r8; jcc`.  A relation kept in a variable that is only tested is put into the test by GoptSingleUseCopyProp 1010c770
+        /// (a definition whose only use it reaches and that is the only one to reach it; at a block with more than one way in, or none, every candidate without exactly one of
+        /// each so far is given up) and the two compares become one jump.  Still two in the bytes: the variable had another use or definition at that point, which went later
+        /// when a way on which its value is known was led past a second test (GoptConstantFoldCompareBlk 101119f0): the bool out of an inlined function, tested there
+        /// and by the caller, or set to false on an early way.  Or its address was taken (`aref`, rcclean.cs, asked first; the same bytes unless a volatile access follows, which
+        /// proves this form, or a way in front knows the relation).  Written as the relation in a variable with a second reader</summary>
+        void retested(Lst<St> S) {
+            if (opts.Get("twice") == "0" || S.Count == 0 || S[-1] is not { kind: "br" } s || s.e!.op != "cmp" || s.e.i > 2) return;
+            var (e, z) = (s.e.a[0]!, s.e.a[1]!); long n = e.T.n;
+            if (!(e.op == "bool" && n == 1 || e.op == "cv" && e.a[0]!.op == "bool" && n == 4 && e.T.c is 1 or 2) || z.op != "c" || (Int)z.x != 0) return;
+            long w = @new((2, n));
+            N v() => new("r", null, (2, n), w);
+            S.Insert(S.Count - 1, new St("def", w, e, s.k));
+            S.Insert(S.Count - 1, new St("def", w, new N("sel", [new N("cmp", [v(), C(0, n)], (2, n), 2), v(), v()], (2, n)), s.k));
+            s.e = new N("cmp", [v(), C(0, n)], (2, n), s.e.i);
+            held += 1;
+        }
+        /// <summary>`or rax,rcx; and eax,15`: OptPushShortConvert 1004c6a0 pushes a narrowing conversion that stands over add, sub, mul, and, or, xor or shl into the operands: `(s4)(a | b) &amp; 15` is
+        /// `or eax,ecx`.  So an operation of 8 bytes under an `and` of 4 bytes belongs to an `and` of 8 bytes, whose constant below 2^31 is written in 32 bits.  Written so where nothing narrows the
+        /// result again: under a widening conversion (an index), handed back, and in a masked variable (unread) with its compare</summary>
+        void and8() {
+            if (opts.Get("and8") == "0") return;
+            N? wide(N? n) => n is { op: "b", T: { n: 4 } } && n.i == AND && n.a[1] is { op: "c" } k && (Int)k.x >= 0 && (Int)k.x < shl(1, 31) && n.a[0] is { op: "cv", T: { n: 4 } } v &&
+                v.a[0] is { op: "b", T: { n: 8 } } b && b.i is ADD or SUB or MUL or AND or OR or XOR or SHL ? B(AND, v.a[0]!, C((Int)n.a[1]!.x, 8), 8, v.a[0]!.T.c) : null;
+            foreach (var s in sts()) {
+                foreach (var t in s.trees()) foreach (var n in list(t.walk())) if (n.op == "cv" && n.T.n == 8 && wide(n.a[0]) is N w) { n.set(w); and8s += 1; }
+                if (s.kind == "ret" && wide(s.e) is N r) { s.e = new N("cv", [r], s.e!.T); and8s += 1; }
+                if (s.kind == "def" && masked.Has(s.dw) && wide(s.e) is N d && useof(s.dw) is { Count: 1 } U && U[0].Item3 is { kind: "br" } q && q.e is { op: "cmp" } g && g.a[1]!.op == "c" && ReferenceEquals(g.a[0], U[0].Item4)) {
+                    s.e = d; size[s.dw] = 8;
+                    g.a[0]!.T = (g.a[0]!.T.c, 8); g.a[1] = C((Int)g.a[1]!.x, 8); g.T = (g.T.c, 8);
+                    and8s += 1;
                 }
             }
         }
@@ -374,8 +429,24 @@ public static partial class rclow {
         // rclow.py:4498
         public void hold() {
             held = 0;
+            and8();
+            if (Py.on(masked)) {
+                bool? skipped = (string)opts.Get("msk", "") == "hold" ? true : gap();
+                if (skipped != true && opts.Get("msk", "") != "late")
+                    foreach (long i in order)
+                        if (B[i].S is { Count: > 2 } M && M[-2] is { kind: "def" } s && masked.Has(s.dw) && early(i)) { twob.Remove(s.dw); masked.Remove(s.dw); earlies += 1; }
+                if (earlies > 0) scan();
+                foreach (long i in order.Copy())
+                    if (B[i].S is { Count: > 1 } M && M[-2] is { kind: "def" } s && masked.Has(s.dw) && skipped != true && twoarms(i)) {
+                        twob.Remove(s.dw);
+                        armed += 1;
+                    }
+                if (skipped == false) twob = twob - masked;                              // no variable was left in memory: no second reader in the same block
+                if (armed > 0) scan();
+            }
             foreach (long i in order) {
                 var S = B[i].S;
+                retested(S);
                 for (long p = S.Count - 1; p >= 0; p--) {
                     var s = S[p];
                     if (s.kind == "def" && (unf.Has(s.dw) || twob.Has(s.dw)) && dfnof(s.dw).Count == 1 && useof(s.dw).Count == 1) {
@@ -386,6 +457,66 @@ public static partial class rclow {
                     }
                 }
             }
+        }
+        /// <summary>do the saved registers skip a home cell (MdmUsesOneParamHomeLocation 1008fc00)?  None: none is saved there</summary>
+        bool? gap() {
+            var S = saves.Where(o => 8 <= o && o < 0x28).ToLst();
+            if (!Py.on(S)) return null;
+            var U = set((slots | homed | saves | set(objs)).Select(o => fdiv(o, 8) * 8));
+            return any(new long[] { 8, 16, 24, 32 }, c => c < max(S) && !U.Has(c));
+        }
+        /// <summary>block i ends with `v = x &amp; C; if (v ==/!= 0)`, where x is a load further up in the block that something in between keeps from its reader: the source
+        /// worked the mask out where the load stands, `v = [m] &amp; C; [p] = ..; if (v)`.  One definition and one use, but GoptSingleUseCopyPropLegal 1009b880 moves a value only
+        /// over instructions that touch none of its sources (ItfMovableInRange 100dd090): v stays a variable, the compare is `test v,v`, and PpSsaTest 1007ff90
+        /// drops that and brings the `and` down in front of the jump.  No second reader, no home cell</summary>
+        bool early(long i) {
+            var S = B[i].S; var s = S[-2]; var x = s.e!.a[0]!; long p = S.Count - 2;
+            while (x.op == "cv" && x.a[0]!.T.n == x.T.n && x.a[0]!.T.c != 5) x = x.a[0]!;
+            if (s.e.a[1]!.op != "c" || x.op != "r" || x.T.n != s.e.T.n || pweb.Contains(x.i) || dfnof(x.i).Count != 1 || useof(x.i).Count != 1 || dfnof(s.dw).Count != 1) return false;
+            var (j, q, d) = dfnof(x.i)[0];
+            if (j != i || d.kind != "def" || d.e is null || d.e.T.n != s.e.T.n || d.e.T.c == 5 || effect(d.e) || stays_put(d, i, q, s, i, p)) return false;
+            (d.e, d.d) = (B(AND, d.e, s.e.a[1]!.copy(), s.e.T.n, s.e.T.c), s.d);
+            S.RemoveAt((int)p);
+            return true;
+        }
+        /// <summary>block i ends with `v = E; if (v ==/!= 0)` and hangs on a test that goes past it to one of the same two places: v had a value on that way
+        /// too, `if (g) v = E; else v = 0; if (v == 0) ..` (1 where the way is the one of a value that is not 0), and the jump over the known value came
+        /// from the jump threading.  The two definitions keep the mask out of its compare (GoptSingleUseCopyProp 1010c770 takes one definition only), and
+        /// the arm puts definition and compare into two blocks, so that v gets a register.  In ONE block (`v = 0; if (g) v = E;`, `v = v ? v : v`) the
+        /// compare reads the temporary, `mov v, r` is left as a dead store until StackPacking 10091a70, and v takes a home cell: the register
+        /// saves skip it (MdmUsesOneParamHomeLocation 1008fc00)</summary>
+        bool twoarms(long i) {
+            var b = B[i]; var (s, t) = (b.S[-2], b.S[-1]);
+            if (t.kind != "br" || t.e!.op != "cmp" || t.e.i is not (1 or 2) || t.e.a[1]!.op != "c" || (Int)t.e.a[1]!.x != 0 || dfnof(s.dw).Count != 1 ||
+                useof(s.dw).Count != 1 || b.pred.Count != 1 || b.next is not long n || (long)t.x == n) return false;
+            long q = b.pred[0]; var p = B[q];
+            if (q == i || p.S.Count == 0 || p.S[-1].kind != "br" || p.S.Count(x => x.kind is "br" or "sw") != 1 || p.next is not long f) return false;
+            var g = p.S[-1]; long T = (long)t.x, X = (long)g.x == i ? f : (long)g.x;
+            if (X == i || X != T && X != n) return false;
+            var k = C(X == T == (t.e.i == 1) ? 0 : 1, s.e!.T.n);
+            if (b.S.Count == 2 && g.e!.op == "cmp" && g.e.T.c != 5) {                    // nothing else in the arm: a choice
+                p.S[-1] = new St("def", s.d, new N("sel", [(long)g.x == i ? g.e : new N("cmp", g.e.a, g.e.T, INV[g.e.i]), s.e, k], s.e.T), s.k);
+                p.S.Add(t);
+                p.next = n;
+                foreach (long y in new[] { T, n }) B[y].pred = once(B[y].pred.Select(x => x == i ? q : x));
+                p.succ = goes(q);
+                order.Remove(i);
+                B.Del(i);
+                return true;
+            }
+            var (z, j) = (new Blk(nid), new Blk(nid + 1));
+            nid += 2;
+            (z.S, z.succ, z.pred, z.term, z.next) = ([new St("def", s.d, k, s.k)], [j.id], [q], "fall", j.id);
+            (j.S, j.pred, j.term, j.next) = ([t], [i, z.id], b.term, n);
+            (B[z.id], B[j.id]) = (z, j);
+            order.Insert(order.Index(i) + 1, z.id);
+            order.Insert(order.Index(z.id) + 1, j.id);
+            b.S.Pop();
+            (b.succ, b.term, b.next) = ([j.id], "fall", j.id);
+            if ((long)g.x == X) g.x = z.id; else p.next = z.id;
+            foreach (long y in new[] { T, n }) B[y].pred = once(B[y].pred.Where(x => x != q || y != X).Select(x => x == i ? j.id : x));
+            (p.succ, j.succ) = (goes(q), goes(j.id));
+            return true;
         }
         /// <summary>the comparison goes to the jumps and choices that read it, operands in memory first into a variable</summary>
         // rclow.py:4513
@@ -832,8 +963,8 @@ public static partial class rclow {
                 }
             }
         }
-        /// <summary>constant stores that were joined (PpSsaCombineStores: two neighbours of one size become one store, in the
-        /// place of the second); bit tests and remainders that would look different had they been written as masks</summary>
+        /// <summary>constant stores that were joined (PpSsaCombineStores 1007de40: two neighbours of one size become one store, in the
+        /// place of the first: PpSsaBlockSIMD 1007e0e0 lines 64-71); bit tests and remainders that would look different had they been written as masks</summary>
         // rclow.py:4967
         public void unmerge() {
             bool full = opts.Get("split") == "1";
@@ -929,6 +1060,7 @@ public static partial class rclow {
             }
             Lst<long> R = [.. order.Where(i => B[i].S.Count > 0 && B[i].S[-1].kind == "ret")];
             foreach (long a in R) {
+                if (own_ends.Has(a)) continue;
                 Lst<(long, Lst<St>, long)> W = [.. R.Where(b => b > a).Select(b => (b, B[b].S, 0L)),
                     .. R.Where(j => j != a).SelectMany(j => B[j].pred.Where(b => b != a && b != j && B[b].succ == [j] && B[b].S.Count > 0).Select(b => (b, B[b].S, j)))];
                 foreach (var (b, T, j) in W) {
@@ -982,6 +1114,7 @@ public static partial class rclow {
                 foreach (var (p, a) in enumerate(R)) {
                     foreach (long b in R.Cut(p + 1)) {
                         var (A, B_) = (B[a], B[b]);
+                        if (own_ends.Has(a) || own_ends.Has(b)) continue;
                         long k = same_tail(A.S, B_.S), J;
                         if (k < 2) continue;
                         if (k == B_.S.Count) J = b;

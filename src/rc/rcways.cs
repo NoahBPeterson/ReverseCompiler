@@ -485,7 +485,33 @@ public static partial class rcways {
     /// same `movzx eax, r8` when the value lies in a register (the byte form is widened by the return itself), so the lifter's
     /// axis `rb` can only choose at the lift; here the same step from any text the search stands on</summary>
     // rcways.py:473
-    public static Src? retwidth(Src s) {
+    public static Src? retwidth(Src s) => width(s);
+
+    static readonly Rx AHEAD = re.compile(@"^((?:extern ""C"" )?[\w ]+\*? rt_fn\()([^()]*)\)$"), HOME = re.compile(@"&a(\d+)\b"), PARAM = re.compile(@"\ba(\d+)\b");
+    /// <summary>The function itself as one with `...`: MdmGenProlog 10092c80 stores the registers of the open parameters to their home places in front of
+    /// everything else, and the first open one is read only through its address (va_start 0xdd: address of the last named one + 8)</summary>
+    public static Src? dots(Src s) {
+        var m = AHEAD.match(s.head[-1L]);
+        if (m is null) return null;
+        var P = m.g(2).SplitBy(",").Select(x => x.Strip()).ToLst();
+        var H = new HashSet<long>(s.body.SelectMany(y => HOME.finditer(y)).Select(q => int64(q.g(1))));
+        if (H.Count != 1) return null;
+        long k = H.First();
+        if (k < 1 || k >= P.Count) return null;
+        Lst<string> B = [];
+        foreach (string y in s.body) {
+            string z = y.Strip();
+            if (range(k, P.Count).Any(j => z == $"a{j} = a{j};")) continue;
+            string w = y.Replace($"(s8)&a{k}", $"((s8)&a{k - 1} + 8i64)");
+            if (PARAM.finditer(w).Any(q => int64(q.g(1)) >= k)) return null;
+            B.Add(w);
+        }
+        var o = s.copy(); o.head = list(s.head); o.body = B;
+        o.head[-1L] = $"{m.g(1)}{", ".Join(P.Cut(0, k) + ["..."])})";
+        return o;
+    }
+
+    static Src? width(Src s) {
         var m = RHEAD.match(s.head[-1L]);
         if (m is null) return null;
         var R = range(s.body.Count).Where(i => RLINE.Is(s.body[i])).ToLst();
@@ -533,6 +559,7 @@ public static partial class rcways {
         }
         long n = count(s.body, x => x.Contains("return "));
         if (n != 0) M.Add(("retw", "other width of the return", retwidth));
+        if (dots(s) is not null) M.Add(("dots", "variadic", dots));
         if (n > 1) {
             foreach (var (a, b) in holes(s)) M.Add(("hole", "one return, operand open " + a.Cut(null, 30), onehole(a, b)));
             foreach (var v in takers(s)) M.Add(("result", "result into " + v, into(v)));

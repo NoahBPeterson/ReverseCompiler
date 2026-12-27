@@ -150,12 +150,14 @@ Each rule: condition -> rewrite -> effect on the output; then the inverse line.
   variable "single-def" for copy propagation (3.4).
 - Integer divide: MsIntConsiderDiv, our_abs64 helpers -> the divisor magic is not decided here (lower.md Mul2Shift).
 
-### 3.2 GoptReverseCopyProp 1015dd70 [I] (name, callees GoptQuickInstrPostDominates, GoptEquivable, ReplaceDst)
+### 3.2 GoptReverseCopyProp 1015dd70 [C, read whole 2026-12-24]
 
-`t = expr; x = t;` with t dead after -> `x = expr`. The temporary disappears; the destination keeps the expression's
-type unless a widening/narrowing OPCONVERT must be re-inserted (MdmPutShorteningConverts, RdrAddCvts).
-Inverse: a single-assignment local that holds an intermediate and is copied to a differently named variable in the
-source leaves only the second name's register; see opt.md 3.
+`t = A; ..; x = t` -> `x = A`, for every definition of t at once. Only for a COMPILER TEMPORARY t with several definitions (symbol kind 3, no definition link): `GoptCanonicalize` 10110030 (second half,
+split off at 102a137c, lines 91-149) collects the copies that define or read such a symbol; a variable of the source, a parameter and the parameter copy of an expanded call are never collected.
+Conditions (lines 62-112): `x = t` is the only copy that reads t, x is a symbol without definition link, no side effect; from every definition only blocks with one successor lead to the copy
+(`GoptQuickInstrPostDominates` 1015d830); on that way neither x nor t is read or written (`GoptReferencedInFlow` 1015f550); the types agree or the value is a leaf that can be retyped (`GoptEquivable`).
+Temporaries that are copied into each other are taken in order. Then every definition writes x directly and the copy goes away; a widening or narrowing is put back where the types differ
+(MdmPutShorteningConverts, RdrAddCvts). Inverse: rc_passes.md section 55.
 
 ### 3.3 GoptSingleUseCopyProp 1010c770 / GoptSingleUseCopyPropLegal 1009b880 [C for Legal]
 

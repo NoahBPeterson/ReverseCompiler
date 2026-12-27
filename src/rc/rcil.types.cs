@@ -7,6 +7,8 @@ public static partial class rcil {
         public long? next, def, lfl, sym, phys, target, label, al, @base, index, msym, disp, scale;
         public Int? val;                                          // signed 64 bits in rcil, unsigned 64 bits in rclow
         public string? hex, fbytes, callee;
+        /// <summary>what the front end's record of a function called directly promises: 0x8000000 `__declspec(noalias)`, 0x4000000 `__declspec(restrict)`</summary>
+        public long? vow;
         /// <summary>dict(o)</summary>
         public Leaf copy() => this with { };
     }
@@ -28,6 +30,8 @@ public static partial class rcil {
         public long? p, id, type, fl, @base, size, off, lt, kind, f9, f31, deflink, cls, tsize;
         public long? phys;                                        // True / False in rcil: 1 / 0
         public string? name, hex;
+        /// <summary>1: the front end's record says `__restrict` (+0x3f bit 0)</summary>
+        public long? vow;
         public Sym copy() => this with { };
     }
     /// <summary>a scope of the text (rcil0.capture): the one around it, its symbols, whole: it covers the function, instructions lo..hi</summary>
@@ -35,9 +39,13 @@ public static partial class rcil {
     /// <summary>the list of a function</summary>
     public sealed record Fun {
         public Lst<Row> rows = []; public Dict<long, Sym> syms = new(); public Dict<long, long> labels = new();
+        /// <summary>rows (by p) of `(x + C) &amp; M` that were `i = (x + C) % N; __assume(i &lt; N);` (rcun.masked)</summary>
+        public Set<long>? wraps;
         public string? name; public bool? opt; public Lst<Leaf>? formals; public Dict<long, long>? frame; public Lst<(long n, Lst<long> to, Lst<long> from)>? cfg; public Lst<Scope>? scopes; public Lst<long>? tls; public long? low;
         /// <summary>1: the function returns an object by value</summary>
         public long? result;
+        /// <summary>variables whose address was taken in front of the optimizer (Lift.aliased): the printer writes them as arrays of one element</summary>
+        public Set<long>? byref;
         /// <summary>numbers of symbols, and ("row", n)</summary>
         public Set<Val>? keep;
         /// <summary>operands of the instruction rcil0.lines is at, by their address</summary>

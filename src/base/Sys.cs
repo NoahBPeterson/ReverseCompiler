@@ -109,17 +109,19 @@ public static class Pool {
     /// <summary>the functions a worker can be asked for, by name; argument and result have to go through JSON</summary>
     public static readonly Dictionary<string, Func<Val, object?>> jobs = [];
     /// <summary>[job(x) for x in items] on n processes, in the order of the items; an error in a job is raised at its place.  job: "module.function", a static method with one Val parameter; argument and
-    /// result go through JSON (a tuple becomes a list: read it with v[0], v[1] ..)</summary>
-    public static IEnumerable<Val> map(string job, IEnumerable<object?> items, long n) {
+    /// result go through JSON (a tuple becomes a list: read it with v[0], v[1] ..).  With a limit in seconds an item that takes longer, or that ends its worker, gives [item, "no result: .."] and a new worker goes on</summary>
+    public static IEnumerable<Val> map(string job, IEnumerable<object?> items, long n, double limit = 0) {
         var X = items.ToArray(); n = Math.Max(1, Math.Min(n, X.Length)); if (X.Length == 0) yield break;
         var R = new Val[X.Length]; var ok = new ManualResetEventSlim[X.Length]; for (int i = 0; i < ok.Length; i++) ok[i] = new(false);
         var bad = new string?[X.Length]; int next = -1; bool stop = false; var P = new List<Process>();
         for (int w = 0; w < n; w++) {
             var si = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, StandardOutputEncoding = new UTF8Encoding(false), StandardInputEncoding = new UTF8Encoding(false) };
             si.ArgumentList.Add("worker"); var p = Process.Start(si)!; P.Add(p);
+            void again() { try { p.Kill(true); } catch (InvalidOperationException) { } p = Process.Start(si)!; lock (P) P.Add(p); }
             new Thread(() => {
                 int i;
                 while (!stop && (i = Interlocked.Increment(ref next)) < X.Length) {
+                    bool late = false; using var watch = limit <= 0 ? null : new Timer(_ => { late = true; try { p.Kill(true); } catch (InvalidOperationException) { } }, null, (long)(limit * 1000), Timeout.Infinite);
                     try {
                         p.StandardInput.Write(Json.dumps(new Obj([("job", job), ("x", Val.Of(X[i]))])) + "\n"); p.StandardInput.Flush();
                         while (true) {
@@ -129,6 +131,7 @@ public static class Pool {
                             break;
                         }
                     }
+                    catch (IOException e) when (limit > 0 && !stop) { R[i] = Val.Of(new Tup(Val.Of(X[i]), "no result: " + (late ? F("more than %.0f s", limit) : e.Message))); again(); }
                     catch (Exception e) { bad[i] = e.Message; }
                     ok[i].Set();
                 }
@@ -136,7 +139,7 @@ public static class Pool {
             }) { IsBackground = true }.Start();
         }
         try { for (int i = 0; i < X.Length; i++) { ok[i].Wait(); if (bad[i] is string e) throw new RuntimeError(e); yield return R[i]; } }
-        finally { stop = true; foreach (var p in P) { if (!p.HasExited && !p.WaitForExit(stop && next < X.Length ? 0 : 2000)) try { p.Kill(true); } catch (InvalidOperationException) { } p.Dispose(); } }
+        finally { stop = true; Process[] all; lock (P) all = [.. P]; foreach (var p in all) { if (!p.HasExited && !p.WaitForExit(stop && next < X.Length ? 0 : 2000)) try { p.Kill(true); } catch (InvalidOperationException) { } p.Dispose(); } }
     }
     /// <summary>a job by its name: one put into `jobs`, or "module.function" of a static method with one Val parameter</summary>
     static Func<Val, object?> Job(string name) {

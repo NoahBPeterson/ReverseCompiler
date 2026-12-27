@@ -15,7 +15,7 @@ public static partial class extbuild {
     public static readonly string EXT = winpath.P(rcpath.ROOT, "local", "ext_src", "refs", "ext_pilot");
     public static readonly string EXT2 = winpath.P(rcpath.ROOT, "local", "ext_src", "refs", "ext_b2");
     /// <summary>ext_build/PROJECT/(flat source path).obj</summary>
-    public static readonly string BUILD = winpath.P(rcpath.ROOT, "local", "ext_build");
+    public static string BUILD => rcext.BUILD;
     public static readonly Set<string> BUNDLED = new(["glew", "nvparse", "nedmalloc", "tinyxml", "glui", "zlib", "zzip", "libpng", "png", "jpeg", "jpg",
         "freetype", "stb", "glut", "contrib", "test", "tests", "unittests", "demo", "demos", "samples", "sample",
         "examples", "tools", "android", "flashcc", "glx", "nacl", "osx", "ios", "emscripten", "winrt", "makesdna",

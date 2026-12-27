@@ -10,7 +10,7 @@
 ///      1 register      +0x24 symbol (virtual or physical register), +0x28 physical register once assigned
 ///      2, 3 symbol     +0x24 symbol
 ///      4 code address  +0x24 label / function
-///      5, 6 memory     +0x38 displacement, +0x1c bits 10..12 scale, +0x2c symbol, +0x30 base leaf, +0x34 index leaf
+///      5, 6 memory     +0x38 displacement, +0x1c bits 0..3 scale (logarithm), +0x2c symbol, +0x30 base leaf, +0x34 index leaf
 ///      7 integer       +0x28 (64 bit)
 ///      8 float         +0x24..
 ///      0xa symbol set, 0xb id
@@ -40,7 +40,7 @@ public static partial class rcil {
              1 register      +0x24 symbol (virtual or physical register), +0x28 physical register once assigned
              2, 3 symbol     +0x24 symbol
              4 code address  +0x24 label / function
-             5, 6 memory     +0x38 displacement, +0x1c bits 10..12 scale, +0x2c symbol, +0x30 base leaf, +0x34 index leaf
+             5, 6 memory     +0x38 displacement, +0x1c bits 0..3 scale (logarithm), +0x2c symbol, +0x30 base leaf, +0x34 index leaf
              7 integer       +0x28 (64 bit)
              8 float         +0x24..
              0xa symbol set, 0xb id
@@ -154,7 +154,7 @@ public static partial class rcil {
                 o.target = g(0x24);
             } else if (kind is 5 or 6) {
                 o.disp = b.I32(0x38);
-                o.scale = g(0x1c) >> 10 & 7;
+                o.scale = g(0x1c) & 0xf;
                 o.msym = g(0x2c);
                 o.@base = g(0x30);
                 o.index = g(0x34);

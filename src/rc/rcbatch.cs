@@ -129,15 +129,23 @@ public static partial class rcbatch {
     public const long LONG = 12000;                                                                                    // a line beyond this is a value copied into itself again and again
 
     // rcbatch.py:149
+    /// <summary>seconds spent inside cl.exe and its number of runs</summary>
+    public static readonly long PER = int64(System.Environment.GetEnvironmentVariable("RC_PER") ?? "150");                    // texts in one run of cl.exe
+    public static double inside; public static long runs;
+    /// <summary>seconds per part of the work (RC_SAY=1 prints them)</summary>
+    public static readonly System.Collections.Generic.SortedDictionary<string, double> spent = new();
+    public static T timed<T>(string what, Func<T> f) { long t = System.Diagnostics.Stopwatch.GetTimestamp(); try { return f(); } finally { spent[what] = spent.GetValueOrDefault(what) + System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalSeconds; } }
+
     public static (long, string, Bytes?) compile_file(string text, Lst<string> flags, long n = 1) {
         var (d, env) = rccl.bin_dir(null, null);
         using var T = new rccl.Temp("rcbatch-");
         string t = T.path;
         save(t + @"\c.cpp", text, crlf: false);
+        if (System.Environment.GetEnvironmentVariable("RC_CPP") is { } dir) save($"{dir}/b{runs}.cpp", text, crlf: false);
         Lst<string> args = [d + @"\cl.exe", "/nologo", "/c", "/w", .. flags.Where(f => f != "/w"), .. rccl.INC.Select(i => "/I" + i), "/Fo" + t + @"\c.obj", t + @"\c.cpp"];
-        long rc; Bytes raw;
+        long rc; Bytes raw; double t0 = time(); runs++;
         try {
-            (rc, raw) = rccl.call(args, env, t, 15 + fdiv(n, 2) + fdiv(text.Length, 50000));
+            (rc, raw) = rccl.call(args, env, t, 15 + fdiv(n, 2) + fdiv(text.Length, 50000)); inside += time() - t0;
         } catch (TimeoutExpired) {
             return (-9, "timeout", null);
         }
@@ -145,6 +153,7 @@ public static partial class rcbatch {
         return (rc, raw.Utf8(), File.Exists(o) && rc == 0 ? readBytes(o) : null);
     }
 
+    static readonly Rx SYNTAX = re.compile(@"^C(2143|2146|2059|2061|2062|2447|2449|2181|1075|1004|1003)");
     static readonly Rx FN = re.compile(@"\?(?:\?[01])?rt_fn@(?:[TQ]_@)?N(\d+)_@@");
     static readonly Rx MEMBER = re.compile(@"\?FUN_[0-9a-f]+@rt_fn@N(\d+)_@@[GOW]");
 
@@ -177,9 +186,9 @@ public static partial class rcbatch {
                 line += s.CountOf("\n") + 1;
                 buf.Add(s);
             }
-            var (rc, msg, obj) = compile_file(string.Join("\n", buf) + "\n", flags, todo.Count);
+            var (rc, msg, obj) = timed("cl", () => compile_file(string.Join("\n", buf) + "\n", flags, todo.Count));
             if (obj is not null) {
-                var o = new rccoff.Obj(obj);
+                var o = timed("obj", () => new rccoff.Obj(obj));
                 Dict<Val, string> nm = new();
                 foreach (var s in o.syms.Values) {
                     var m = FN.match(s.name);
@@ -211,7 +220,12 @@ public static partial class rcbatch {
                 todo = todo.Cut(h);
                 continue;
             }
-            foreach (var (n, e) in bad.Items) res[todo[n].Item1] = new rccmp.Res { ok = false, err = e };
+            long first = min(bad.Keys);
+            if (bad.Count > 1 && SYNTAX.Has(bad[first])) {                                                             // a broken line spoils the texts behind it: those are asked again
+                var rest = new Lst<(Val, string, long, long)>(bad.Keys.Where(n => n != first).Select(n => todo[n])); res[todo[first].Item1] = new rccmp.Res { ok = false, err = bad[first] };
+                @out.Extend(objects(rest, flags, res));
+            }
+            else foreach (var (n, e) in bad.Items) res[todo[n].Item1] = new rccmp.Res { ok = false, err = e };
             todo = new(enumerate(todo).Where(q => !bad.Has(q.i)).Select(q => q.x));
         }
         return @out;
@@ -221,11 +235,11 @@ public static partial class rcbatch {
     /// parent's tables</summary>
     // rcbatch.py:224
     public static rccmp.Res judge(rccoff.Obj o, string name, long va, long size) {
-        var G = game(va, size);
+        var G = timed("game", () => game(va, size));
         var par = rceh.parent(va);
         if (par is null) {
-            var O = code(o, name, va);
-            var r = rccmp.compare(G, O!, o);
+            var O = timed("code", () => code(o, name, va));
+            var r = timed("compare", () => rccmp.compare(G, O!, o));
             (r.ok, r.O, r.G) = (true, O, G);
             return r;
         }
@@ -246,9 +260,10 @@ public static partial class rcbatch {
 
     /// <summary>items = [(key, text, va, size)] -> {key: result}</summary>
     // rcbatch.py:252
-    public static Dict<Val, rccmp.Res> run(Lst<(Val, string, long, long)> items, Lst<string> flags, long per = 60) {
+    public static Dict<Val, rccmp.Res> run(Lst<(Val, string, long, long)> items, Lst<string> flags, long per = 0) {
+        if (per == 0) per = PER;
         Dict<Val, rccmp.Res> res = new(items.Where(it => grown(it.Item2)).Select(it => (it.Item1, new rccmp.Res { ok = false, err = "text grown" })));
-        items = new(items.Where(it => !res.Has(it.Item1)).Select(it => (it.Item1, rcobj.raised(it.Item2, it.Item3), it.Item3, it.Item4)));
+        items = new(items.Where(it => !res.Has(it.Item1)).Select(it => (it.Item1, timed("raised", () => rcobj.raised(it.Item2, it.Item3)), it.Item3, it.Item4)));
         foreach (var i in range(0, items.Count, per)) {
             var part = items.Cut(i, i + per);
             Dict<Val, (Val, string, long, long)> by = new(part.Select(it => (it.Item1, it)));

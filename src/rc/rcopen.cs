@@ -48,7 +48,7 @@ public static partial class rcopen {
     }
 
     static readonly Rx START = re.compile(@"\brt_fn\("), SCOPE = re.compile(@"^\s*\{((?: [\w ]+\*?[ \w]*(?:\[\d+\])?;)+)\s*$"),
-        LOCAL = re.compile(@"^(?!return\b|goto\b)[A-Za-z_][\w ]*\*? ?v\d+(\[\d+\])?;$");
+        LOCAL = re.compile(@"^(?:__declspec\(align\(\d+\)\) )*(?!return\b|goto\b)[A-Za-z_][\w ]*\*? ?v\d+(\[\d+\])?;$");
 
     /// <summary>the text without inner scopes: their variables are declared at the top</summary>
     // rcopen.py:61

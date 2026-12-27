@@ -1706,10 +1706,35 @@ public static partial class rcalt {
         return o;
     };
 
+    const string PLAIN = "extern \"C\" ", QUIET = "extern \"C\" __declspec(noalias) ";
+    static readonly Rx PROTO = re.compile(@"^extern ""C"" (?:__declspec\(noalias\) )?[^=;]*?\b(\w+)\(.*\);$");
+    /// <summary>functions of the text that are called by name and could be declared `__declspec(noalias)`</summary>
+    public static Lst<string> callees(Src s) {
+        string B = " ; ".Join(s.body);
+        return new(s.head.SelectMany(h => h.Split('\n')).Select(h => PROTO.match(h)).Where(m => m is not null && !m[0]!.Contains("noreturn")).Select(m => m!.g(1)).Where(f => B.Contains(f + "(")).Distinct());
+    }
+    /// <summary>callee f as one that touches only what its arguments point at, or an ordinary one again (null: all of them).  ItfBuildCallInterf 100d0d40
+    /// asks the callee's summary when its body stood in front in the same file, and `__declspec(noalias)` (FE+0x20 bit 0x8000000) for every other one:
+    /// then the address of a local handed over does not escape, and globals and other memory keep their values over the call</summary>
+    public static Alt vowed(string? f) => own => {
+        var F = f is null ? callees(own) : [f]; bool turned = false;
+        string one(string h) {
+            var m = PROTO.match(h); if (m is null || !F.Contains(m.g(1))) return h; bool had = h.StartsWith(QUIET, StringComparison.Ordinal);
+            if (f is null && had) return h; turned = true;
+            return had ? PLAIN + h[QUIET.Length..] : QUIET + h[PLAIN.Length..];
+        }
+        var o = own.copy(); o.head = new(o.head.Select(x => string.Join("\n", x.Split('\n').Select(one))));
+        return turned ? o : null;
+    };
+
     /// <summary>[(kind, name, function)]</summary>
     // rcalt.py:1792
     public static Lst<(string, string, Alt)> alternatives(Src s) {
         var M = new Lst<(string, string, Alt)>(frees(s).Select(v => ("free", "free " + v, unaliased(v))));
+        if (Environment.GetEnvironmentVariable("RCALT_vow") != "0" && callees(s) is { Count: > 0 } Q) {
+            M.Extend(Q.Select(f => ("free", "quiet " + f, vowed(f))));
+            if (Q.Count > 1) M.Add(("free", "quiet callees", vowed(null)));
+        }
         var t = tree(s);
         long n = 0;
         foreach (var (k, (L, i, up)) in places_of(t).ToLst()) {

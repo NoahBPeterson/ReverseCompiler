@@ -314,7 +314,7 @@ public static partial class rcprint {
     // rcprint.py:240
     public static Lst<string> worddiff(string a, string b, params long[] skip) {
         static bool p(long x) => 0x10000 < x && x < 0xf0000000;
-        return new(enumerate(zip(words(a), words(b))).Where(q => q.x.a != q.x.b && !skip.Contains(q.i * 4) && !(p(q.x.a) && p(q.x.b))).Select(q => F("+%x %x|%x", q.i * 4, q.x.a, q.x.b)));
+        return new(enumerate(zip(words(a), words(b))).Where(q => q.x.a != q.x.b && !skip.Contains(q.i * 4) && !(!(q.i == 3 && (q.x.a & 0xff) == (q.x.b & 0xff) && (q.x.a & 0xff) is > 0 and < 0x1b) && p(q.x.a) && p(q.x.b))).Select(q => F("+%x %x|%x", q.i * 4, q.x.a, q.x.b)));
     }
 
     /// <summary>everything that differs between two lists beyond the statement texts: Counter of descriptions</summary>
@@ -458,7 +458,7 @@ public static partial class rcprint {
         var (run, t0) = (strftime("%m-%d %H:%M:%S"), time());
         using (var h = writer(HIST, more: true))
             foreach (var nm in names)
-                foreach (var v in Pool.map("rcprint.one", sample(nm).Cut(null, n), 2))
+                foreach (var v in Pool.map("rcprint.one", sample(nm).Cut(null, n), scripts.game.procs))
                     if (v.As<Obj>() is { } r) {
                         save($"{RT}/{r.Str("addr")}.json", Json.dumps(r));
                         h.WriteLine(Json.dumps(new Obj([("run", run), ("s", nm), ("a", r["addr"]), ("r", "".Join(new[] { "stm", "ops", "al", "code", "cfg" }.Select(k => on(r.Get(k)) ? k.Cut(0, 1) : "-")))])));

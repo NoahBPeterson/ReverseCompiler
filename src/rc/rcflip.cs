@@ -138,7 +138,7 @@ public static partial class rcflip {
             string? dsrc = null; Lst<string>? dfl = null;
             try {
                 (dsrc, dfl) = rcwhy.draft_of(this.addr);
-            } catch (Exception e) when (e is not SystemExit) { }
+            } catch (Exception e) when (e is not SystemExit || on(src)) { dfl = rcbase.flags_for(this.addr); }
             this.src = (on(src) ? src : dsrc)!;
             this.flags = new((on(flags) ? flags : dfl) ?? throw new TypeError("'NoneType' object is not iterable"));
             if (fn is null)

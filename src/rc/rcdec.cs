@@ -173,6 +173,7 @@ public static partial class rcdec {
             xlefts = 0;
             flip = new((opt.Get("flip").Obj as IEnumerable<Val> ?? []).Select(f => ((string)f[0], f[1])));
             fn = new Fn(va, (long)size!);
+            if (opt.Has("unr")) fn.unroll(opt.Get("unr") != "0");
             Dict<long, long> osz = new();
             Set<long> novol = [];
             Set<long> fglob = [];

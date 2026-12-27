@@ -797,8 +797,8 @@ public static partial class rclow {
         // rclow.py:6880
         public void exits() {
             scan();
-            ends_own = [];
-            if (opts.Get("exb") != "0" && opts.Get("exit") != "keep") jumpback();
+            ends_own = new(own_ends);
+            if (opts.Get("exb") != "0" && opts.Get("exit") != "keep") jumpback(false);
             var R = order.SelectMany(i => B[i].S).Where(s => s.kind == "ret" && s.e is not null).ToLst();
             nret = R.Count;
             Counter<string> t = new(R.Where(s => PLAIN.Contains(s.e!.op)).Select(s => show(s, new())));
@@ -943,35 +943,51 @@ public static partial class rclow {
         /// would stand behind all its ways.  So the way had a return of its own, a whole block that FgDoCommonTailMerge
         /// 100b4e10 joined with the earlier copy.  Not when a loop leads there: its way out is laid out behind the loop</summary>
         // rclow.py:7017
-        public void jumpback() {
+        public void jumpback(bool more) {
             var LP = loops(order.ToDict(i => i, i => goes(i))).Item1;
-            foreach (long e in order.Where(i => B[i].S.Count == 1 && B[i].S[0].kind == "ret").ToLst()) {
-                var r = B[e].S[0];
+            foreach (long e in order.Where(i => B[i].S.Count > 0 && B[i].S[-1].kind == "ret" && (more ? B[i].S.Count > 1 && B[i].S.Cut(null, -1).All(t => t.kind is "store" or "def" or "call" && t.alt.IsNone) : B[i].S.Count == 1)).ToLst()) {
+                var r = B[e].S[-1];
                 if (r.e is not null && r.e.op != "r" && !PLAIN.Contains(r.e.op) || any(B[e].pred, p => any(LP.Values, L => L.Has(p)))) continue;
                 foreach (long p in list(B[e].pred)) {
                     var P = B[p];
                     var b = P.S.Count > 0 ? P.S[-1] : null;
                     if (b is null || b.kind != "br" || b.x != e || P.next == e || b.k <= r.k || B[e].pred.Count < 2) continue;
                     var q = new Blk(max(B.Keys) + 1);
-                    (q.S, q.pred, q.term) = ([new St("ret", default, r.e?.copy(), r.k)], [p], "ret");
+                    (q.S, q.pred, q.term) = ([.. twin(e), new St("ret", default, r.e?.copy(), r.k)], [p], "ret"); if (q.S.Count > 1) { again_ends += 1; own_ends.Add(q.id); own_ends.Add(e); }
                     B[q.id] = q;
                     b.x = q.id;
                     P.succ = new(P.succ.Select(x => x == e ? q.id : x));
                     B[e].pred.Remove(p);
                     order.Insert(order.Index(p) + 1, q.id);
-                    ends_own.Add(q.id);
+                    if (!more) ends_own.Add(q.id);
+                    if (more && b.e is { op: "cmp" } c && c.a[0]!.T.c != 5 && P.next is long on) (c.x, b.x, P.next) = (INV[c.i], on, q.id);       // `if (C) { ending }`: the ending is the arm, the jump leads around it
                 }
             }
             scan();
         }
 
+        /// <summary>endings with statements that jumpback() wrote a second time</summary>
+        public long again_ends;
+        /// <summary>these endings and their copies: whole blocks that FgDoCommonTailMerge 100b4e10 joined, so no other way shares them in the source</summary>
+        public Set<long> own_ends = [];
+        /// <summary>the statements of block e in front of its return, for a second copy; a value that lives only in the block gets a variable of its own there</summary>
+        Lst<St> twin(long e) {
+            var S = B[e].S.Cut(null, -1); var name = new Dict<long, long>(); var Z = new Lst<St>();
+            bool own(long w) => order.All(i => i == e || !B[i].S.Any(t => t.kind == "def" && t.dw == w || t.nodes().Any(n => n.op == "r" && n.i == w)));
+            foreach (var t in S) if (t.kind is "def" or "call" && t.d.IsInt && own(t.dw) && !name.Has(t.dw)) { long w = @new((cls[t.dw], size[t.dw])); name[t.dw] = w; }
+            foreach (var t in S) {
+                var c = new St(t.kind, t.kind == "store" ? Val.Of(t.dn.copy()) : t.d.IsInt && name.Has(t.dw) ? (Val)name[t.dw] : t.d, t.e?.copy(), t.k, t.x);
+                foreach (var n in c.nodes()) if (n.op == "r" && name.Has(n.i)) n.x = name[n.i]; Z.Add(c);
+            }
+            return Z;
+        }
         /// <summary>is the block of return s nothing but the epilogue, right behind another return?  A jump to the next
         /// block is gone before FgCodeMotion 10048d90 copies epilogues, so such a copy held an instruction of its own then:
         /// the constant the test in front makes known (`xor eax, eax`, dropped by MscClean behind `test rax, rax`)</summary>
         // rclow.py:7041
         public bool bare(St s) {
             var b = B0[blk[s.k]];
-            if (b.start == 0 || !ins[b.start - 1].mn.EndsWith("ret")) return false;
+            if (b.start == 0 || !ins[b.start - 1].mn.EndsWith("ret") && !knownhere(b.start, b.end)) return false;
             foreach (long j in range(b.start, b.end)) {
                 var x = ins[j];
                 if (!(x.mn == "pop" || x.mn.EndsWith("ret") || x.mn is "add" or "lea" && x.ops[0].k == "r" && x.ops[0].reg == "rsp" ||
@@ -979,6 +995,19 @@ public static partial class rclow {
                         x.ops[1].@base is "rsp" or "r11" or "rbp" or "rax")) return false;
             }
             return true;
+        }
+
+        /// <summary>exj: do the instructions a..b-1 lie between `cmp rax, C; jne L` and L?  FgFixInvertedBranches 100b4140 (called by FgCodeMotion) turns
+        /// `jne L; jmp exit; L:` into `je exit`, so something stood in front of the jump then.  MscClean 1013fa90 drops there only what loads a value
+        /// the register is known to hold: behind `cmp r, C`, `test r, r` or arithmetic with r as result, followed by `jne`, r is C (0) on the way that
+        /// falls through (MdmGetLoadedImmed 101410b0; every operand size, but the load goes only when it is not wider than what was compared: MdmRemoveOrModifyDef 101414d0).  In rax
+        /// this was the value of a return statement.  A label empties what MscClean knows, and it is no jump that stands behind the branch then: no other way may lead to a (probe ex1)</summary>
+        public bool knownhere(long a, long b) {
+            if (opts.Get("exj") == "0" || a < 2 || ins[a - 1].mn != "jne" || ins[a - 1].ops[0].k != "i" || fn.blocks.FirstOrDefault(q => q.start == a) is { pred.Count: > 1 }) return false;
+            while (b < ins.Count && ins[b].mn == "nop") b += 1;
+            var x = ins[a - 2];
+            if (b >= ins.Count || ins[a - 1].ops[0].val != ins[b].addr || x.ops.Count == 0 || x.ops[0].k != "r" || x.ops[0].reg != "rax" || x.ops[0].hi) return false;
+            return x.mn == "cmp" ? x.ops[1].k == "i" : x.mn == "test" ? x.ops[1].k == "r" && x.ops[1].reg == "rax" : x.mn is "add" or "sub" or "and" or "or" or "xor" or "dec" or "inc";
         }
 
         /// <summary>(index, register) of the instruction `mov rax, X` in front of return s that hands the value over, (None, None)</summary>
@@ -1132,8 +1161,34 @@ public static partial class rclow {
             return true;
         }
 
-        /// <summary>a local of at most 8 bytes gets the home cell of the first parameter that an instruction reads as a plain operand in
-        /// a block on every way (MdmFlagUnsafeForStackPackParams 10072750), not of one that is only dereferenced or handed on.
+        /// <summary>does an instruction made for this tree have variable w among its sources (MdmFlagUnsafeForStackPackParams 10072750: a source operand of kind 2 of any tuple but the argument tuples 0x50d and 0x524)?
+        /// The registers of a memory operand stand among the sources of its tuple as well (Tuple::AppendSrc 100bebc0, Tuple::AppendDst 100bfc70, both through AppendSrcMemRefRegs 10141aa0), so `*(T*)p` reads p, on either side of
+        /// an assignment; only what stands in the argument tuple itself does not count (arg): `f(p)`, `f(*(T*)p)`, a narrower `f((s4)p)`, the operands of an intrinsic.  An address with an offset or an index and a widening
+        /// conversion are operations of their own.  The callee of a call through a pointer is a source of the call.  The arms of `c ? A : B` count when they are leaves: then it is one operation, else there are ways round each of
+        /// them (RdrQuestionOp 10112720).  Option rdplain: "1" = `*(T*)p` counts nowhere, "0" = no memory access counts</summary>
+        bool reads(N t, long w, bool arg = false) {
+            string how = (string)opts.Get("rdplain", "");
+            if (how is "0" or "1") return readsold(t, w, how == "1");
+            bool any_(bool a) => any(t.a.Where(x => x is not null), x => reads(x!, w, a));
+            switch (t.op) {
+                case "r": return !arg && t.x == w;
+                case "call": return enumerate(t.a).Any(q => q.x is not null && reads(q.x, w, !(q.i == 0 && t.call.t is null)));
+                case "in": return any_(true);
+                case "bits" or "unbits": return any_(arg);
+                case "cv": return any_(arg && t.T.c != 5 && t.a[0]!.T.c != 5 && t.T.n <= t.a[0]!.T.n);
+                case "m": return any_((arg || t.T.any) && t.mem.d == 0 && t.a[1] is null && !Py.on(t.mem.va) && t.mem.so is null);
+                case "sel": return reads(t.a[0]!, w) || t.a.Cut(1).All(x => x!.op is "r" or "c" or "f" || x.op == "m" && x.a[0] is null && x.a[1] is null) && t.a.Cut(1).Any(x => reads(x!, w));
+                default: return any_(false);
+            }
+        }
+        bool readsold(N t, long w, bool memory, bool top = true) {
+            if (t.op == "r") return top && t.x == w;
+            if (t.op == "m" && memory && (t.mem.d != 0 || t.a[1] is not null) && t.a.Any(a => a is not null && a.op == "r" && a.x == w)) return true;
+            return any(t.a.Where(a => a is not null), a => readsold(a!, w, memory, t.op is not ("m" or "call")));
+        }
+        /// <summary>is a parameter a plain operand in a block on every way, so that its home cell is free for a local?</summary>
+        public bool plainly(long w) => any(use.Get(w, []), u => any(u.Item3.trees(), t => reads(t, w) && everyway(u.Item1)));
+        /// <summary>a local of at most 8 bytes gets the home cell of the first parameter that an instruction reads (reads) in a block on every way (MdmFlagUnsafeForStackPackParams 10072750), not of one that is only handed on.
         /// A local in the cell of such a parameter: the parameter was copied first, like the `this` of an expanded member</summary>
         // rclow.py:7183
         public void plain() {
@@ -1141,15 +1196,11 @@ public static partial class rclow {
             plains = 0;
             long first = order[0];
 
-            bool reads(N t, long w, bool top = true) {
-                if (t.op == "r") return top && t.x == w;
-                return any(t.a.Where(a => a is not null), a => reads(a!, w, t.op is not ("m" or "call")));
-            }
             foreach (var (i, w) in enumerate(pweb.Cut(null, 4))) {
                 long o = 8 + 8 * i;
                 var U = use.Get(w, []);
                 if (homed.Has(o) || saves.Has(o) || !slots.Has(o) && inobj(o) is null || dfn.Has(w) || U.Count == 0 ||
-                        any(U, u => any(u.Item3.trees(), t => reads(t, w) && everyway(u.Item1))) ||
+                        plainly(w) ||
                         any(order, j => goes(j).Contains(first))) continue;
                 long v = @new((cls[w], size[w]));
                 foreach (var u in U) u.Item4.x = v;
@@ -1157,6 +1208,173 @@ public static partial class rclow {
                 plains += 1;
             }
         }
+
+        /// <summary>sizes of the objects in home cells that follow from WHICH cell each one lies in (option hsize).  ColorStackElements 100e1b40 takes the locals by size, inside a size by reference count (AddStackElement
+        /// 10091770), and gives each the first home cell it fits into; the cells stand in the same order, those of small parameters first.  So of two objects in home cells the one in the earlier cell is smaller, or as large with
+        /// at least as many references, when the later one would have fitted there; and what lies in the cell of a wide parameter although that of a narrow one is free has more than 4 bytes.
+        /// Where the accesses leave the size open it is set so that this holds.  The homes stand in the same list as the objects, so among homes of one size the reference counts of the PARAMETERS come before their position
+        /// (AddStackElement 10091770); but every parameter that stays in a register has the count 1, and one with more references has them in its cell, is `homed` here and left out: (size, position) is the whole order</summary>
+        public void homesizes() {
+            hsz = new();
+            if (opts.Get("hsize") == "0") return;
+            var J = new Lst<long>((set(objs.Keys) | slots).Where(e => 8 <= e && e < 0x28 && e % 8 == 0 && !saves.Has(e) && !homed.Has(e)));
+            if (J.Count == 0) return;
+            var refs = new Dict<long, long>();
+            foreach (var (k, x) in enumerate(ins))
+                foreach (var o in x.ops)
+                    if (o.k == "m" && fr.Get(k) is not null && soff(o, k) is long at && 8 <= at && at < 0x28) refs[fdiv(at, 8) * 8] = refs.Get(fdiv(at, 8) * 8, 0) + 1;
+            long np = min(4, pweb.Count);
+            long width(long i) => i < np ? size.Get(pweb[i], 8) : 8;
+            var H = sorted(range(4), i => (width(i), i));
+            Dict<long, long> z = new(), lb = new(); Dict<long, bool> open = new();
+            foreach (var e in J) {
+                var inside = new Lst<long>(acc.Keys.Where(o => e <= o && o < e + 8));
+                long ext = inside.Count > 0 ? max(inside.Select(o => o + max(acc[o]) - e)) : 1;
+                bool one = !inside.Any(o => o > e);
+                z[e] = said.Get(e, 0) is long k and not 0 ? k : slots.Has(e) ? ext : one && inside.Count == 0 ? narrow(e) ? min(4, objs[e]) : objs[e] : one ? ext : objs[e];
+                lb[e] = ext;
+                open[e] = !slots.Has(e) && !said.Has(e);
+            }
+            foreach (long _ in range(4)) {
+                bool ch = false;
+                foreach (var (a, i) in enumerate(H)) {
+                    long X = 8 + 8 * i;
+                    foreach (var j in H.Cut(a + 1)) {
+                        long Y = 8 + 8 * j;
+                        if (!z.Has(Y) || z[Y] > (fdiv(width(i) + 3, 4) * 4)) continue;
+                        if (!z.Has(X)) {                      // a free cell the later one would have fitted into
+                            if (width(i) > 4 || i >= np || saves.Has(X) || homed.Has(X) || !plainly(pweb[i]) || !open[Y] || width(j) < 8) continue;
+                            z[Y] = 8;
+                            ch = true;
+                            continue;
+                        }
+                        long n = refs.Get(X, 0), m = refs.Get(Y, 0);
+                        if (z[X] < z[Y] || z[X] == z[Y] && n >= m) continue;
+                        long to = n >= m ? z[Y] : z[Y] > 4 ? 4 : 1;
+                        if (open[X] && lb[X] <= to && to < z[X]) (z[X], ch) = (to, true);
+                        else if (open[Y] && z[Y] <= 4 && width(j) == 8 && (z[X] < 8 || n >= m)) (z[Y], ch) = (8, true);
+                    }
+                }
+                if (!ch) break;
+            }
+            foreach (var e in J)
+                if (open[e] && z[e] != (said.Get(e, 0) is long k and not 0 ? k : acc.Keys.Any(o => e < o && o < e + 8) ? objs[e] : acc.Has(e) ? lb[e] : narrow(e) ? min(4, objs[e]) : objs[e])) hsz[e] = z[e];
+        }
+        /// <summary>`p != &obj` where obj lies in a home cell (option cmpa).  DetectCantPack 10185320 (first setup phase, before any copy is propagated) marks every frame object whose address is an operand of a compare: it shares
+        /// its cell with nobody, and a home cell belongs to its parameter already (a made-up one too).  So the address went through a variable: the reference parameter of an expanded `operator=` with its self test</summary>
+        public void selftest() {
+            cmpas = 0;
+            if (opts.Get("cmpa") == "0") return;
+            foreach (long i in order)
+                foreach (var s in B[i].S.ToLst())
+                    foreach (var n in s.nodes().ToLst())
+                        if (n.op == "cmp")
+                            foreach (long j in range(n.a.Count))
+                                if (n.a[j] is { op: "sa" } a && atobj(a.i) is long e && 8 <= e && e < 0x28 && !homed.Has(e)) {
+                                    long v = @new(new(1, 8));
+                                    ptr.Add(v);
+                                    B[i].S.Insert(B[i].S.Index(s), new St("def", v, a, s.k));
+                                    n.a[j] = new N("r", null, new(1, 8), v);
+                                    cmpas += 1;
+                                }
+            if (cmpas != 0) scan();
+        }
+        /// <summary>how many compares selftest has changed</summary>
+        public long cmpas;
+        /// <summary>the alignment a frame object has by its size or by its place (algn)</summary>
+        long aligned(long e) => algn.TryGet(e, out long a) ? a : rcil2c.Printer.bysize(objs.Get(e, 0));
+        /// <summary>constants the game stores one by one although they fill 16 bytes of an object aligned to 16 (option vecu).  RdrConstantVectorInitToIntrin 1004f200, asked by dop2_PreLowerGlobalOpts
+        /// 1004ef00 for each assignment behind GlobalOptimize, joins constant stores that follow one another, from a multiple of 16 of the object upwards without a gap, all of ONE type: signed integers
+        /// (pointers too) or floats.  So constants kept apart were of an unsigned type, lay in an object of less alignment, or had another tuple between them that is gone now (a mark "object dead here" 0x577, a store
+        /// removed later): the bytes do not say which, and all three leave the same code.  Written as the first for integers and as the second for floats</summary>
+        public void vinit() {
+            vinits = 0;
+            if (opts.Get("vecu") == "0") return;
+            bool one(St s, out long e, out long o, out Ty T) {
+                (e, o, T) = (0, 0, default);
+                if (s.kind != "store" || s.dn is not { op: "m" } m || m.mem.so is not long so || m.a[0] is not null || m.a[1] is not null || s.e is not { op: "c" or "f" } || s.x == "vol") return false;
+                if (s.k < 0 || s.k >= ins.Count || ins[s.k].mn is not ("mov" or "movss" or "movsd") || atobj(so) is not long b || b >= 0 || aligned(b) < 16) return false;
+                (e, o, T) = (b, so, m.T.c != 0 ? m.T : new Ty(s.e.op == "f" ? 5 : 1, m.T.n));
+                return T.c is 1 or 5;
+            }
+            foreach (long i in order) {
+                var S = B[i].S;
+                for (int k = 0; k < S.Count; k++) {
+                    if (!one(S[k], out long e, out long o, out Ty T) || mod(o - e, 16) != 0) continue;
+                    long z = o; int j = k;
+                    while (z < o + 16 && j < S.Count && one(S[j], out long e2, out long o2, out Ty T2) && e2 == e && o2 == z && T2 == T) { z += T.n; j++; }
+                    if (z != o + 16) continue;
+                    vinits += 1;
+                    if (T.c == 5) algn[e] = 8;
+                    else foreach (var s in S.Cut(k, j)) s.d = Val.Of(new N("m", s.dn.a, new Ty(2, T.n), s.dn.x));
+                }
+            }
+        }
+        /// <summary>the moves into and out of the own structs of byv as copies of a struct: load and store are one statement, at the load for a copy into the struct, at the store for one out of it</summary>
+        public void bycopy() {
+            if (byv.Count == 0) return;
+            bool own(N? n) => n is { op: "m" } && n.T.n == 16 && n.a[0] is null && n.a[1] is null && n.mem.so is long so && byv.Has(so);
+            N mb(N n) => new("m", n.a, new Ty(6, 16), n.x) { d = n.d };
+            scan();
+            foreach (long i in order) {
+                var S = B[i].S;
+                foreach (var s in S.ToLst()) {
+                    if (s.kind != "store" || s.dn.op != "m" || s.dn.T.n != 16) continue;
+                    if (s.e is { op: "m" } && s.e.T.n == 16 && (own(s.dn) || own(s.e))) { (s.d, s.e) = (Val.Of(mb(s.dn)), mb(s.e)); continue; }
+                    if (s.e is not { op: "r" } r || dfn.Get(r.i, []) is not { Count: 1 } D || use.Get(r.i, []).Count != 1 || D[0].Item1 != i || D[0].Item3.e is not { op: "m" } src || src.T.n != 16) continue;
+                    if (own(s.dn)) { D[0].Item3.kind = "store"; D[0].Item3.d = Val.Of(mb(s.dn)); D[0].Item3.e = mb(src); S.Remove(s); }
+                    else if (own(src)) { s.d = Val.Of(mb(s.dn)); s.e = mb(src); S.Remove(D[0].Item3); }
+                }
+            }
+            scan();
+        }
+        /// <summary>a load through a parameter that stands BEHIND the store of this parameter into an own object whose address is handed on: the source reads the member (option mread).  ComputeReachesAndAliases
+        /// 101ca080: a parameter never points into the function's own objects, so nothing keeps such a load behind the store and the scheduler takes it first; a pointer loaded from memory may point
+        /// to every own object whose address leaves the function anywhere, also later, so the load through the member waits for the store.  The register is used all the same, the member's value is known.
+        /// No proof (the scheduler may leave a load behind a store for its own reasons), but never a contradiction: the member only adds the order "behind the store" the bytes show</summary>
+        public void backread() {
+            mreads = 0;
+            if (opts.Get("mread") == "0") return;
+            Set<long> let = new();
+            foreach (long i in order)
+                foreach (var s in B[i].S)
+                    foreach (var n in s.nodes())
+                        if (n.op == "sa" && atobj(n.i) is long e) let.Add(e);
+            if (let.Count == 0) return;
+            foreach (long i in order) {
+                var S = B[i].S;
+                foreach (var (p, s) in enumerate(S.ToLst())) {
+                    if (s.kind != "store" || s.dn is not { op: "m" } m || m.a[0] is not null || m.a[1] is not null || m.T.n != 8 || m.mem.so is not long so || s.e is not { op: "r" } r) continue;
+                    if (!pweb.Contains(r.i) || dfn.Has(r.i) || atobj(so) is not long e || !let.Has(e) || s.k < 0 || s.k >= ins.Count) continue;
+                    var x = ins[s.k];
+                    if (x.mn != "mov" || x.ops[0].k != "m" || x.ops[1].k != "r" || soff(x.ops[0], s.k) != so) continue;
+                    string reg = x.ops[1].reg!;
+                    bool through(int k) => ins[k].ops.Any(o => o.k == "m" && o.@base == reg);
+                    bool ahead = false;
+                    for (int k = (int)s.k - 1; k >= 0 && !ins[k].mn.StartsWith('j') && ins[k].mn != "call" && !ahead; k--) ahead = through(k);
+                    if (ahead) continue;                                          // a load the scheduler did take first
+                    Set<long> D = new();
+                    for (int k = (int)s.k + 1; k < ins.Count && !ins[k].mn.StartsWith('j') && ins[k].mn is not ("call" or "ret"); k++) {
+                        foreach (var (j, o) in enumerate(ins[k].ops))                 // loads only: a store behind a store stands there without a reason
+                            if (o.k == "m" && o.@base == reg && o.index is null && (j > 0 || ins[k].mn is "cmp" or "test")) D.Add(o.disp);
+                        if (written(ins[k]).Contains(reg)) break;
+                        if (ins[k].ops.Count > 0 && ins[k].ops[0].k == "m" && ins[k].mn is not ("cmp" or "test") && soff(ins[k].ops[0], k) is null) break;   // behind a store the parameter may reach a load waits anyway
+                    }
+                    foreach (var t in S.Cut(p + 1)) {
+                        foreach (var n in t.nodes().ToLst())
+                            if (n.op == "m" && !(t.kind == "store" && ReferenceEquals(n, t.dn)) && n.a[0] is { op: "r" } b && b.i == r.i && n.a[1] is null && D.Has(n.mem.d)) { n.a[0] = new N("m", m.a, new Ty(1, 8), m.x); mreads += 1; }
+                        if (t.nodes().Any(n => n.op == "call") || t.kind == "store" && t.dn.op == "m" && t.dn.mem.so == so) break;
+                    }
+                }
+            }
+            if (mreads != 0) scan();
+        }
+        /// <summary>how many loads backread has turned</summary>
+        public long mreads;
+        /// <summary>how many runs of constants vinit has found</summary>
+        public long vinits;
+        /// <summary>frame offset -> size, set by homesizes</summary>
+        public Dict<long, long> hsz = new();
 
         /// <summary>was there a way out of the function in front of everything that was folded away later?  A local of at most 8 bytes gets the
         /// home cell of the first parameter an instruction reads as a plain operand in a block on every way (MdmFlagUnsafeForStackPackParams
@@ -1170,16 +1388,12 @@ public static partial class rclow {
             if (opts.Get("fold0") == "0" || n > 3 || fn.eh is not null || !O.Has(8 + 8 * n) || homed.Has(8 + 8 * n) || saves.Has(8 + 8 * n)) return 0;
             scan();
 
-            bool reads(N t, long w, bool top = true) {
-                if (t.op == "r") return top && t.x == w;
-                return any(t.a.Where(a => a is not null), a => reads(a!, w, t.op is not ("m" or "call")));
-            }
             foreach (var (i, w) in enumerate(pweb.Cut(null, n))) {
                 if (O.Has(8 + 8 * i) && !saves.Has(8 + 8 * i) || homed.Has(8 + 8 * i)) return 0;            // another object has the home
                 if (!saves.Has(8 + 8 * i) && any(saves, o => 8 + 8 * i < o && o < 0x28))
                     return 0;                                 // so has a cell the register saves pass over (MdmUsesOneParamHomeLocation
                                                               // 1008fc00): a result that is stored and never read lies there
-                if (any(use.Get(w, []), u => any(u.Item3.trees(), t => reads(t, w) && everyway(u.Item1)))) return i + 1;
+                if (plainly(w)) return i + 1;
             }
             return 0;
         }
@@ -1290,6 +1504,8 @@ public static partial class rclow {
         public Dict<Val, long> osym;
         /// <summary>web -> symbol</summary>
         public Dict<long, long> wsym;
+        /// <summary>web of a parameter that is a struct by value -> its home cell</summary>
+        public Dict<long, long> bysym = new();
 
         // rclow.py:7320
         public Rows(Lift L) {
@@ -1302,10 +1518,12 @@ public static partial class rclow {
             nid = 0;
             long kind = L.opts.Get("vars") == "cse" ? 3 : 4;
             formals = [];
-            foreach (long w in L.pweb) {
-                long s = sym((L.cls[w], L.size[w]), 5, ptr: L.ptr.Has(w));
+            foreach (var (i, w) in enumerate(L.pweb)) {
+                bool by = L.byst.TryGet(i, out long bn);      // a struct by value: its own type, the uses are members
+                long s = by ? sym(new(6, bn), 5) : sym((L.cls[w], L.size[w]), 5, ptr: L.ptr.Has(w));
                 wsym[w] = s;
-                formals.Add(new rcil.Leaf { sym = s, k = 2, size = L.size[w], cls = L.cls[w] });
+                if (by) bysym[w] = 8 + 8 * i;
+                formals.Add(new rcil.Leaf { sym = s, k = 2, size = by ? bn : L.size[w], cls = by ? 6 : L.cls[w] });
             }
             vkind = kind;
             row(0x592, kind: 0x17, fl: 0);
@@ -1355,11 +1573,12 @@ public static partial class rclow {
             labels[row(0x594, kind: 0x1a, fl: 0).p!.Value] = ex;
             row(0x593, kind: 0x18, fl: 0);
             F = new rcil.Fun {
-                name = Fmt.F("FUN_%x", L.va), rows = rows, syms = syms, formals = formals, labels = labels, scopes = [], cfg = [], tls = sorted(tls), low = 1,
-                frame = dict(osym.Items.Where(e => !e.k.IsTup).Select(e => (e.v, (long)e.k)))
+                name = Fmt.F("FUN_%x", L.va), rows = rows, syms = syms, formals = formals, labels = labels, scopes = L.spans.Where(e => osym.Has(e)).Select(e => new rcil.Scope { syms = [osym[e]] }).ToLst(), cfg = [], tls = sorted(tls), low = 1,
+                frame = dict(osym.Items.Where(e => !e.k.IsTup).Select(e => (e.v, L.lies.Get((long)e.k, (long)e.k))))
             };
             Set<Val> A = new(L.args.Values.SelectMany(V => V).Where(t => t.Item1.IsTup).Select(t => t.Item1[1]));
             if (any(L.flagged, k => !L.taken.Has(k) && !A.Has(L.soff(L.ins[k].ops[0], k)))) F.result = 1;    // an object returned by value (rcobj)
+            if (L.byref.Count > 0) F.byref = new(L.byref.Where(w => wsym.Has(w)).Select(w => wsym[w]));
         }
 
         // rclow.py:7385
@@ -1502,17 +1721,26 @@ public static partial class rclow {
                 if (!osym.Has(e)) {
                     long num = L.objs[e];
                     var a = L.acc.Get(e, []);
-                    if (e >= 8 && !any(L.acc.Keys, o => e < o && o < e + 8)) {
+                    if (e is >= 8 and < Lift.APART && !any(L.acc.Keys, o => e < o && o < e + 8)) {
                         num = L.said.Get(e, 0) is long k and not 0 ? k : a.Count > 0 ? max(a) : L.objs[e];
+                        if (num > 4 && a.Count == 0 && !L.said.Has(e) && L.narrow(e)) num = 4;
                         a = [num];
+                    }
+                    if (L.hsz.TryGet(e, out long hz)) {
+                        num = hz;
+                        a = L.acc.Get(e, [num]);
                     }
                     bool one = num is 1 or 2 or 4 or 8 && a == [num];
                     osym[e] = sym(new(one ? reals().Has(e) ? 5 : 1 : 6, num), 4);
+                    if (L.algn.TryGet(e, out long al)) {        // the record says it as the compiler's own: +0x30 = log2 + 1
+                        string h = syms[osym[e]].hex!;
+                        syms[osym[e]] = syms[osym[e]] with { hex = h.Cut(0, 0x60) + F("%02x", System.Numerics.BitOperations.Log2((ulong)al) + 1) + h.Cut(0x62) };
+                    }
                 }
                 b = osym[e];
             }
             var d = syms[b];
-            if (off == e && (t.n == 0 || t.n == d.tsize)) return b;
+            if (off == e && (t.n == 0 || t.n == d.tsize) && !(t.n != 0 && t.c != 6 && bysym.Count > 0 && bysym.Items.Any(q => q.v == e && wsym[q.k] == b))) return b;
             Tup key = new(e, off, new Tup(t.c, t.n));
             if (!osym.Has(key)) osym[key] = sym(t.n != 0 ? t : new Ty(6, 0), 4, @base: b, off: off - e);
             return osym[key];
@@ -1520,6 +1748,7 @@ public static partial class rclow {
 
         // rclow.py:7521
         public long var(long w) {
+            if (bysym.TryGet(w, out long home)) return obj(home, new Ty(L.cls[w], L.size[w]));
             if (!wsym.Has(w)) {
                 if (L.fld.TryGet(w, out var g)) {             // a member of a local struct
                     Tup key = new("fld", g.Item1);
@@ -1589,6 +1818,13 @@ public static partial class rclow {
             Lst<rcil.Leaf> src;
             rcil.Leaf t;
             long ty = T.c << 12 | T.n;
+            if (n.op == "cmp" && n.a.Count > 2) {             // ranges(): the variable, the lowest and the highest value; with a fourth operand one test per value
+                src = leaves(n.a.Cut(0, 2));
+                t = temp((9, 0));
+                Int lo = (Int)n.a[1]!.x, hi = (Int)n.a[2]!.x;
+                row(0x53d, src: src, dst: [t], ty: ty).cases = n.a.Count == 3 ? [(lo, hi, null)] : [.. range((long)(hi - lo) + 1).Select(j => (lo + j, lo + j, (long?)null))];
+                return t with { p = fresh() };
+            }
             if (n.op == "cmp") {
                 long C_ = any(n.a, x => x!.op != "c") ? n.T.c != 0 ? n.T.c : max(n.a.Where(x => x!.op != "c").Select(x => L.klass(x!))) : 1;
                 src = leaves(n.a);
@@ -1700,8 +1936,9 @@ public static partial class rclow {
                 var q = oper(c, c.T)!;
                 bool back = L.order.Cut(null, a + 1).Contains((long)s.x);
                 bool neg = back;
-                if (c.T.c == 5 && c.i > 2 && !L.fast && L.opts.Get("fcmp") != "0")
-                    neg = c.i is 4 or 6;                      // ja, jae: a jump an unordered result does not take
+                if (c.T.c == 5 && c.i > 2 && L.opts.Get("fcmp") != "0")
+                    if (L.bycmov(s)) neg = !L.upright(INV[c.i], c.a[0]!, c.a[1]!);
+                    else if (!L.fast) neg = c.i is 4 or 6;    // ja, jae: a jump an unordered result does not take
                 var r = row(0x546, kind: 0x11, src: [lf(4, (0, 0), label: (long)s.x), q], cc: c.i | (neg ? 0x20L : 0));
                 if (back && rotated(i, s)) r.fl |= 0x80;
             } else if (s.kind == "ret") {
@@ -1746,14 +1983,20 @@ public static partial class rclow {
         return "\n".Join(L);
     }
 
+    /// <summary>values the compiler did not leave in a variable when it read the last text (rcfix.lost: GoptSingleUseCopyProp 1010c770 moved them to their only use); the next text keeps them apart</summary>
+    [ThreadStatic] public static Set<Val>? KEEP;
+
     /// <summary>C++ of the lifted function, with the optimizer's changes undone</summary>
     // rclow.py:7748
     public static string text(string addr, Obj? opts = null, Lift? L = null) {
         var o = opts is null ? new Obj() : new Obj(opts.Items);
         L ??= new Lift(addr, o);
         var F = L.F();
-        if (o.Get("undo", "1") == "1") F = rcun.undo(F);
-        string t = byvalue(predicate(bits(new rcil2c.Printer(F, form: (string)o.Get("form", "")).text())), L.stays());
+        if (KEEP is { Count: > 0 } kept) F = F with { rows = new(F.rows.Select(r => kept.Has(new Tup("row", r.i)) ? r with { keep = 1 } : r)), keep = kept };
+        if (o.Get("undo", "1") == "1") F = rcun.undo(F, o.Get("mask", "1") == "1");
+        if (KEEP is { Count: > 0 }) F = F with { keep = KEEP };
+        var P = new rcil2c.Printer(F, form: (string)o.Get("form", "")) { opts = o, ques = (string)o.Get("ques", "0") is var q0 && q0 != "" ? int64(q0) : 0 };
+        string t = byvalue(predicate(bits(P.text())), L.stays());
         if (o.Get("str") != "0") t = strings(t);
         var how = o.Get("lock", "");
         t = how == "0" || !on(how) && L.lone() == false ? nameless(t) : t;
@@ -1762,7 +2005,7 @@ public static partial class rclow {
     [OverloadResolutionPriority(-1)]
     public static string text(string addr, Dict<string, string> opts, Lift? L = null) => text(addr, new Obj(opts.Items.Select(t => (t.k, (Val)t.v))), L);
 
-    static readonly Rx DECL = re.compile(@"^    [^=(]*\b[av]\d+(\[[^\]]*\])?;$"), VOID = re.compile(@"\bvoid rt_fn\(");
+    static readonly Rx DECL = re.compile(@"^    (?:__declspec\(align\(\d+\)\) )*[^=(]*\b[av]\d+(\[[^\]]*\])?;$"), VOID = re.compile(@"\bvoid rt_fn\(");
 
     /// <summary>the way out in front of everything whose condition an inline function answers with a constant (Lift.vanished)</summary>
     // rclow.py:7765
@@ -1948,6 +2191,17 @@ public static partial class rclow {
     public static Lst<Lst<string>> cpp(Lst<Lst<string>> F) =>
         new(once(F.Select(x => new Tup([.. x.Where(f => f.ToUpperInvariant() is not ("/TC" or "-TC")).Select(f => (Val)f)]))).Select(x => new Lst<string>(x.Select(f => (string)f))));
 
+    /// <summary>number of diamonds a ?: of the source can have left (rcil2c.diamond)</summary>
+    static long quests(Lift L) {
+        try {
+            var P = new rcil2c.Printer(rcun.undo(L.F()));
+            P.text();
+            return P.quests;
+        } catch (rcil2c.Unsupported) {
+            return 0;
+        }
+    }
+
     /// <summary>the choices the bytes of this function leave open</summary>
     // rclow.py:7943
     public static Dict<string, Lst<string>> axes(Lift L) {
@@ -1964,9 +2218,16 @@ public static partial class rclow {
         else if (L.lone() == false) A["lock"] = ["", "1"];
         if (A.Has("thr") && L.rejoined == 0) A["thr"] = ["", "1"];
         if (A.Has("vain") && L.flip.Count == 0) A["vain"] = ["", "res", "0", "two", "again"];
-        foreach (var (k, v) in new[] { ("plain", L.plains != 0), ("prior", L.priors != 0), ("byte", L.bytes1 != 0), ("vol", L.volst != 0), ("rank", L.ranks != 0), ("early", L.early() is not null), ("zero", L.zeros != 0) })
+        foreach (var (k, v) in new[] { ("plain", L.plains != 0), ("prior", L.priors != 0), ("byte", L.bytes1 != 0), ("vol", L.volst != 0), ("rank", L.ranks != 0), ("early", L.early() is not null), ("zero", L.zeros != 0), ("aft", L.afts != 0), ("sext", L.sexts != 0), ("idxv", L.idxs != 0), ("unr", L.fn.unrolls != 0), ("pun", L.punned != 0), ("callto", L.calltos != 0),
+                ("range", L.ranged != 0), ("rmwk", L.rmwd != 0), ("btv", L.bitv != 0), ("nar", L.narrows != 0), ("ret4", L.wide4s != 0),
+                ("own", L.owns != 0), ("link", L.links != 0), ("onpl", L.places != 0), ("twin", L.pairs != 0) })
             if (v) A[k] = ["", "0"];                          // rules that are right nearly always
+        // option "ques" = 1 writes ?: for two arms that set a variable only the next statement reads (RdrQuestionOp 10112720, see quests). It is no axis of the
+        // search: on 16 functions that have the choice it made none exact that was not exact before (2026-12-24, agents/rdr/notes.md)
+        if (L.msks != 0) A["msk"] = ["", "0", "hold"];        // a masked value with a variable of its own: which form the home cells do not always show
         if (L.vanish != 0) A["fold0"] = ["", "0"];
+        if (L.aparts > 0) A["apart"] = L.spans.Count > 0 ? ["", "0", "1"] : ["", "1"];      // one variable set anew, or an object of its own in every scope
+        if (L.byref.Count > 0) A["aref"] = ["", "0"];         // a relation kept for its test: the variable's address was taken, or it had a second reader (twice)
         if (L.udtax.Count > 0) A["slot"] = L.udtax;           // the pointer handed back: an object returned by value?
         if (L.dec.xlefts != 0) A["xleft"] = ["", "1", "0"];   // floats that lie in argument registers with a reader of their own
         if (L.splits != 0 || L.splits2 != 0)                  // a value computed on both sides of a conditional move
@@ -1980,9 +2241,11 @@ public static partial class rclow {
         if (any(L.ins, x => x.mn == "movaps"))
             if (rcagg.reused(L.ins)) A["mm"] = ["", "0"];     // neighbouring 16-byte copies through one register: intrinsics, or members after all
         if (L.sinks != 0) A["sink"] = ["", "1", "0"];
+        if (L.fronts != 0 || L.frontq) A["front"] = L.frontq ? ["", "1", "0"] : ["", "0"];            // values in front of the first test (MdmEarlyExits)
         if (L.retbytes) A["rb"] = ["", "0"];
         if (L.crossings.Count > 0) A["cross"] = L.crossbacks != 0 ? ["", "back", "0"] : ["", "0"];          // `r = X; if (C) r = Y;` instead of two arms (FgCrossJumpRemove)
         if (L.outs != 0) A["out"] = ["", "0"];                // fifth and later arguments no prototype shows
+        if (L.bycells != 0) A["bycell"] = ["", .. new Lst<string> { "1" } * (L.bycells > 1 ? 1 : 0), .. new Lst<string> { "0" } * ((L.bycells & 1) != 0 ? 1 : 0)];     // a parameter read from its home cell: a struct by value or a spill
         if (L.stays() is long i)                              // which parameter is the struct passed by value
             A["byval"] = ["", .. enumerate(L.@params.Cut(null, 4)).Where(t => t.i != i && any(rcfn.ARG_G, r => t.x.Item1 == r)).Select(t => F("p%d", t.i)), "0"];
         if (on(rckeep.empty(L.fn))) A["van"] = ["", "17", "33", "64", "0"];                                     // extent of the member objects that have a pointer

@@ -3,6 +3,7 @@ using static rclow;
 /// <summary>rcvar: one variable or two, a value held or read again (rules on the lifted statement list, methods of rclow.Lift)
 ///
 /// pcopy   a parameter whose register is written again: the copy made at the entry is the parameter, the register a new variable
+/// pfirst  an argument register copied twice at the entry: the first copy is the parameter, the second a variable
 /// stay    a value made in front of a store is not carried behind it when the store changes a place the value was read from
 /// reread  loads of a place that is updated from its own old value are written again (GoptOptimizeBlock shares them itself)
 /// field   a variable that always equals a place in memory is that place
@@ -28,7 +29,7 @@ public static partial class rcvar {
 public static partial class rclow {
     // rcvar.py:20
     public partial class Lift {
-        public long pcopies, hcopies, rereads, fields, indvars, truths;
+        public long pcopies, hcopies, rereads, fields, indvars, truths, homelocals;
 
         // rcvar.py:21
         public bool on(string k) => opts.Get(k) != "0";
@@ -70,6 +71,35 @@ public static partial class rclow {
             }
         }
 
+        public long pfirsts;
+        /// <summary>LoProcessFormalParams 100645c0 (l. 34-49) and LoAllocFormalArgReg 10064e40 (l. 62-71) put the moves `parameter &lt;- register` in front of
+        /// the first tuple of the body, the last parameter first.  A copy the source makes of a parameter therefore stands behind the parameter's own move, and
+        /// PpSsaRegCopy 10074ed0 lets both read the argument register.  Of two copies of one argument register the first is the parameter: where the first one is
+        /// written again later, the parameter changes (`old = a; do a = f(a); ..`) and the second one holds the old value</summary>
+        public void pfirst() {
+            pfirsts = 0;
+            if (!on("pfirst")) return;
+            long f = order[0];
+            if (Py.on(B[f].pred)) return;
+            foreach (long n in range(pweb.Count)) {
+                scan();
+                long P = pweb[n];
+                if (Py.on(dfn.Get(P, []))) continue;
+                Lst<(St s, long p)> L = [.. enumerate(B[f].S).Where(t => t.x.kind == "def" && t.x.e!.op == "r" && t.x.e.x == P && !rcvar.isin(t.x.d, pweb) &&
+                    rcvar.opt(size, P) == rcvar.opt(size, t.x.dw)).OrderBy(t => t.x.k).Select(t => (t.x, t.i))];
+                if (L.Count < 2 || L[0].s.dw == L[1].s.dw) continue;
+                var (s, at) = L[0]; long V = s.dw; var D = dfn[V];
+                if (D.Count < 2 || any(D, t => t.Item1 == f && t.Item2 < at)) continue;
+                var ok = holds([new Id(s)], set(D.Where(t => !ReferenceEquals(t.Item3, s)).Select(t => new Id(t.Item3))));
+                if (any(use.Get(P, []), u => !ReferenceEquals(u.Item3, s) && !ok.Has((u.Item1, u.Item2)) && !(u.Item1 == f && u.Item2 < at))) continue;
+                foreach (var (_, _, q, m) in use.Get(P, [])) if (!ReferenceEquals(q, s)) m.x = V;
+                pweb[n] = V;
+                drop(s);
+                pfirsts += 1;
+            }
+            scan();
+        }
+
         /// <summary>does any reader of w see the value the statement s gives it</summary>
         // rcvar.py:61
         public bool reaches(rclow.St s, long w) {
@@ -96,6 +126,114 @@ public static partial class rclow {
             return false;
         }
 
+        /// <summary>a struct handed over by value (byst): the register copy at the entry and the cell are one variable, the struct itself.  The store in front of the prologue is the copy LoAllocFormalArgReg 10064e40
+        /// makes, a register filled again from the cell is a read of the struct; both statements go.  What is read is no wider than the struct: the callee takes the rest of the register as it is</summary>
+        public void byvalue() {
+            foreach (var (i, n) in byst.Items) {
+                if (i >= pweb.Count) continue;
+                long P = pweb[i], o = 8 + 8 * i;
+                N bare(N e) { while (e.op == "cv") e = e.a[0]!; return e; }
+                bool home(N e) => e.op == "m" && rcvar.none(e.a) && e.mem.va is null && e.mem.so == o;
+                foreach (var j in order)
+                    foreach (var s in list(B[j].S)) {
+                        bool own = s.kind == "store" && home(s.dn) && s.e is not null && bare(s.e) is { op: "r" } r && r.x == P;
+                        bool again = s.kind == "def" && s.d == P && s.e is not null && home(bare(s.e));
+                        if (own || again) B[j].S.Remove(s);
+                    }
+                foreach (var j in order)
+                    foreach (var s in B[j].S) {
+                        foreach (var q in list(s.nodes()))    // handed on: as wide as the struct
+                            if (q.op == "call")
+                                foreach (var k in range(1, q.a.Count))
+                                    if (q.a[k] is { } h && bare(h) is { op: "r" } r && r.x == P && r.T.n > n) h.set(new N("r", [], (h.T.c is 1 or 2 ? h.T.c : 2, n), P));
+                        foreach (var m in list(s.nodes()))
+                            if (m.op == "r" && m.x == P && m.T.n > n) {
+                                var t = m.T; long c = t.c is 1 or 2 ? t.c : 2;
+                                m.set(new N("cv", [new N("r", [], (c, n), P)], t.c == 0 ? (c, t.n) : t));
+                            }
+                    }
+                size[P] = n;
+                scan();
+            }
+        }
+
+        /// <summary>how many call results callto() can put into their variable at the call</summary>
+        public long calltos;
+        /// <summary>`w = f(..); A; B; v = w` with w read nowhere else and v not touched by A, B: the result went into v at the call.  GoptSingleUseCopyProp 1010c770 moves a value to its only reader when nothing in between
+        /// is in the way, so with w as a variable the call would stand behind A and B; the late `mov v, eax` is the order of the scheduler (SchComputeStaticPriority 100e65c0).  Option callto: "0" off</summary>
+        public void callto() {
+            calltos = 0;
+            foreach (var j in order) {
+                var S = B[j].S;
+                for (int i = 0; i < S.Count; i++) {
+                    var s = S[i];
+                    if (s.kind != "def" || s.e!.op != "call" || dfnof(s.dw).Count != 1 || useof(s.dw).Count != 1 || rcvar.isin(s.d, pweb) || !s.alt.IsNone) continue;
+                    int k = i + 1; bool ok = false;
+                    for (; k < S.Count; k++) {
+                        var t = S[k];
+                        if (t.kind == "def" && t.e!.op == "r" && t.e.x == s.d && size[t.dw] == size[s.dw] && cls.Get(t.dw, 0) == cls.Get(s.dw, 0) && t.dw != s.dw) { ok = true; break; }
+                        if (t.nodes().Any(q => q.op == "r" && q.x == s.d) || t.kind is not ("def" or "store" or "eff")) break;
+                    }
+                    if (!ok || k == i + 1) continue;
+                    long v = S[k].dw;
+                    if (range(i, k).Any(q => S[(int)q].nodes().Any(z => z.op == "r" && z.i == v) || q > i && S[(int)q].kind == "def" && S[(int)q].dw == v)) continue;
+                    calltos += 1;
+                    if (opts.Get("callto") == "0") continue;
+                    s.d = v; S.RemoveAt(k);
+                }
+            }
+            if (calltos > 0) scan();
+        }
+        /// <summary>how many values indexed() can split off</summary>
+        public long idxs;
+        /// <summary>`[x + p]` with p loaded from `[q + C]` and used nowhere else, x a plain variable, no scale.  OptFuncExpr 100a74b0 (OptLeftWeightTree 100abf60) sorts the operands of the sum by weight: the load is
+        /// a tree and goes in front of x.  BuildAddr 10062950 (380, 475-486) then swaps `memory + register` only when the user of the sum is a copy (0x510), a return value (0x528), a compare (0x53d) or an
+        /// argument that is the sum itself.  So in the machine code
+        ///   x is the base: the value read there was put into a variable (or stored, returned, compared), or p had a variable of its own (then both are registers and nothing is swapped);
+        ///   p is the base: the value is an operand of something else, or p had a variable.
+        /// What the lifted text says otherwise gets the variable: the one of p when the load overwrites the register of p (`mov rcx,[p]; mov rcx,[x+rcx]`: p dies in the instruction it is preferred by), else the one
+        /// of the value (`mov rax,[p]; mov rcx,[x+rax]`).  Option idxv: "0" off, "v" always the value, "p" always p</summary>
+        public void indexed() {
+            idxs = 0;
+            string o = (string)opts.Get("idxv", "");
+            foreach (var j in order) {
+                var S = B[j].S;
+                for (int i = 0; i < S.Count; i++) {
+                    var s = S[i]; var hits = new Lst<(N n, bool direct)>();
+                    void look(N n, bool direct) {
+                        if (n.op == "m" && n.a.Count == 2 && n.a[0] is { } b && n.a[1] is { } x && n.mem.va is null && n.mem.so is null && n.mem.s <= 1 && n.T.n <= 8) {
+                            bool load(N q) => q.op == "m" && q.T.n == 8 && q.mem.va is null && q.mem.so is null && q.a[0] is not null && (q.mem.d != 0 || q.a[1] is not null || q.a[0]!.op != "r");
+                            if (b.op == "r" && load(x) && !direct || load(b) && x.op == "r" && direct) hits.Add((n, direct));
+                        }
+                        foreach (var q in n.a) if (q is not null) look(q, n.op == "cmp");
+                    }
+                    if (s.kind == "store" && s.dn is { } d) foreach (var q in d.a) if (q is not null) look(q, false);
+                    if (s.e is not null) look(s.e, s.kind is "def" or "store" or "ret");
+                    foreach (var (n, direct) in hits) {
+                        idxs += 1;
+                        if (o == "0") continue;
+                        var load = direct ? n.a[0]! : n.a[1]!;
+                        bool own = o == "p" || o != "v" && (direct || overwrites(j, i, n));
+                        var t = own ? load : n;
+                        long w = @new((t.T.c is 1 or 2 ? t.T.c : own ? 1 : t.T.c == 0 ? 1 : t.T.c, t.T.n));
+                        S.Insert(i, new St("def", w, t.copy(), s.k)); i += 1;
+                        t.set(new N("r", [], t.T, w));
+                    }
+                }
+            }
+            if (idxs > 0) scan();
+        }
+        /// <summary>is the value of n loaded into the very register its index was in?</summary>
+        bool overwrites(long j, int i, N n) {
+            var S = B[j].S; long to = S[i].k, from = i > 0 && S[i - 1].k >= 0 && S[i - 1].k < to ? S[i - 1].k + 1 : to - 12; bool? r = null;
+            for (long k = Math.Max(from, 0); k <= to && k < ins.Count; k++) {
+                var x = ins[k];
+                if (x.ops.Count < 2 || x.ops[0].k != "r" || x.ops[1] is not { k: "m" } m || !Py.on(m.@base) || !Py.on(m.index) || m.scale != 1 || m.disp != n.mem.d) continue;
+                if (r is null) r = x.ops[0].reg == m.index || x.ops[0].reg == m.@base;
+            }
+            return r == true;
+        }
+
         /// <summary>a parameter whose address is taken lives in its home cell; its value still used out of a register behind a call is a
         /// variable set from it at the entry (nothing known about the cell outlives the call: GoptFindCopyValue)</summary>
         // rcvar.py:82
@@ -117,6 +255,76 @@ public static partial class rclow {
                 b.S[at] = q;
                 hcopies += 1;
                 scan();
+            }
+        }
+
+        /// <summary>a conditional move was an `if`, so the machine block was three blocks (arm).  A value that stands in front of the cmov and has its only reader behind it, with nothing
+        /// in the way, is written in the reader.  The compiler does not join the two texts: GoptSingleUseCopyProp 1010c770 (184-198) strikes off, at the start of every block with several
+        /// predecessors, each value whose only reader it has not met yet, so nothing moves over the join behind the `if` (only inside a block or into an arm).  Which of the two the
+        /// source had stays open: axis aft, the reader first (27 functions exact with it, 7 without, of 8,000; 15 of the 27 are copies of one function).  SchComputeStaticPriority 100e65c0 (bit 15: memory source) takes loads first, so the place in the machine code does not tell the two texts apart, but the one in
+        /// front of the `if` lies inside the lives that end or begin at the branch and makes them longer (NColPrioritizeCandidates 10184d70, 115-120: K - length)</summary>
+        public void behindcmov() {
+            afts = 0;
+            if (arms == 0) return;
+            scan();
+            foreach (var v in list(dfn)) {
+                var (D, U) = (dfn.Get(v, []), use.Get(v, []));
+                if (D.Count != 1 || U.Count != 1 || cls.Opt(v) == 5 || pweb.Contains(v) || twob.Has(v) || D[0].Item3.kind != "def") continue;
+                var ((i, p, d), (j, q, u, n)) = (D[0], U[0]);
+                if (i == j || armb.Has(i) || armb.Has(j) || d.e!.op is "r" or "c" or "f" || blk.Opt(d.k) is null || blk.Opt(d.k) != blk.Opt(u.k)) continue;
+                if (n.T.n != d.e.T.n || effect(d.e) || !stays_put(d, i, p, u, j, q) || !inorder(u, n, d.e) || unfolded(d, u, n)) continue;
+                var way = B[i].S.Cut(p) + B[j].S.Cut(null, q + 1);
+                if (!moves(d.e, way, 0, way.Count - 1)) continue;
+                afts += 1;
+                if (!on("aft")) continue;
+                long c = n.T.c;
+                n.set(d.e);
+                if (c is 1 or 2 && n.T.c == 0) n.T = (c, n.T.n);                       // the reader shows the signedness
+                foreach (var t in u.trees()) tidy(t);
+                B[i].S.Pop(p);
+                scan();
+            }
+        }
+
+        /// <summary>the fifth and later parameters lie in the caller's frame.  Their cell loaded into a register and filled again with that very value (`mov r,[c]; mov [c],r`)
+        /// holds two objects: for one the store would be gone (GoptOptimizeBlock knows the value of the place).  ColorStackElements 100e1b40 gives an element the cell of a
+        /// parameter whose life is over when it is no larger than the parameter, whose size is rounded up to 4 (so 4-, 2- and 1-byte parameters share theirs as well), and when the
+        /// parameter is read as a plain operand in a block that every way goes through (MdmFlagUnsafeForStackPackParams 10072750; else all bits of its row are set and nothing may lie there).  So
+        /// what lies there from the store on is a local set from the parameter, if the load, the only reading of it, stands on every way and no open home of a smaller parameter would have taken it
+        /// before (AddStackElement 10091770: by size, then by references, and a parameter that is read in its cell has more of them than one in a register).  If not, only the parameter itself can
+        /// be filled again, a volatile one (no inverse).  The address may be taken in front of the store when nothing in between can use it, the scheduler does that; the store is written in
+        /// front of it then, because an object whose address is out is alive (ComputeReachesAndAliases 101ca080) and cannot share the cell with a parameter that is still to be read.  Probe hl1.cpp</summary>
+        public void homelocal() {
+            homelocals = 0;
+            if (!on("homelocal")) return;
+            foreach (long i in range(4, pweb.Count)) {
+                long e = 8 + 8 * i, P = pweb[i];
+                if (!homed.Has(e) || inobj(e) != e || Py.on(dfn.Get(P)) || Py.on(use.Get(P))) continue;
+                bool there(N n) => n.op == "m" && n.mem.so is long a && e <= a && a < e + 8 || n.op == "sa" && e <= n.i && n.i < e + 8;
+                var A = list(order.SelectMany(b => enumerate(B[b].S).SelectMany(t => t.x.nodes().Where(there).Select(n => (b, t.i, t.x, n)))));
+                foreach (var (b, p, s, n) in A) {
+                    if (s.kind != "store" || !ReferenceEquals(s.dn, n) || n.mem.so != e || !rcvar.none(n.a) || s.e!.op != "r" || !s.e.isi) continue;
+                    var D = dfn.Get(s.e.i, []);
+                    if (D.Count != 1 || D[0].Item3.e!.op != "m" || D[0].Item3.e!.mem.so != e || !rcvar.none(D[0].Item3.e!.a) || D[0].Item3.e!.T.n != n.T.n || n.T.n is not (1 or 2 or 4 or 8)) continue;
+                    var l = D[0].Item3;
+                    if (!everyway(D[0].Item1)) continue;
+                    bool sooner(long q) {
+                        long o = 8 + 8 * q, z = max(use.Get(pweb[q], []).Select(u => u.Item4.T.n).Append(0));
+                        return z > 0 && z < n.T.n && n.T.n <= 4 && !homed.Has(o) && !slots.Has(o) && inobj(o) is null && plainly(pweb[q]);
+                    }
+                    if (range(4).Any(sooner)) continue;
+                    var ok = holds([new Id(s)], []);
+                    bool unused(long x, long q, N m) => m.op == "sa" && x == b && q < p && !B[b].S.Cut(q, p).Any(u => u.nodes().Any(k => k.op == "call" || k.op == "m" && !rcvar.none(k.a)));
+                    if (!all(A, t => ReferenceEquals(t.Item3, l) || ReferenceEquals(t.Item3, s) || ok.Has((t.Item1, t.Item2)) || unused(t.Item1, t.Item2, t.Item4))) continue;
+                    long up = min(A.Where(t => t.Item1 == b && t.Item2 < p && t.Item4.op == "sa").Select(t => t.Item2).Append(p));
+                    if (up < p && (D[0].Item1 != b || D[0].Item2 < up)) { B[b].S.Pop(p); B[b].S.Insert(up, s); }
+                    l.e = new N("r", [], l.e!.T, P);
+                    (size[P], cls[P]) = (n.T.n, l.e.T.c == 5 ? 5 : cls.Get(P, 0));
+                    homed.Remove(e);
+                    homelocals += 1;
+                    scan();
+                    break;
+                }
             }
         }
 
@@ -307,6 +515,10 @@ public static partial class rclow {
                     var ok = holds(gen, kill);
                     var R = list(use.Get(w, []).Where(r => !ReferenceEquals(r.Item3, u.Item3)));
                     if (!Py.on(R) || !all(R, r => ok.Has((r.Item1, r.Item2)))) continue;
+                    // LoptBuildAddressModes 10161000 puts index * 1, 2, 4, 8 + base + constant back into its uses when the index is read in the loop anyway and every use is a load or store (no struct or vector
+                    // copy): with an index of 8 bytes next to it such an address is no temporary of the pass (probe hoist2.cpp st1_u: p[i] and p[i - 1] with an index without a sign are two addresses)
+                    if (opts.Get("indmem") != "0" && size[i] == 8 && (k == 1 || k == 2 || k == 4 || k == 8) && e0.walk().Count(n => n.op == "r" && n.x != x) <= 1 && !any(e0.walk(), n => n.op == "m") &&
+                        all(R, r => any(r.Item3.nodes(), m => m.op == "m" && ReferenceEquals(m.a[0], r.Item4) && m.a[1] is null && m.T.c is not (6 or 7)))) continue;
                     foreach (var (_, _, z, n) in R) {
                         var c = e0.copy();
                         foreach (var y in c.walk())

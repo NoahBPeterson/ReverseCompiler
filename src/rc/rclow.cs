@@ -17,6 +17,7 @@ using System.Numerics;
 ///   rclow cmp ADDR.. [asm=1]              the lifted text beside the text of the compiler's own list
 ///   rclow rt SAMPLE.. [key=value ..]      every function of the samples; results in runs/low/&lt;tag>.jsonl</summary>
 public static partial class rclow {
+    static readonly bool UNSIGNED = (System.Environment.GetEnvironmentVariable("RCLOW_unsigned") ?? "1") != "0";
     public static readonly Dict<string, (long, long)> REL = new() { ["e"] = (1, 0), ["ne"] = (2, 0), ["l"] = (3, 1), ["g"] = (4, 1), ["le"] = (5, 1), ["ge"] = (6, 1), ["b"] = (3, 2), ["a"] = (4, 2), ["be"] = (5, 2), ["ae"] = (6, 2) };
     public static readonly Dict<long, long> INV = new() { [1] = 2, [2] = 1, [3] = 6, [6] = 3, [4] = 5, [5] = 4 };
     public static readonly Dict<string, string> NCC = new(new[] { "e ne", "l ge", "le g", "b ae", "be a", "s ns", "p np", "o no" }.Select(p => p.Words()).SelectMany(p => new[] { (p[0], p[1]), (p[1], p[0]) }));
@@ -50,7 +51,7 @@ public static partial class rclow {
         ("rep", ["", "1", "0"]), ("thr", ["", "1", "0"]), ("vain", ["", "res", "0", "new", "two", "again"]), ("place", ["", "0"]), ("cond", ["", "sel"]), ("res", ["", "fold"]), ("dep", ["", "0"]), ("back", ["", "0"]), ("vt", ["", "0"]), ("split", ["", "1", "0"]),
         ("edge", ["", "all", "0"]), ("part", ["", "0"]), ("vars", ["named", "cse"]), ("form", ["", "loops", "flat"]), ("lock", ["", "0"])];
     /// <summary>the others change the lifted list itself</summary>
-    public static readonly Lst<string> PRINT = ["vars", "form", "lock", "van", "mm"];
+    public static readonly Lst<string> PRINT = ["vars", "form", "lock", "van", "mm", "ques"];
 
     /// <summary>signed value of the low n bytes</summary>
     // rclow.py:47
@@ -186,6 +187,8 @@ public static partial class rclow {
         var a = n.a;
         if (n.x == "sat" && a[0]!.op == "c" && a[1]!.op != "c") return new N("in", [a[1], a[0], a[2]], n.T, n.x);
         if (n.x == "_mm_set_ss" && a[0]!.op == "in" && a[0]!.x == "_mm_cvtss_f32") return a[0]!.a[0]!;
+        // a variable that stays in memory (puns): only its address in the load keeps it there, `_mm_set_ss(x)` would put it into a register
+        if (n.x == "_mm_set_ss" && a[0] is { op: "m" } c && c.T == (5, 4) && c.mem.so is >= Lift.PUN) return new N("in", [address(new N("ea", c.a, (0, 8), c.x))], n.T, "_mm_load_ss");
         if (n.x == "_mm_cvtss_f32" && a[0]!.op == "in" && a[0]!.x == "_mm_set_ss") return a[0]!.a[0]!;
         if (n.x == "_mm_unpacklo_ps" && all(a, x => x!.op == "in" && x.x == "_mm_unpacklo_ps")) {
             var L = new Lst<N?>(a.SelectMany(q => q!.a.Select(x => lowest(x!))));
@@ -368,14 +371,16 @@ public static partial class rclow {
         long n = fl.T.n;
         if (k == "res") {                                     // flags of a result: compared with 0
             var z = new N("c", null, (0, n), 0);
-            long? r = cc switch { "e" => 1, "ne" => 2, "s" => 3, "ns" => 6, "l" => 3, "ge" => 6, "le" => 5, "g" => 4, _ => null };
+            // ja, jbe: an unsigned > / <= against 0 stays what the source wrote unless the compare became `test r, r` (UNSIGNED: switch for the rule)
+            bool above = UNSIGNED && cc is "a" or "be"; long? r = above ? cc == "a" ? 4 : 5 : cc switch { "e" => 1, "ne" => 2, "s" => 3, "ns" => 6, "l" => 3, "ge" => 6, "le" => 5, "g" => 4, _ => null };
             var v = a[0]!;
-            if (r is 1 or 2 && v.op == "b" && v.i == AND && v.a[1]!.op == "c" && (Int)v.a[1]!.x > 0 && v.a[0]!.op == "cv" &&
+            if ((r is 1 or 2 || above) && v.op == "b" && v.i == AND && v.a[1]!.op == "c" && (Int)v.a[1]!.x > 0 && v.a[0]!.op == "cv" &&
                     v.a[0]!.a[0]!.T.c != 5 && v.a[0]!.a[0]!.T.n > n) {                                       // a test of few bits is done on the low part
                 var x = v.a[0]!.a[0]!;
                 n = x.T.n;
-                return new N("cmp", [B(AND, x, C((Int)v.a[1]!.x, n), n), C(0, n)], (0, n), r);
+                return new N("cmp", [B(AND, x, C((Int)v.a[1]!.x, n), n), C(0, n)], (above ? 2 : 0, n), r);
             }
+            if (above) return new N("cmp", [a[0], z], (2, n), r);
             if (r is not null) return new N("cmp", [a[0], z], (r < 3 ? 0 : 1, n), r);
             if (cc is "a" or "be") return new N("cmp", [a[0], z], (2, n), cc == "a" ? 2 : 1);
         }
@@ -429,6 +434,8 @@ public static partial class rclow {
         public long vecs;  // rclow.py:610
         public long vecs1;  // rclow.py:610
         public long fsubd;  // rclow.py:658
+        public long earlies, and8s, copies16; public long ranged, rmwd, msks, armed, bitv, narrows; // ranges(), rmws(), unread(), twoarms(), i_bt(), rets()
+        public Set<long> masked = null!;                      // masked values with a variable of their own (unread)
         public Dict<long, (long, long, long)> fld = null!;  // rclow.py:790
         public long fldc;  // rclow.py:823
         public Dict<long, Set<string>> had = null!;  // rclow.py:999
@@ -437,17 +444,29 @@ public static partial class rclow {
         public (long, long)? ret;  // rclow.py:1089
         public bool retbytes;  // rclow.py:1093
         public Set<long> homed = null!;  // rclow.py:1286
+        /// <summary>register parameters handed over by value as a struct (bycell): number of the parameter -> size</summary>
+        public Dict<long, long> byst = new();
+        /// <summary>bit 0: such a parameter while a callee-saved register is free, bit 1: one while none is</summary>
+        public long bycells;
         public Set<long> pushed = null!;  // rclow.py:1291
         public Dict<long, long> objs = null!;  // rclow.py:1345
         public Dict<long, long> said = null!;  // rclow.py:1355
         public Dict<long, Set<long>> acc = null!;  // rclow.py:1378
         public Dict<long, long> odds = null!;  // rclow.py:1379
+        /// <summary>objects of the local area whose place says that they were not declared like an ordinary local: their alignment (rcframe.fit)</summary>
+        public Dict<long, long> algn = new();
+        /// <summary>accesses of the instructions to the local area by block, offsets from its lowest byte (rcframe.cells)</summary>
+        public Dict<long, Lst<Touch>> touch = new();
         public Set<long> slots = null!;  // rclow.py:1399
         public Set<long> saves = null!;  // rclow.py:1400
         public Lst<string> np = null!;  // rclow.py:1410
         public long fits;  // rclow.py:1428
         public long nid;  // rclow.py:1652
         public long sinks;  // rclow.py:1660
+        /// <summary>instructions that stood in front of the function's first test (`infront`)</summary>
+        public long fronts;
+        /// <summary>a register that may hold a parameter first and its value behind the test</summary>
+        public bool frontq;
         public long crossbacks;  // rclow.py:1723
         public Lst<rclow.St> S = null!;  // rclow.py:1856
         public (rclow.Blk, rclow.Blk, rclow.Blk, rclow.Blk?, string)? fork;  // rclow.py:1949
@@ -465,6 +484,9 @@ public static partial class rclow {
         public bool sure;  // rclow.py:3234
         public bool fltret;  // rclow.py:3234
         public long pastrax;  // rclow.py:3290
+        /// <summary>copies into rax that only the exits read, beside ways that hold another value (option rcopy)</summary>
+        /// <summary>variables whose only definition an extension of them had widened (option sext)</summary>
+        public long sexts;
         public long bytes1;  // rclow.py:3608
         public long mixs;  // rclow.py:3608
         public Dict<long, (long, long)> kind = null!;  // rclow.py:3665
@@ -476,6 +498,7 @@ public static partial class rclow {
         public long memcmps;  // rclow.py:4392
         public long squeezes;  // rclow.py:4441
         public long wides;  // rclow.py:4468
+        public long wide4s;                                     // comparisons whose cleared register says that the result has 4 bytes (widened, ret4)
         public long held;  // rclow.py:4500
         public Dict<long, bool> _loop = null!;  // rclow.py:4553
         public long overs;  // rclow.py:4943
@@ -521,6 +544,10 @@ public static partial class rclow {
         public Dict<(long, string), long> bias = null!;  // rclow.py:1651
         public long deps;  // rclow.py:1651
         public long arms;  // rclow.py:1651
+        /// <summary>the blocks that hold the assignment of a conditional move</summary>
+        public Set<long> armb = [];
+        /// <summary>values in front of a conditional move with their only reader behind it (option aft)</summary>
+        public long afts;
         public Lst<(long, long, long, long, bool)> crossings = null!;  // rclow.py:1657
         public Dict<long, long> size = null!;  // rclow.py:2993
         public Dict<long, long> cls = null!;  // rclow.py:2993
@@ -569,10 +596,12 @@ public static partial class rclow {
             this.opts = new Obj(OFF.Select(k => (k, (Val)"0"))); if (opts is not null) this.opts.Update(opts);
             (tailed, sides, wonly, backs, late) = (false, 0, [], 0, false);
             twob = [];                                        // variables whose second reader went after SizeOpt
+            bitv = earlies = and8s = 0;
             (loops1, u2c) = (null, []);                       // u2c: stores of a 2-byte constant the source has unsigned
             va = int64(addr, 16);
             this.addr = addr;
-            this.dec = dec ?? new rcdec.Dec(addr, new Obj { ["join"] = 1, ["xleft"] = this.opts.Get("xleft", "") });
+            if (dec is not null && dec.fn.unrolls != 0 && (dec.opt.Get("unr") == "0") != (this.opts.Get("unr") == "0")) dec = null;
+            this.dec = dec ?? new rcdec.Dec(addr, new Obj { ["join"] = 1, ["xleft"] = this.opts.Get("xleft", ""), ["unr"] = this.opts.Get("unr", "") });
             fn = this.dec.fn;
             if (fn.eh is not null && !this.opts.Has("esc")) {                         // an object the cleanup code destroys has an address
                 var A = set(rceh.cells(va).Item2.Where(o => o < 0));
@@ -581,6 +610,7 @@ public static partial class rclow {
             ins = fn.ins;
             notes = [];
             unordered();
+            blockcopies();
             B0 = fn.blocks.ToDict(b => b.idx, b => b);
             (_vf, ranks, passon, keeps) = (null, 0, 0, 0);
             (_fast, fturned) = (null, 0);
@@ -600,7 +630,10 @@ public static partial class rclow {
             }
             unread();
             pcopy();
+            pfirst();
+            asked();
             scan();
+            homelocal();
             hidden();
             promos = promoted((string)this.opts.Get("rep", ""));
             settle();
@@ -609,10 +642,13 @@ public static partial class rclow {
             left = [];
             if (this.opts.Get("part") != "0") partial();
             rounds();
+            if (this.opts.Get("exb") is var xb && xb != "0" && xb != "ret" && this.opts.Get("exit") != "keep") jumpback(true);       // "ret": only blocks that hold nothing but the return
             if (this.opts.Get("tail", "1") == "1") tails();
             exits();
             late = true;
+            rest();
             settle();
+            starts();
             noprefetch();
             if (this.opts.Get("exit") == "tail") join("tail");
             var R = list(order.SelectMany(i => B[i].S).Where(s => s.kind == "ret" && s.e is not null));
@@ -625,6 +661,10 @@ public static partial class rclow {
             if (this.opts.Get("prior") != "0") prior();
             zeros = 0;
             if (this.opts.Get("zero") != "0") zerofirst();
+            linked();
+            onplace();
+            ownptr();
+            twins();
             carries = 0;
             if (this.opts.Get("carry") != "0") carry();
             scan();
@@ -645,6 +685,7 @@ public static partial class rclow {
                 vanish = vanished();
                 plain();
             }
+            byvalue();
             hcopy();
             squeezed();
             types();
@@ -655,10 +696,22 @@ public static partial class rclow {
             truth4();
             fcmps();
             fsubs();
+            behindcmov();
             unsplit();
             structs();
+            homesizes();
+            selftest();
+            vinit();
+            bycopy();
+            backread();
+            ranges();
+            rmws();
+            rets();
+            indexed();
+            callto();
             vecs = vecs1 = 0;
             if (this.opts.Get("vec") != "0") vecs = rcpoint.choose(this, (string)this.opts.Get("vec", ""));
+            apart();
         }
 
         /// <summary>is the function built with /fp:fast?  The command line of its object file (rcbench.fpmode)</summary>
@@ -673,21 +726,32 @@ public static partial class rclow {
             }
         }
 
-        /// <summary>LoCmp 101860b0 puts the operands of a float compare in the order of the machine.  /fp:fast: exchanged when the first one is
-        /// read through a pointer (kind 6), or is a literal and the second one is not read through a pointer: of two such reads
-        /// the RIGHT one is loaded first, `movss r,[X]; comiss r,[Y]` is `Y op' X`.  A relation taken as a value is `&lt;` / `&lt;=` at that
-        /// point (GoptCanonicalize), so there `X &lt; Y` stands as it is, and setae / seta come from `!`.  /fp:precise:
-        /// LoCorrectRelativeCCForNanCompare 10186360 exchanges until the test is ja / jae for a jump that an unordered result
-        /// does not take and jbe / jb for one it takes: the jumps ja / jae are `!(X > Y)`, `!(X >= Y)`</summary>
+        /// <summary>read through a pointer (leaf kind 6)</summary>
+        static bool far(N n) => n.op == "m" && (n.a[0] is not null || n.a[1] is not null);
+        /// <summary>LoCmp 101860b0 exchanges the operands a, b of a float compare: a is read through a pointer, or a is a literal and b is not
+        /// read through a pointer.  For every reader of the flags except sbb / adc, and under /fp:fast only.  (Not for `[p] op 0.0` with one such
+        /// literal in a function with loops and the flag 0x8000 at +0xe4: only profile-guided builds set it, OtlScanTuplist 101df620, PtInlProcessInstr 1017e860)</summary>
+        bool turns(N a, N b) => fast && (far(a) || a.op == "f" && !far(b));
+        /// <summary>do `comiss x,y` and the relation i in front of a setcc or cmov come from a condition that was not inverted?  QuesTrySetCCPattern
+        /// 10045940 and QuesTryCMovPattern 100468b0 put the greater side first, in both float modes; the smaller one only when the condition
+        /// was inverted, by `!` or by arms that are turned round (LoCorrectRelativeCCForNanCompare 10186360).  After that comes the exchange of LoCmp</summary>
+        public bool upright(long i, N x, N y) => i is 4 or 6 ? !turns(x, y) : turns(y, x);
+        /// <summary>a branch the lifter made out of a cmov</summary>
+        public bool bycmov(St s) => s.k >= 0 && s.k < ins.Count && ins[s.k].mn.StartsWith("cmov");
+
+        /// <summary>float compares are written in the order they had in front of LoCmp 101860b0.  A jump under /fp:fast: of two operands read through
+        /// pointers the RIGHT one is loaded first, `movss r,[X]; comiss r,[Y]` is `Y op' X`.  A value (setcc): a relation that cannot stand
+        /// as it is (`upright`) gets the inverse relation and the arms the other way round.  Jumps under /fp:precise and the branches made out
+        /// of a cmov get the bit of the inversion where the rows are written (rclow.d.cs): LoCmp exchanges until the test is ja / jae for a jump
+        /// that an unordered result does not take and jbe / jb for one it takes: the jumps ja / jae are `!(X > Y)`, `!(X >= Y)`</summary>
         // rclow.py:625
         public void fcmps() {
             if (opts.Get("fcmp") == "0") return;
-            static bool far(N n) => n.op == "m" && (n.a[0] is not null || n.a[1] is not null);
             foreach (var i in order)
                 foreach (var s in B[i].S)
                     foreach (var n in s.nodes())
                         if (n.op == "cmp" && n.T.c == 5 && ReferenceEquals(n, s.e) && s.kind == "br") {
-                            if (fast && far(n.a[0]!) && far(n.a[1]!)) {
+                            if (fast && far(n.a[0]!) && far(n.a[1]!) && !(n.i > 2 && bycmov(s))) {
                                 (n.a[0], n.a[1]) = (n.a[1], n.a[0]);
                                 n.x = n.i switch { 1 => 1, 2 => 2, 3 => 4, 4 => 3, 5 => 6, 6 => 5, _ => throw new KeyError(repr(n.x)) };
                                 fturned += 1;
@@ -697,7 +761,7 @@ public static partial class rclow {
                             if (fast && c.i is 1 or 2 && far(c.a[0]!) && far(c.a[1]!)) {
                                 (c.a[0], c.a[1]) = (c.a[1], c.a[0]);
                                 fturned += 1;
-                            } else if ((fast ? c.i is 4 or 6 : c.i is 3 or 5) && (!fast || far(c.a[0]!) && far(c.a[1]!))) {
+                            } else if (c.i > 2 && !upright(c.i, c.a[0]!, c.a[1]!) && !(fast && n.T.c == 5)) {       // a float choice is an abs: no flags are read there
                                 Lst<N?> v = n.op == "sel" ? n.a.Cut(1) : [C(1, n.T.n), C(0, n.T.n)];
                                 n.set(new N("sel", [new N("cmp", c.a, c.T, INV[c.i]), v[1], v[0]], n.T));
                                 fturned += 1;
@@ -735,6 +799,160 @@ public static partial class rclow {
                     fsubd += 1;
                 }
             scan();
+        }
+        /// <summary>GoptRangeCmpFold 10155b40: two order compares of ONE leaf with constants, whose branches go to one label, become `leaf - low` compared
+        /// unsigned with `high - low`.  The leaf stays the variable of the source, so BuildAddr 10062950 makes the difference as an address:
+        /// `lea r,[v-low]`, and where v ends there `add r,-low`.  A difference written in the source (or a place read twice) is a temporary: `sub r,low`.
+        /// `add r,-low; cmp r,high-low; jbe / ja / setbe ..` is `v >= low &amp;&amp; v &lt;= high`.  low 1 (`dec`), 128 (`sub` is made `add -128`) and
+        /// negative ones show nothing, 1- and 2-byte values are `sub` both ways; `lea` is made from both forms.
+        /// The branch that is left always asks "above" and leads OUT of the range.  A jump INTO it (`jbe`) comes from equality tests with neighbouring
+        /// constants, which BtCodeGen 10043d60 joins behind the sweeps to a range of the same variable: `v == low || v == low + 1 ..`.  Where
+        /// FgCrossJumpRemove 100b58e0 put the first arm in front of the branch it inverted the jump: there it is the other way round.  (An `if`
+        /// without `else`, setcc and cmov of constants give one code for both forms.)  Not where a neighbouring block compares the same variable
+        /// with a constant: BtIdentifyGroup 10102c20 would join the written compares to one bit mask; left apart in the bytes they are the cases
+        /// of a switch.  Nor for a jump into a range of more than six values with an arm of its own: no source form is known for it.  A variable
+        /// that has other readers stays one in any case: there `v - low` written out is made `add` too, and the mark shows nothing.
+        /// The compare gets the operands (variable, low, high), a fourth one for the equality tests</summary>
+        public void ranges() {
+            ranged = 0;
+            if (opts.Get("range") == "0") return;
+            Set<(Int, Int, long)> P = [];                     // (low, high - low, bytes) as the bytes show them
+            foreach (var b in fn.blocks)
+                foreach (long k in range(b.start, b.end)) {
+                    var x = ins[k];
+                    if (x.mn != "cmp" || x.ops[0].k != "r" || x.ops[1].k != "i" || x.ops[0].w < 32) continue;
+                    long j = k - 1;
+                    while (j >= b.start && !written(ins[j]).Contains(x.ops[0].reg!)) j -= 1;
+                    if (j < b.start || ins[j].mn != "add" || ins[j].ops[1].k != "i" || ins[j].ops[0].w != x.ops[0].w) continue;
+                    if (ins[j].ops[1].val < -1 && ins[j].ops[1].val != -128 && x.ops[1].val > 0) P.Add((-(Int)ins[j].ops[1].val, x.ops[1].val, fdiv(x.ops[0].w, 8)));
+                }
+            if (P.Count == 0) return;
+            foreach (var i in order)
+                foreach (var s in list(B[i].S)) {
+                    var n = s.e;                              // the compare is the first thing the statement works out
+                    while (n is not null && (n.op is "cv" or "bool" or "sel" || n.op == "b" && n.a[1]!.op == "c")) n = n.a[0];
+                    if (n is null || n.op != "cmp" || n.i is not (4 or 5) || n.T.c != 2 || n.a[1]!.op != "c" || s.kind == "store" && effect(s.dn)) continue;
+                    var d = n.a[0]!;
+                    if (d.op != "b" || d.i != ADD || d.a[1]!.op != "c" || d.a[0]!.op == "c") continue;
+                    Int low = -(Int)d.a[1]!.x, high = low + (Int)n.a[1]!.x;
+                    if (!P.Has((low, (Int)n.a[1]!.x, n.T.n)) || bitlen(high) > 8 * n.T.n - 1) continue;
+                    var v = d.a[0]!;
+                    if (v.op == "r" && (pweb.Contains(v.i) || useof(v.i).Count > 1)) continue;
+                    if (v.op == "r" && s.kind == "br" && any(order.Where(q => q != i && (goes(q).Contains(i) || goes(i).Contains(q))),
+                        q => B[q].S.Count > 0 && B[q].S[-1] is { kind: "br" } u && u.e!.op == "cmp" && Lift.var(u.e.a[0]!) == Lift.var(v) && u.e.a[1]!.op == "c")) continue;
+                    bool each = s.kind == "br" && ins[s.k].mn is "ja" or "jbe" && (ins[s.k].mn == "jbe") != any(crossings, c => c.Item1 == blk[s.k] && c.Item5);
+                    if (each && high - low >= 6) {
+                        if (B0[blk[s.k]].succ is not { Count: 2 } T_ || B0[T_[0]].pred.Count < 2) continue;
+                        each = false;                         // the target is where both ways meet: an `if` without `else`
+                    }
+                    if (v.op != "r") {
+                        long w = @new((klass(v) == 2 ? 2 : 1, n.T.n));
+                        B[i].S.Insert(B[i].S.Index(s), new St("def", w, v, s.k));
+                        v = new N("r", null, (cls[w], n.T.n), w);
+                    }
+                    Lst<N?> a = [v, C(low, n.T.n), C(high, n.T.n)];
+                    if (each) a.Add(C(1, 4));
+                    n.set(new N("cmp", a, (klass(v) == 2 ? 2 : 1, n.T.n), n.x));
+                    ranged += 1;
+                }
+            if (ranged != 0) scan();
+        }
+        /// <summary>OpeqBitAssigns 1009a970 / OpeqTryBitAssignRewrite 101a45b0 (once, behind the global optimizer): a store through a pointer whose
+        /// value is `(place &amp; constant) | value`, the OR standing directly in front of it, is cut in two: `and [m],K; or [m],v`, unless a source
+        /// that may be the same place stands in the way (cut).
+        /// The source that sets bits first and clears others after it is `(place | C) &amp; K` at that point: its last operation is the AND, it
+        /// is not cut, and OptTdCanonTree 1004c1f0 turns it round only afterwards: one load, `and`, `or`, one store.  So where `m = (m &amp; K) | C`
+        /// would have been cut, a single read-modify-write with the constants of both, C a part of K, is `m |= C; m &amp;= K` (or two bit fields, the
+        /// second one set to 0).  Elsewhere the plain assignment gives one load by itself, and C is a part of K there too: the constant a field is
+        /// set to is OR-ed into the mask (OptPushCstMask 1016fa40), so that is no sign</summary>
+        public void rmws() {
+            rmwd = 0;
+            if (opts.Get("rmwk") == "0") return;
+            foreach (var i in order)
+                foreach (var s in list(B[i].S)) {
+                    if (s.kind != "store" || s.x == "vol" || s.dn.op != "m" || s.dn.T.c == 5 || s.dn.mem.so is not null || s.dn.a[0] is null && s.dn.a[1] is null) continue;
+                    var (e, n) = (s.e!, s.dn.T.n);
+                    while (e.op == "cv" && e.a[0]!.T.n == n && e.a[0]!.T.c != 5) e = e.a[0]!;
+                    if (e.op != "b" || e.i != OR || e.T.n != n || e.a[1]!.op != "c" || e.a[0]!.op != "b" || e.a[0]!.i != AND || e.a[0]!.a[1]!.op != "c") continue;
+                    var (m, top) = (e.a[0]!.a[0]!, Py.mask(8 * n));
+                    Int K = (Int)e.a[0]!.a[1]!.x & top, c = (Int)e.a[1]!.x & top;
+                    if (c == 0 || (c & K) != c || m.op != "m" || m.T.n != n || m.mem != s.dn.mem || repr(m.a) != repr(s.dn.a) || effect(m)) continue;
+                    if (!own(s.k) || !cut(i, s, m)) continue;
+                    B[i].S.Insert(B[i].S.Index(s), new St("store", Val.Of(s.dn.copy()), B(OR, m.copy(), C(c, n), n, e.T.c), s.k));
+                    s.e = B(AND, m, C(K, n), n, e.T.c);
+                    rmwd += 1;
+                }
+            if (rmwd != 0) scan();
+        }
+        /// <summary>was the value that `mov [m],r` at instruction k stores loaded for this statement alone: `mov r,[m]`, and/or on r, nothing else reads r?  A load that a test
+        /// in front reads too is one value with two readers: the AND has a register there, OpeqSearchForAndOfOpr 101a4720 finds no memory operand and nothing is cut</summary>
+        bool own(long k) {
+            if (ins[k].mn != "mov" || ins[k].ops[1].k != "r") return false;
+            string r = ins[k].ops[1].reg!;
+            for (long j = k - 1; j >= B0[blk[k]].start; j--) {
+                var x = ins[j];
+                if (written(x).Contains(r)) {
+                    if (x.mn is "mov" or "movzx") return x.ops[1].k == "m";
+                    if (x.mn is not ("and" or "or") || x.ops[1].k == "m") return false;
+                } else if (reads(x).Contains(r)) return false;
+            }
+            return false;
+        }
+        /// <summary>the last test of OpeqTryBitAssignRewrite 101a45b0 for a plain `m = (m &amp; K) | v` in statement s of block i.  It asks every instruction from
+        /// the one SduTreeTop 1005fd90 hands back to the store whether a source may be the same place (ItfPartialInterf 100ddb70), and SduTreeTop
+        /// steps back once more behind the last operand of the tree: the instruction directly IN FRONT of the expression counts too.
+        /// The sum of an address with displacement or index that is worked out here for the first time stands there: harmless, unless its pointer
+        /// is read in the same expression.  Else it is the statement in front: a plain read `v = [x]`, a copy `[y] = [x]` and a call whose result
+        /// nobody takes keep the store whole; a value that was worked out (its result is a temporary), a call's result and a label do not</summary>
+        bool cut(long i, St s, N m) {
+            if (any(m.a, x => x is not null && x.walk().Any(y => y.op == "m"))) return false;
+            long p = B[i].S.Index(s);
+            bool here(N q) => q.op == "m" && q.mem == m.mem && repr(q.a) == repr(m.a);
+            if ((m.mem.d != 0 || m.a[1] is not null) && !any(B[i].S.Cut(0, p), t => t.nodes().Any(here) || t.kind == "store" && here(t.dn))) return true;
+            if (p == 0) return true;
+            var u = B[i].S[p - 1]; var e = u.e;
+            if (u.kind == "eff") return false;
+            while (e is { op: "cv" } && e.a[0]!.T.n == e.T.n && e.a[0]!.T.c != 5 && e.T.c != 5) e = e.a[0];
+            return e is not { op: "m" } || !alias(e, m);
+        }
+        /// <summary>SmdResizeWorthIt 10142330: an AND of 4 bytes gets 1 byte wide for a compare only, one of 2 or of 8 bytes always when its reader takes 1 byte.  What a
+        /// `return` hands back is no conversion in the tree but a narrower read of the temporary, so OptPushShortConvert 1004c6a0 does not meet it:
+        /// `return (u1)(x &amp; 1)` is `and eax,1`.  `and al,1` in front of the `ret` was done in the 1 or 2 bytes of a bit field's unit, came through a variable
+        /// of 1 byte (two arms, an inlined accessor), or had 8 bytes.  Written with 8 bytes it gives the code of all of them.
+        /// Only where no way to a `ret` sets rax last by an `and` of another width: there the tree does not say which return is meant</summary>
+        public void rets() {
+            narrows = 0;
+            if (opts.Get("nar") == "0") return;
+            Lst<St> R = [];
+            foreach (var s in sts()) {
+                if (s.kind != "ret" || s.e is null || s.e.T.n != 1) continue;
+                var e = s.e;
+                while (e.op == "cv" && e.a[0]!.T.n == 1 && e.a[0]!.T.c != 5) e = e.a[0]!;
+                if (e.op == "b" && e.i == AND && e.T.n == 1) R.Add(s);
+            }
+            if (R.Count == 0) return;
+            Set<long> W = [];
+            foreach (var d in raxes()) if (ins[d].mn == "and") W.Add(ins[d].ops[0].w);
+            if (W.Count != 1 || !W.Has(8)) return;
+            foreach (var s in R) {
+                var e = s.e!;
+                while (e.op == "cv" && e.a[0]!.T.n == 1) e = e.a[0]!;
+                N wide(N x) => x.op == "c" ? C((Int)x.x & 255, 8) : new N("cv", [x], (2, 8));
+                s.e = new N("cv", [B(AND, wide(e.a[0]!), wide(e.a[1]!), 8, 2)], (e.T.c == 1 ? 1 : 2, 1));
+                narrows += 1;
+            }
+            scan();
+        }
+        /// <summary>the instructions that set rax last on some way to a `ret`</summary>
+        Set<long> raxes() {
+            Set<long> D = [], seen = []; Lst<(long b, long k)> todo = [];
+            foreach (var (k, x) in enumerate(ins)) if (x.mn == "ret" && blk.Has(k)) todo.Add((blk[k], k));
+            while (todo.Count > 0) {
+                var (b, k) = todo.Pop();
+                if (lastwrite("rax", k, B0[b].start) is long d) D.Add(d);
+                else foreach (var p in B0[b].pred) if (!seen.Has(p)) { seen.Add(p); todo.Add((p, B0[p].end)); }
+            }
+            return D;
         }
         /// <summary>could GoptSingleUseCopyPropLegal 1009b880 put the value of statement d (block i, position p) into its only reader u
         /// (block j, position q)?  Nothing on the ways between them may change what the value is made from; no loop is entered</summary>
@@ -899,6 +1117,12 @@ public static partial class rclow {
                 return Py.on(V) && fdiv(min(V), 8) <= @params.Count + 1 && opts.Get("lone") != "0" ? false : null;
             }
             return any(new long[] { 8, 16, 24, 32 }, c => c < max(S) && !U.Has(c));
+        }
+        /// <summary>is this the home cell of a parameter of at most 4 bytes?  ColorStackElements 100e1b40 (l. 57-58, 92) offers a local as many bytes as the parameter has, rounded up to 4:
+        /// what lies there has at most 4 (option homew)</summary>
+        public bool narrow(long e) {
+            long i = fdiv(e - 8, 8);
+            return opts.Get("homew") != "0" && 0 <= i && i < min(4, pweb.Count) && size.Get(pweb[i], 8) <= 4;
         }
         /// <summary>is the function built for speed?  The bit MscProcessPragstat 10189b30 takes from the function's options (/Ot, /Os)</summary>
         // rclow.py:844  (types not seen at run time)
@@ -1110,6 +1334,7 @@ public static partial class rclow {
             foreach (var c in dec.calls) {
                 Lst<(Val, (long, long))> L = [];
                 var (x, k) = (c.call, c.ins!.Value);
+                if (cutoff.Has(k)) continue;
                 sigs[k] = x.sig;
                 if (x.sig is null || x.sig.src == "live-") loose.Add(k);
                 var rsp = x.rsp;
@@ -1148,6 +1373,7 @@ public static partial class rclow {
             if (ret is (0, 4) or (1, 4) or (2, 4) && any(
                     enumerate(ins), t => t.x.text == "mov eax, eax" && ins[last(t.i)].mn == "ret"))
                 ret = (2, 8);                                 // a 4-byte value extended for its reader: the result has 8 bytes
+            if (mcpy.Count > 0 && any(raxes(), mcpy.Has)) ret = null;      // the way through the loop left its counter in rax: nothing is handed back
         }
         /// <summary>was register r last set for the address of a thread-local variable (`mov ecx,[_tls_index]; mov rax,gs:[58h]; mov edx,offset;
         /// mov rax,[rax+rcx*8]; .. [rdx+rax]`)?  The compiler made that value for itself: it is no argument of the call k</summary>
@@ -1333,9 +1559,58 @@ public static partial class rclow {
                 L.Extend(C_);
                 outs += 1;
             }
+            if (opts.Get("outj") != "0") foreach (var (k, L) in args.Items) jumped(k, L);
         }
+        /// <summary>the fifth and later arguments of a last call that became a jump (option outj).  LoCheckCallRetToJmp 1016cfe0 allows that for a call with stack arguments when the own parameter area is as large, each of them is
+        /// moved into its place between the last call or branch and the call (or the callee is known not to use it), and the own parameter of that number is not read behind that move.  LoFinalTryCallRetToJmp 1016cba0 then
+        /// makes the cell of that own parameter the target of the move, or takes the move out when it only puts the own parameter back in the same width (ArgumentIsSameSlotParameter 1016dad0).  So in front of the jump a
+        /// store into such a cell that nothing reads any more is an argument, the cells below it without a store hold own parameters handed on, and the function has as many parameters itself.  Probe tj1.cpp</summary>
+        void jumped(long k, Lst<(Val, (long, long))> L) {
+            if (ins[k].mn != "jmp" || L.Count > 4 || cutoff.Has(k)) return;
+            var S = new Dict<long, (long, long)>(); var seen = new Set<long>();
+            for (long j = k - 1; j >= B0[blk[k]].start && ins[j].mn != "call"; j--) {
+                var x = ins[j];
+                foreach (var (i, o) in enumerate(x.ops)) {
+                    if (o.k != "m" || soff(o, j) is not long at || at < 0x28) continue;
+                    bool st = i == 0 && x.mn.StartsWith("mov") && !Py.on(o.index) && !x.@lock && o.w <= 64;
+                    if (st && !seen.Has(at) && mod(at, 8) == 0) S[at] = (x.mn is "movss" or "movsd" ? 5 : 0, fdiv(o.w, 8));
+                    seen.Add(at);
+                }
+            }
+            if (S.Count == 0 || S.Keys.Any(at => any(enumerate(ins), t => t.x.mn == "lea" && t.x.ops[1].k == "m" && soff(t.x.ops[1], t.i) == at))) return;
+            long n = fdiv(max(S.Keys) - 8, 8) + 1;
+            while (@params.Count < n) @params.Add(@params.Count < 4 ? (rcfn.ARG_G[@params.Count], (1, 8)) : (new Tup("s", 8 + 8 * @params.Count), null));
+            for (long i = L.Count; i < 4; i++) {
+                var d = lastwrite(rcfn.ARG_G[i], k, B0[blk[k]].start); var f = lastwrite(rcfn.ARG_X[i], k, B0[blk[k]].start);
+                if (f is not null && (d is null || d < f)) L.Add((rcfn.ARG_X[i], (5, ins[f.Value].mn.EndsWith("sd") ? 8 : 4)));
+                else if (d is null && @params[i].Item1.IsStr && ((string)@params[i].Item1).StartsWith("xmm")) L.Add((@params[i].Item1, @params[i].Item2 ?? (5, 4)));
+                else L.Add((rcfn.ARG_G[i], (0, d is not null && ins[d.Value].ops[0] is { k: "r", w: < 64 } ? 4 : 8)));
+            }
+            for (long i = 4; i < n; i++) L.Add((new Tup("s", 8 + 8 * i), S.Get(8 + 8 * i, @params[i].Item2 ?? (0, 8))));
+            outs += 1;
+        }
+        /// <summary>end of the area for outgoing arguments a jump with stack arguments asks for: it was a call when the frame was laid out</summary>
+        public Lst<long> jumpargs() => fn.frame == 0 ? [] : list(args.Items.Where(q => q.v.Count > 4 && ins[q.k].mn == "jmp").Select(q => -fn.frame + 8 * q.v.Count));
         /// <summary>the option esc: offsets of the frame whose address is taken</summary>
         static Set<long> nums(Val v) => v.IsNone ? [] : set(v.As<Lst<Val>>()!.Select(x => (long)x));
+
+        /// <summary>a struct handed over by value in a register. ComputeAddressTaken 1010be60 marks every parameter of the entry's list whose type class is 6 or 7 (struct, class, union; 1, 2, 4 or 8 bytes) as address taken, whatever is
+        /// done with it: it is no register candidate, lives in its home cell, is read from there again behind every call, and the function has no tail call. A scalar kept in its home cell is a spill of the allocator (NColor), which takes
+        /// a callee-saved register as long as one is free. So: stored in front of the prologue, address not taken by the code, read from the cell, a callee-saved register left over. Option bycell: "0" off, "1" also when none is left; the other sign of such a parameter, a tail call that is missing: stays()</summary>
+        /// <summary>does the function call itself?  Lower 10144c70 marks it (function +0xe8 bit 0x1000) when a call left after lowering names it, and NColMdPerFuncInit 100925b0 then takes r12 .. r15 out of the usable registers</summary>
+        public bool selfcall() => ins.Any(x => x.mn == "call" && x.ops.Count > 0 && x.ops[0].k != "r" && (x.ops[0].target ?? x.ops[0].val) == fn.va);
+        void bycell(Set<long> esc, Dict<long, long> hwid, Set<string> kept, Dict<long, (Set<long>, Set<long>)> wide) {
+            (byst, bycells) = (new(), 0);
+            foreach (var i in range(min(4, @params.Count))) {
+                long o = 8 + 8 * i;
+                if (!hwid.TryGet(o, out long n) || n is not (1 or 2 or 4 or 8) || !@params[(int)i].Item1.IsStr || ((string)@params[(int)i].Item1).StartsWith("xmm")) continue;
+                if (any(esc, e => o <= e && e < o + 8) || !any(wide.Items, q => o <= q.k && q.k < o + 8 && Py.on(q.v.Item2)) || any(wide.Items, q => o + n <= q.k && q.k < o + 8)) continue;
+                bool free = kept.Count < (selfcall() ? 4 : 8);
+                bycells |= free ? 1L : 2L;
+                if (opts.Get("bycell") == "0" || !free && opts.Get("bycell") != "1") continue;
+                esc.Add(o); byst[i] = n;
+            }
+        }
 
         /// <summary>frame memory: objects whose address is taken, and slots (spilled values, saved registers)</summary>
         // rclow.py:1282
@@ -1343,6 +1618,8 @@ public static partial class rclow {
             var esc = nums(opts.Get("esc")); var acc = new Dict<long, Set<long>>(); Set<long> saves = []; Set<string> dirty; var points = new Dict<long, Lst<(long, bool)>>(); Set<long> got = [];
             var wide = new Dict<long, (Set<long>, Set<long>)>();                      // frame offset -> (widths written, widths read)
             homed = set(range(4, @params.Count).Select(i => 8 + 8 * i));
+            Dict<long, long> hwid = new();                    // home cell filled in front of the prologue -> width of the store
+            Set<string> kept = [];                            // the general callee-saved registers the function uses
             foreach (var b in fn.blocks)                      // the address of the thread's block put away: a cell of the compiler
                 foreach (var (k, x, T) in tlsregs(b.start, b.end))
                     if (x.mn == "mov" && x.ops[0].k == "m" && x.ops[1].k == "r" && T.Has(x.ops[1].reg!) && soff(x.ops[0], k) is not null)
@@ -1390,6 +1667,7 @@ public static partial class rclow {
                             long? o = mn == "push" ? fn.rsp[k]!.Value - 8 : x.ops[0].k == "m" ? soff(x.ops[0], k) : null;
                             if (o is not null) {
                                 saves.Add(o.Value);
+                                if (!r.reg!.StartsWith("xmm")) kept.Add(r.reg!);
                                 if (mn == "push") pushed.Add(o.Value);
                             }
                         }
@@ -1398,11 +1676,12 @@ public static partial class rclow {
                         var o = soff(x.ops[0], k);
                         if (fn.rsp[k] == 0 && any(enumerate(@params), t => t.x.Item1 == x.ops[1].reg && !dirty.Has((string)t.x.Item1) && o == 8 + 8 * t.i))
                             // in front of the prologue; a store behind it belongs to a local that shares the cell
-                            homed.Add(o!.Value);
+                            { homed.Add(o!.Value); hwid[o!.Value] = fdiv(x.ops[0].w, 8); }
                     }
                     dirty.Update(written(x));
                 }
             }
+            bycell(esc, hwid, kept, wide);
             foreach (var i in range(@params.Count)) {         // a parameter on the stack only float instructions read
                 var (loc, t) = @params[i];
                 if (loc.IsTup && t is null && stacked[(long)loc[1]].Count == 1 && !stacked[(long)loc[1]].Has(null)) @params[i] = (loc, next(stacked[(long)loc[1]]));
@@ -1471,7 +1750,7 @@ public static partial class rclow {
             }
             slots = set(acc.Where(o => inobj(o) is null));
             this.saves = saves;
-            (fits, under) = (0, 0);
+            (fits, under) = (0, 0); algn.Clear(); byv.Clear(); split.Clear();
             if (fn.eh is not null || opts.Get("fit") == "old" || !partition(Py.on(opts.Get("fit")) ? (string)opts["fit"] : "0")) members(@params.Count);
             // a local gets the home cell of a parameter only when that one is read as a plain operand on every way
             // (MdmFlagUnsafeForStackPackParams 10072750), else the first cell behind the homes of all parameters: a local
@@ -1488,10 +1767,27 @@ public static partial class rclow {
         // rclow.py:1414
         public bool partition(string how) {
             var (floor, area, C) = rcframe.cells(this);
+            if (opts.Get("nospill") == "0") foreach (var c in C) c.hold = false;
+            // 16 bytes that go through memory although an xmm register a call leaves alone is free: a struct aligned to 16.  LoIsXmmMbMove 100464e0 answers "one xmm move" for 16 bytes only when both sides are known to
+            // be aligned to 16, and with one such side the block copy still goes through xmm (CgiGcpuMemcpyBlkMovAlignedXMMUnrollWorthIt 10153860: the larger alignment of the two decides); at 8 it is cut into moves
+            // of 8 bytes, which end up in registers.  Such an object was handed by value to an expanded function (MdmTransformArgs 100dfda0 makes a temporary of that alignment) or declared so: the same code
+            if (opts.Get("x16") != "0")
+                foreach (var c in C)
+                    if (c.w == 16 && c.hold && !c.esc && c.mix == 0 && c.rd != 0 && c.wr != 0 && mod(floor + c.off + 8, 16) == 0 && whole16(floor + c.off)) {
+                        byv.Add(floor + c.off);
+                        c.hold = false;                       // it may stand alone; a member of a larger object it is when the partition says so
+                    }
+            void aside() {
+                foreach (long e in byv) (objs[e], algn[e]) = (16, 16);
+                slots = set(acc.Where(o => inobj(o) is null));
+            }
+            if (byv.Count > 0 && C.Count < 2) { aside(); return true; }
             if (C.Count < 2) return false;
-            var key = new Tup(va, floor, area, new Tup([.. C.Select(c => (Val)new Tup(c.off, c.w, c.n, c.at, c.esc, c.rd, c.wr, c.mix))]),
-                new Tup([.. sorted(said.Items.Where(q => q.k < 0).Select(q => (q.k - floor, q.v))).Select(q => (Val)new Tup(q.Item1, q.v))]));
-            if (!FITS.Has(key)) FITS[key] = rcframe.fit(area, C, new Dict<long, long>(said.Items.Where(q => q.k < 0).Select(q => (q.k - floor, q.v))), best: 5);
+            var most = this.most(C);
+            var key = new Tup(va, floor, area, new Tup([.. C.Select(c => (Val)new Tup(c.off, c.w, c.n, c.at, c.esc, c.rd, c.wr, c.mix, c.hold))]),
+                new Tup([.. sorted(said.Items.Where(q => q.k < 0).Select(q => (q.k - floor, q.v))).Select(q => (Val)new Tup(q.Item1, q.v))]), opts.StrOr("altab", "")!, opts.StrOr("almore", "")!, opts.StrOr("shared", "")!, opts.StrOr("mult8", "")!);
+            if (!FITS.Has(key)) FITS[key] = rcframe.fit(area, C, new Dict<long, long>(said.Items.Where(q => q.k < 0).Select(q => (q.k - floor, q.v))), best: 5, table: opts.StrOr("altab", "") is { Length: > 0 } tb ? double.Parse(tb, System.Globalization.CultureInfo.InvariantCulture) : 4.0,
+                more: opts.Get("almore") == "0" ? 0 : 4.0, most: opts.Get("shared") == "0" ? null : most, whole8: opts.Get("mult8") != "0");
             var F = FITS[key];
             if (!Py.on(F)) return false;
             fits = F.Count;
@@ -1499,9 +1795,43 @@ public static partial class rclow {
                 objs.Del(e);
                 said.Pop(e, 0);
             }
-            foreach (var (i, n, s, z, _) in F[min(int64(how), F.Count - 1)].Item2)
-                if (n > 1 || C[i].esc || C[i].mix != 0 || z != C[i].w || s != C[i].off) objs[floor + s] = z;
+            long end = 0;
+            var O = F[min(int64(how), F.Count - 1)].Item2; split.Clear();
+            if (opts.Get("shared") != "0") foreach (int x in rcframe.apart(C, O, most)) split.Add(floor + O[x].Item3);
+            foreach (var (i, n, s, z, a) in O) {
+                long by = rcil2c.Printer.bysize(z); bool hole = a > by && -fdiv(-end, by) * by != s;
+                end = s + z;
+                if (n > 1 || C[i].esc || C[i].mix != 0 || z != C[i].w || s != C[i].off) {
+                    objs[floor + s] = z;
+                    // more than the size table gives is written only where the place proves it, a hole the smaller alignment would not leave: a struct handed over by value (MdmTransformArgs 100dfda0: at least
+                    // 16), one of 16 bytes copied from object to object (LoIsXmmMbMove 100464e0 makes both 16), one declared so
+                    if ((a < by || hole && opts.Get("decup") != "0") && opts.Get("decal") != "0") algn[floor + s] = a;
+                    foreach (long e in byv.ToLst()) if (floor + s <= e && e < floor + s + z && (n > 1 || floor + s != e || z != 16)) byv.Remove(e);
+                }
+            }
             slots = set(acc.Where(o => inobj(o) is null));
+            if (byv.Count > 0) aside();
+            return true;
+        }
+        /// <summary>own structs of 16 bytes aligned to 16 that are only copied as a whole (option x16)</summary>
+        public Set<long> byv = [];
+        /// <summary>is the cell at the frame offset e only moved, 16 bytes at a time, from and to memory</summary>
+        bool whole16(long e) {
+            for (int k = 0; k < ins.Count; k++) {
+                var x = ins[k];
+                foreach (var (i, o) in enumerate(x.ops)) {
+                    if (o.k != "m" || soff(o, k) is not long at || at >= e + 16 || at + max(fdiv(o.w, 8), 1) <= e) continue;
+                    if (at != e || !x.mn.StartsWith("mova", "movu", "movdq") || x.ops[1 - i] is not { k: "r" } r || !r.reg!.StartsWith("xmm")) return false;
+                    int step = i == 0 ? -1 : 1; bool ok = false;                 // the other half of the copy: the next instruction with this register
+                    for (int j = k + step; 0 <= j && j < ins.Count && !ok; j += step) {
+                        var y = ins[j];
+                        if (y.mn is "call" or "ret" || !y.ops.Any(p => p.k == "r" && p.reg == r.reg)) { if (y.mn is "call" or "ret") break; continue; }
+                        if (!y.mn.StartsWith("mova", "movu", "movdq") || y.ops[i == 0 ? 1 : 0].k != "m") return false;
+                        ok = true;
+                    }
+                    if (!ok) return false;
+                }
+            }
             return true;
         }
         /// <summary>a struct stays in memory when the address of one member is taken: the cells in front of an object may be
@@ -1510,7 +1840,7 @@ public static partial class rclow {
         // rclow.py:1438
         public void members(long n) {
             var call = list(args.Where(k => ins[k].mn == "call" && fn.rsp.Get(k) is not null).Select(k => fn.rsp[k]!.Value + 0x20));
-            long floor = max(call + list(args.Values.SelectMany(L => L).Where(q => q.Item1.IsTup).Select(q => (long)q.Item1[1] + 8)) + new Lst<long> { -fn.frame });
+            long floor = max(call + list(args.Values.SelectMany(L => L).Where(q => q.Item1.IsTup && (long)q.Item1[1] < 0).Select(q => (long)q.Item1[1] + 8)) + jumpargs() + new Lst<long> { -fn.frame });
             under = 0; string how = (string)opts.Get("under", "");
             var S = set(slots.Where(o => floor <= o && o < 0 && !saves.Has(o)));
             long home = count(set(objs) | slots, o => 8 <= o && o < 0x28 && !homed.Has(o) && !saves.Has(o));
@@ -1574,7 +1904,7 @@ public static partial class rclow {
                 if (ix is null && slots.Has(off.Value)) return new N("r", null, T, new Tup("s", off));
                 return new N("m", [null, ix], T, new Mem(LOG[o.scale], 0, null, off));
             }
-            long d = o.disp + bias.Get((k, o.@base!), 0);
+            long d = o.disp + bias.Get((k, o.@base!), 0) + (Py.on(o.index) ? o.scale * bias.Get((k, o.index!), 0) : 0);
             return new N("m", [Py.on(o.@base) ? rd(o.@base, 8) : null, ix], T, new Mem(LOG[o.scale], d, null, null));
         }
         // rclow.py:1502
@@ -1724,11 +2054,68 @@ public static partial class rclow {
                 fn.blocks.Remove(q);
             }
         }
+        /// <summary>the calls of memcpy whose way through the loop of 16-byte moves is cut off (blockcopies): instruction numbers</summary>
+        readonly Set<long> mcpy = [];
+        /// <summary>the instructions of the ways taken out (blockcopies)</summary>
+        readonly Set<long> cutoff = [];
+        /// <summary>`or rX,rY; and eX,0xf; jne C; loop of eight aligned 16-byte moves; the rest of the size in moves of 16, 8, 4, 2, 1; jmp E; C: call memcpy; E:` is ONE copy with a constant size above 0x80
+        /// (memcpy, or a struct assignment): CgiMemcpy 10152e80 asks CgiBestBlockIntrinExpansionMethod 101533f0; its method 6 (size class 1 to 4, when optimizing for speed) is CgiXmmLoopForBlockIntrin
+        /// 10154110: both addresses are tested at run time, the loop moves 0x80 bytes a turn, other addresses go to the library.  The way through the loop is taken out, the call stays and is written as
+        /// the intrinsic (cleared); without that the test looks like a masked variable of the source (hold)</summary>
+        void blockcopies() {
+            copies16 = mcpy.Count;
+            if (opts.Get("mcpy") == "0") return;
+            var by = fn.blocks.ToDict(b => b.idx, b => b);
+            foreach (var b in list(fn.blocks)) {
+                if (!by.Has(b.idx) || b.term != "jcc" || b.succ.Count != 2 || b.end - b.start < 3 || ins[b.end - 1].mn != "jne" || b.succ[0] == b.succ[1]) continue;
+                long a = -1, o = -1;
+                for (long j = b.end - 2; j >= b.start && a < 0; j--) if (SETS.Contains(ins[j].mn)) a = j;
+                if (a < 0 || ins[a] is not { mn: "and" } m || m.ops[0] is not { k: "r" } r || m.ops[1].k != "i" || m.ops[1].val != 15) continue;
+                for (long j = a - 1; j >= b.start && o < 0; j--) if (written(ins[j]).Contains(r.reg!)) o = j;
+                if (o < 0 || ins[o] is not { mn: "or" } q || q.ops[0].w != 64 || q.ops[1] is not { k: "r", w: 64 }) continue;
+                if (by.Get(b.succ[0]) is not { } C || by.Get(b.succ[1]) is not { } F || !turn(F, by)) continue;
+                long call = next(range(C.start, C.end).Where(j => ins[j].mn == "call" || j == C.end - 1 && C.term == "tail"), -1);
+                if (call < 0) continue;
+                fn.sw_ins.Add(b.end - 1);
+                var old = reach(b.idx, by);
+                (b.succ, b.term) = ([C.idx], "jmp");
+                var now = reach(fn.blocks[0].idx, by);
+                foreach (var x in list(fn.blocks)) if (old.Has(x.idx) && !now.Has(x.idx)) { fn.blocks.Remove(x); by.Del(x.idx); cutoff.Update(range(x.start, x.end)); }
+                foreach (var x in fn.blocks) x.pred = list(x.pred.Where(i => by.Has(i) && by[i].succ.Contains(x.idx)));
+                mcpy.Add(call);
+                copies16 += 1;
+            }
+            if (cutoff.Count == 0) return;
+            ins = list(ins);                                  // a list of our own: the function itself stays whole
+            foreach (var k in cutoff) ins[k] = new rcfn.Ins { idx = k, addr = ins[k].addr, size = ins[k].size, mn = "nop", ops = [], raw = ins[k].raw, text = "nop" };
+        }
+        /// <summary>the blocks that can be reached from i</summary>
+        static Set<long> reach(long i, Dict<long, rcfn.Block> by) {
+            Set<long> seen = [i]; Lst<long> todo = [i];
+            while (todo.Count > 0) foreach (var j in by[todo.Pop()].succ) if (by.Has(j) && !seen.Has(j)) { seen.Add(j); todo.Add(j); }
+            return seen;
+        }
+        /// <summary>does F lead into the loop of CgiXmmLoopForBlockIntrin: nothing but moves of 16 bytes (eight loads and eight stores; none where the copy is never read and the stores went as dead), both
+        /// addresses go on by 0x80, `dec; jne`</summary>
+        bool turn(rcfn.Block F, Dict<long, rcfn.Block> by) {
+            var L = F.succ.Contains(F.idx) ? F : F.succ.Count == 1 ? by.Get(F.succ[0]) : null;
+            if (L is null || !L.succ.Contains(L.idx)) return false;
+            long on = 0, dec = 0;
+            for (long j = L.end - 1; j >= L.start; j--) {
+                var x = ins[j];
+                if (x.mn is "jne" or "nop" || x.mn == "movaps") continue;
+                if (x.mn == "dec") dec += 1;
+                else if (x.mn == "lea" && x.ops[1].disp is 0x80 && x.ops[1].index is null && x.ops[1].@base == x.ops[0].reg || x.mn == "add" && x.ops[1].val is 0x80 || x.mn == "sub" && x.ops[1].val is -0x80) on += 1;
+
+                else return false;
+            }
+            return on == 2 && dec == 1;
+        }
         // rclow.py:1648
         public void build() {
             (B, order) = (new(), []);
             var lead = new Dict<long, Lst<long>>();
-            (bias, deps, arms, fork) = (new(), 0, 0, null);
+            (bias, deps, arms, fork, armb) = (new(), 0, 0, null, []);
             nid = max(fn.blocks.Select(b => b.idx)) + 1;
             var end = new Dict<long, long>();
             var guards = set(fn.switches.Values.Where(f => f.guard is not null).Select(f => f.guard!.Value));
@@ -1739,6 +2126,7 @@ public static partial class rclow {
             var front = new Dict<long, Lst<long>>();
             foreach (var (K, a, t) in sunk.Values) (front[a], front[t]) = (K, K);
             sinks = sum(sunk.Values, q => q.Item1.Count);
+            var early = infront(); fronts = early.Count;
             foreach (var b in fn.blocks) {
                 var q = new Blk(b.idx);
                 (q.succ, q.pred, q.term) = (list(b.succ), list(b.pred), b.term);
@@ -1750,11 +2138,14 @@ public static partial class rclow {
                 var K = list(range(b.start + n, b.end).Where(k => !fn.sw_ins.Has(k) &&
                     !fn.chkstk.Has(k) && !guards.Has(k)));
                 foreach (var k in front.Get(b.idx, [])) step(ins[k], k, b);           // what both arms had at their head
+                if (b.idx == fn.blocks[0].idx) foreach (var k in early) { blk[k] = b.idx; step(ins[k], k, b); }
+                else if (early.Count > 0) K = list(K.Where(k => !early.Contains(k)));
                 if (sunk.Has(b.idx)) K = list(K.Where(k => !sunk[b.idx].Item1.Contains(k)));
                 (long, bool)? over = cross.Opt(b.idx);
                 if (over is not null && K.Contains(over.Value.Item1) && K[-1] == b.end - 1) K.Remove(over.Value.Item1);
                 else over = null;
                 foreach (var k in fn.eh is null ? moved(K) : K) {
+                    if (folded.Contains(k)) continue;
                     if (marks.Has(k)) S.Add(new St("eff", default, new N("call", null, (0, 8), new Call(0xe001 + marks[k], -1, [], 0)), k));
                     if (fn.eh?.pin is not null && fn.eh.pin.Has(k)) {                 // FUN_eaXX(p): the address of an object for the cleanup code
                         var (m, reg) = fn.eh.pin[k];
@@ -1764,7 +2155,7 @@ public static partial class rclow {
                         S.Add(new St("eff", default, new N("call", null, (0, 8), new Call(0xe801, -1, [], 0)), k));
                     if (ins[k].mn.StartsWith("cmov") && ins[k].mn != "cmovo") {
                         arms += 1;
-                        if (opts.Get("cond") != "sel" && !nested(k)) {
+                        if (opts.Get("cond") != "sel" && !nested(k) && !asked(k) && !bytearm(k)) {
                             q = arm(q, k);
                             S = q.S;
                             continue;
@@ -1818,7 +2209,7 @@ public static partial class rclow {
                 var f = next(range(j - 1, b.start - 1, -1).Where(k => SETS.Has(ins[k].mn)).Select(k => (long?)k), null);
                 if (h is null || f is null) continue;
                 var x = ins[h.Value];
-                if (!(x.mn is "mov" or "lea" or "movzx" or "movsx" or "movsxd" or "movabs") || x.ops[0].k != "r" || x.ops[0].w != w) continue;
+                if (!(x.mn is "mov" or "lea" or "movzx" or "movsx" or "movsxd" or "movabs") || x.ops[0].k != "r" || x.ops[0].w != w && !zeroed(h.Value, q.start)) continue;
                 var R = reads(x.ops.Cut(1), x.ops.Cut(1));
                 var Z = ins.Cut(h + 1, j);
                 if (any(Z, z => touches(z, r) || Py.on(R & set(written(z))) || z.mn == "call")) continue;
@@ -1834,6 +2225,19 @@ public static partial class rclow {
                 @out[b.idx] = (h.Value, first);
             }
             return @out;
+        }
+        /// <summary>crossw: the two arms have 8 and 4 bytes, the one of 4 puts a constant into the register (`mov r32,C`, or a move from a register that
+        /// holds one).  FgCrossJumpRemove 100b58e0 asks for the same target leaf (Tuple::AreSameFinalLeaf 100b55e0: same register, compatible type); the
+        /// 4-byte form of an 8-byte constant is only how the instruction is written.  `xor r,r` is never a side: it reads the register
+        /// it sets (probe cw4: a2 against a9; none in 8,000 functions).  A value widened from 4 bytes on one side: both sources give the same bytes (cw3).
+        /// `p ? p + 16 : 0`, the cast to a second base class, is of this kind; as `v = p + 16; if (!p) v = 0;` it would be a conditional move (MscQuestionCanBuild 1004e420 takes one
+        /// assignment over the target itself, QuesNoJumpsNeeded 10045050 l.27-31 turns an arm that is computed away)</summary>
+        bool zeroed(long h, long y) {
+            bool konst(long k) {
+                var x = ins[k];
+                return x.ops[1].k == "i" && x.mn == "mov" && x.ops[1].val >= 0 || x.ops[1].k == "r" && x.mn == "mov" && setto(x.ops[1].reg!, blk[k], k - 1);
+            }
+            return opts.Get("crossw") != "0" && (ins[h].ops[0].w == 64 && ins[y].ops[0].w == 32 && konst(y) || ins[h].ops[0].w == 32 && ins[y].ops[0].w == 64 && konst(h));
         }
         /// <summary>{block: ([instruction ..], arm, arm)}: FgTryHeadMerge 100b4540 moves what both arms of a branch begin with (equal
         /// instructions, FgMdInstrsMatch 100b53a0, in any order the dependences allow) in front of the compare, or between compare
@@ -1909,6 +2313,63 @@ public static partial class rclow {
             }
             return x.mn is "mul" or "div" or "idiv" or "cdq" or "cqo" or "cdqe" or "cwde" && r is "rax" or "rdx" || x.rep && r is "rax" or "rcx" or "rsi" or "rdi";
         }
+        /// <summary>What stood in front of the function's first test (instructions of the block behind it).  MdmEarlyExits 10252c60: a test of incoming registers nobody has written, or of constants,
+        /// that leads straight to the epilogue goes to the very top; the prologue and all that stood between it and the test (at most 8 tuples with the test, no call, no store through a pointer or into a
+        /// global) follow behind its jump.  The order of the bytes says nothing then, the saves do: MscShrinkWrap 10085330 saves a callee-saved register at the first block that names it, so a register
+        /// the prologue itself saves (pushed, or put into its home cell in front of the stack allocation) was given its value in front of the test.  A parameter that lives in such a register is no
+        /// statement of the source.  With the value go the instructions it needs and those that must stay in front of them</summary>
+        Lst<long> infront() {
+            string how = (string)opts.Get("front", ""); frontq = false;
+            if (how == "0" || fn.eh is not null || fn.blocks.Count < 3) return [];
+            var b = fn.blocks[0];
+            if (b.term != "jcc" || b.end - b.start != 2 || b.succ.Count != 2 || !(ins[b.start].mn is "cmp" or "test" || ins[b.start].mn.Contains("comis"))) return [];
+            if (B0.Get(b.succ[0]) is not { } X || B0.Get(b.succ[-1]) is not { } F || ins[X.start].mn != "ret" || F.pred.Count != 1) return [];
+            var lead = range(F.start, F.end).Where(k => ins[k].mn == "push" || ins[k].mn == "sub" && ins[k].ops[0].reg == "rsp").ToLst();
+            if (lead.Count == 0) return [];
+            var regs = new Lst<string>(); var made = new Set<string>(); Set<long> own = new(lead);
+            for (long k = F.start; k <= lead[-1]; k++) {
+                var x = ins[k]; var r = x.ops[-1];
+                if (r.k == "r" && rcfn.SAVED.Contains(r.reg!) && !made.Has(r.reg!) && (x.mn == "push" || x.mn == "mov" && x.ops[0].k == "m" && x.ops[0].@base == "rsp")) { regs.Add(r.reg!); own.Add(k); }
+                foreach (var w in written(x)) made.Add(w);
+            }
+            var K = new Set<long>();
+            foreach (string r in regs) {
+                if (range(F.start, F.end).Where(k => !own.Has(k) && (written(ins[k]).Contains(r) || touches(ins[k], r))).Select(k => (long?)k).FirstOrDefault() is not long k0 || !written(ins[k0]).Contains(r)) continue;
+                Lst<long> chain = [k0];                              // `mov ebx,edx; shl rbx,5; add rbx,[rcx+8]`: one value
+                for (long k = k0 + 1; k < F.end; k++) {
+                    if (written(ins[k]).Contains(r) && touches(ins[k], r)) chain.Add(k);
+                    else if (written(ins[k]).Contains(r) || touches(ins[k], r)) break;
+                }
+                var x0 = ins[k0];
+                // a parameter that lives in the register, whatever is done with it behind the test; not when a 4-byte move is read with 8 bytes: that is the extension of a value
+                if (x0.mn is "mov" or "movaps" && x0.ops[1].k == "r" && !range(F.start, k0).Any(k => written(ins[k]).Contains(x0.ops[1].reg!)) &&
+                    (chain.Count == 1 || how != "1" && (x0.ops[0].w == 64 || ins[chain[1]].ops.All(o => o.k != "r" || o.reg != r || o.w <= 32)))) { frontq |= chain.Count > 1; continue; }
+                var P = new Set<long>(chain);
+                for (bool more = true; more;) {
+                    more = false;
+                    for (long s = F.start; s < P.Max(); s++) {
+                        if (P.Has(s) || own.Has(s)) continue;
+                        if (!P.Any(k => k > s && (written(ins[s]).Any(w => touches(ins[k], w) || written(ins[k]).Contains(w)) || written(ins[k]).Any(w => touches(ins[s], w))))) continue;
+                        P.Add(s); more = true;
+                    }
+                }
+                if (P.Count + K.Count > 7 || P.Any(k => !HEADS.Has(ins[k].mn) || ins[k].ops[0].k != "r" || written(ins[k]).Any(w => w == "rsp" || touches(ins[b.start], w)))) continue;
+                bool load = P.Any(k => ins[k].mn != "lea" && ins[k].ops.Cut(1).Any(o => o.k == "m"));
+                if (load && range(F.start, P.Max()).Any(k => !P.Has(k) && (ins[k].mn == "call" || Py.on(ins[k].ops) && ins[k].ops[0].k == "m" && ins[k].ops[0].@base != "rsp" && !(ins[k].mn is "cmp" or "test" or "push")))) continue;
+                if (P.Any(flagged1)) continue;
+                K.Update(P);
+            }
+            return sorted(K);
+            // does something behind read the flags the instruction leaves?
+            bool flagged1(long k) {
+                if (!SETS.Has(ins[k].mn)) return false;
+                for (long m = k + 1; m < F.end; m++) {
+                    if (ins[m].mn is "adc" or "sbb" || ins[m].mn.StartsWith("cmov", "set") || ins[m].mn[0] == 'j' && ins[m].mn != "jmp") return true;
+                    if (SETS.Has(ins[m].mn) || ins[m].mn == "call") return false;
+                }
+                return false;
+            }
+        }
         /// <summary>the jump j at the end of block q over one assignment, the other assignment h in front of it: if / else again</summary>
         // rclow.py:1847
         public void uncross(rclow.Blk q, long j, long h, bool first, rcfn.Block b) {
@@ -1950,22 +2411,130 @@ public static partial class rclow {
             }
             return @out;
         }
-        /// <summary>`xor r,r; cmp ..; cmovcc r,s; test r,r; jcc`: with an `if` around the assignment the way that keeps the zero would
-        /// have been led past the test (GoptConstantFoldCompareBlk 101119f0), so the source had `cc ? s : 0`</summary>
+        /// <summary>`xor r,r; cmp ..; cmovcc r,s; test r,r; jcc`: with an `if` around the assignment the way that keeps the constant would
+        /// have been led past the test (GoptConstantFoldCompareBlk 101119f0), so the source had `cc ? s : 0`.  The constant may stand in an
+        /// earlier block and be any number, the test any compare with a number: its outcome is known all the same (csel1 = only the
+        /// first form, the zero in the same block and the test right behind).  The routine walks into the block of the test and gives up at the first
+        /// tuple that is neither the load of the tested variable (0x512) nor the compare: with a statement between the `if` and the test both sources
+        /// give the same bytes (probe: `if (c) r = s; G = 7; if (r)`), so the question is always a possible form</summary>
         // rclow.py:1886
         public bool nested(long k) {
             var x = ins[k];
             var (r, b) = (x.ops[0].reg!, B0[blk[k]]);
             if (opts.Get("csel") == "0" || k + 2 >= b.end) return false;
             var (y, z) = (ins[k + 1], ins[k + 2]);
-            if (y.mn != "test" || any(y.ops, o => o.k != "r" || o.reg != r) || !(z.mn is "je" or "jne")) return false;
-            foreach (var j in range(k - 1, b.start - 1, -1)) {
-                y = ins[j];
-                if (y.mn == "call") return false;
-                if (Py.on(y.ops) && y.ops[0].k == "r" && y.ops[0].reg == r && !(y.mn is "cmp" or "test"))
-                    return y.mn == "xor" && y.ops[1].k == "r" && y.ops[1].reg == r;
+            if (opts.Get("csel") == "1") {
+                if (y.mn != "test" || any(y.ops, o => o.k != "r" || o.reg != r) || !(z.mn is "je" or "jne")) return false;
+                foreach (var j in range(k - 1, b.start - 1, -1)) {
+                    y = ins[j];
+                    if (y.mn == "call") return false;
+                    if (Py.on(y.ops) && y.ops[0].k == "r" && y.ops[0].reg == r && !(y.mn is "cmp" or "test"))
+                        return y.mn == "xor" && y.ops[1].k == "r" && y.ops[1].reg == r;
+                }
+                return false;
+            }
+            (y, z) = (ins[b.end - 2], ins[b.end - 1]);
+            if (z.mn[0] != 'j' || z.mn == "jmp" || !(y.mn is "test" or "cmp") || y.ops[0].k != "r" || y.ops[0].reg != r || y.ops[0].hi ||
+                    !(y.mn == "cmp" ? y.ops[1].k == "i" : y.ops[1].k == "r" && y.ops[1].reg == r && z.mn is "je" or "jne") ||
+                    any(range(k + 1, b.end - 2), j => written(ins[j]).Contains(r))) return false;
+            return setto(r, blk[k], k - 1);
+        }
+        /// <summary>cmov2 (see `byted`): the target holds a constant below 256 put there in 4 bytes, the source is a `movzx` of a byte: the constant
+        /// is an ARM of a 1-byte question.  A variable set to it in front of an `if` would have it in a byte register and come in by `movzx`</summary>
+        public bool bytearm(long k) {
+            var o = ins[k].ops;
+            if (opts.Get("cmov2") == "0" || o[0].w != 32 || o[1].k != "r" || !setto(o[0].reg!, blk[k], k - 1)) return false;
+            for (long j = k - 1; j >= B0[blk[k]].start; j--)
+                if (written(ins[j]).Contains(o[1].reg!)) return ins[j].mn == "movzx" && ins[j].ops[1].w == 8;
+            return false;
+        }
+        /// <summary>qknow: the outcome of the test that a cmov reads is known on a way into its block (the operand is one constant there, or the way comes
+        /// from a compare of the same operands).  GoptConstantFoldCompareBlk 101119f0 leads such a way past the test when the test is the first
+        /// thing of the block (only the load 0x512 of the tested variable may stand in front) and its reader is a branch; it leaves a compare alone
+        /// whose reader is a question (kind 0x10).  The way still leads to the test: the source had `cc ? s : d`, or `r = d;` stood directly in
+        /// front of the `if` (that copy also ends the search; same bytes in the probe).  An `if` whose `r = d` stands elsewhere is not possible</summary>
+        public bool asked(long k) {
+            var b = B0[blk[k]];
+            if (opts.Get("qknow") == "0" || b.pred.Count < 2 || any(b.pred, p => B0[p].start >= b.start)) return false;
+            long j = k - 1;
+            while (j >= b.start && !SETS.Has(ins[j].mn)) j--;
+            if (j < b.start || ins[j].ops.Count < 2 || !(ins[j].mn is "test" or "cmp")) return false;
+            var (x, c) = (ins[j], cc(ins[k])!);
+            long n = 0;
+            foreach (long i in range(b.start, j)) {
+                var y = ins[i];
+                if (y.mn == "nop" || y.mn == "mov" && y.ops[0].k == "r" && y.ops[1].k == "m" && y.ops[1].@base == "rsp" && !rcfn.VOLATILE.Contains(y.ops[0].reg!)) continue;        // a saved register
+                if (y.mn != "mov" || y.ops[0].k != "r" || y.ops[1].k == "m" || n++ > 0) return false;
+            }
+            bool single = x.ops[0].k == "r" && (x.mn == "test" ? x.ops[1].k == "r" && x.ops[1].reg == x.ops[0].reg : x.ops[1].k == "i");
+            string word(rcfn.Ins q) => q.mn + " " + q.text.SplitBy(" ", 1)[^1];
+            foreach (long p in b.pred) {
+                var P = B0[p];
+                if (single && setto(x.ops[0].reg!, p, P.end - 1)) return true;
+                var z = P.term == "jcc" && P.succ[0] != P.succ[-1] ? ins[P.end - 1] : null;
+                if (z is null || cc(z) is not { } d) continue;
+                long i = P.end - 2;
+                while (i >= P.start && !SETS.Has(ins[i].mn)) i--;
+                if (i < P.start || !(ins[i].mn is "test" or "cmp") || ins[i].ops.Count < 2) continue;
+                var R = new Set<string>(ins[i].ops.SelectMany(o => new[] { o.reg, o.@base, o.index }).Where(r => r is not null).Select(r => r!));
+                if (any(range(i + 1, P.end - 1), q => written(ins[q]).Any(R.Has))) continue;
+                if (word(ins[i]) == word(x) && x.ops[0].k == "r" && x.ops[1].k != "m" && (c == d || c == NCC[d])) return true;
+                bool eq = d == "e" && P.succ[0] == b.idx || d == "ne" && P.succ[-1] == b.idx;                     // behind `v == C` v is C
+                if (eq && single && ins[i].ops[0].k == "r" && ins[i].ops[0].reg == x.ops[0].reg && ins[i].ops[0].w == x.ops[0].w &&
+                        (ins[i].mn == "cmp" ? ins[i].ops[1].k == "i" : ins[i].ops[1].k == "r" && ins[i].ops[1].reg == x.ops[0].reg)) return true;
             }
             return false;
+        }
+        /// <summary>is the value of register r behind instruction j0 of block i0 a constant that ONE instruction put there (a register that holds the
+        /// constant counts: GrgRewriteImmedAsReg 10188c00)?</summary>
+        bool setto(string r, long i0, long j0, long deep = 0) {
+            long at = -1;
+            Set<long> seen = [];
+            Lst<(long b, long k)> todo = [(i0, j0)];
+            while (todo.Count > 0) {
+                var (i, j) = todo.Pop();
+                var b = B0[i];
+                while (j >= b.start && !written(ins[j]).Contains(r)) j--;
+                if (j >= b.start) {
+                    if (at >= 0 && at != j) return false;
+                    at = j;
+                    continue;
+                }
+                if (b.pred.Count == 0) return false;
+                foreach (long p in b.pred)
+                    if (!seen.Has(p)) {
+                        seen.Add(p);
+                        todo.Add((p, B0[p].end - 1));
+                    }
+            }
+            if (at < 0) return false;
+            var x = ins[at];
+            if (x.ops.Count > 1 && x.mn == "mov" && x.ops[1].k == "r" && x.ops[0].w >= 32) return deep < 3 && setto(x.ops[1].reg!, blk[at], at - 1, deep + 1);
+            return x.ops.Count > 1 && (x.mn == "xor" && x.ops[1].k == "r" && x.ops[1].reg == r || x.mn == "mov" && x.ops[1].k == "i");
+        }
+        /// <summary>the address constant an instruction in front of k in its block put into the register, None for anything else</summary>
+        N? addrof(string r, long k) {
+            for (long j = k - 1; j >= B0[blk[k]].start; j--) {
+                var x = ins[j];
+                if (!written(x).Contains(r)) continue;
+                if (x.mn != "lea" || x.ops[0].w != 64) return null;
+                var a = x.ops[1];
+                if (a.@base == "rip") return iscode(a.target!.Value) ? null : new N("ga", null, (1, 8), a.target!.Value);
+                return soff(a, j) is long off && !Py.on(a.index) ? new N("sa", null, (1, 8), off) : null;
+            }
+            return null;
+        }
+        /// <summary>qaddr: `cmovcc d, s` with address constants (of globals or frame objects) in both registers.  QuesTryCMovPattern 100468b0 puts the value of
+        /// the false arm into the target and moves the true arm over it; when the true arm is the address of a symbol (leaf kind 3) it takes the
+        /// arms the other way round and inverts the condition.  So the address that stands in the target is the true arm: `!cc ? base : other`.
+        /// That is the case for the question that MscBuildQuestion 1004e330 makes of `d = other; if (!cc) d = base;` and of an if / else: it comes behind
+        /// AddrModes 10062620.  A `?:` of the source (question) is in the list before: AddrModes gives the first address of a global in every row that is no
+        /// plain move and no argument a register of its own, so only the address of a frame object is still a leaf of kind 3 at the lowering, and with a
+        /// global in the target the arms stand as they were written: `cc ? other : base`.  A function's address is no leaf of kind 3 (probe: never swapped)</summary>
+        (N @base, N other)? swapped(long k, bool question = false) {
+            var o = ins[k].ops;
+            if (opts.Get("qaddr") == "0" || o[0].w != 64 || o[1].k != "r" || o[0].reg == o[1].reg) return null;
+            return addrof(o[0].reg!, k) is { } a && addrof(o[1].reg!, k) is { } b && (!question || a.op == "sa") ? (a, b) : null;
         }
         /// <summary>cmovcc d, s was `if (cc) d = s;`: the block q ends here -> the block behind the assignment.
         /// SsaSearchCmovs / Lower turn a branch around plain assignments into conditional moves.</summary>
@@ -1992,6 +2561,7 @@ public static partial class rclow {
                         order.Insert(order.Index(q.id), E.id);
                         h.S[-1].x = E.id;
                         h.succ[0] = E.id;
+                        armb.Add(E.id);
                         M.term = "jmp";
                         q.pred = [M.id, E.id];
                         fork = (q, h, M, E, cc_);
@@ -2002,6 +2572,10 @@ public static partial class rclow {
                 }
             }
             var s = val(o[1], k);
+            if (swapped(k) is { } w) {                        // `d = s; if (!cc) d = base;`
+                wr(o[0].reg, n, w.other, k);
+                (c, s) = (NCC[c], w.@base);
+            }
             if (o[1].k == "m" && s.op == "m") {               // the load stands in front of the branch
                 wr(new Tup("t", k), n, s, k);
                 s = rd(new Tup("t", k), n);
@@ -2020,6 +2594,7 @@ public static partial class rclow {
             S = M.S;
             wr(o[0].reg, n, s, k);
             fork = (J, q, M, null, c);
+            armb.Add(M.id);
             return J;
         }
         /// <summary>(register, constant) when instruction k adds a constant to a pointer and nothing reads its flags</summary>
@@ -2034,16 +2609,18 @@ public static partial class rclow {
             if (c == 0 || Py.on(readers(k))) return null;
             return (r, x.mn is "sub" or "dec" ? -c : c);
         }
-        /// <summary>displacements of the memory accesses of instruction k with base r; None when k must stay on its side</summary>
+        /// <summary>(displacement, what one step of r moves) of the memory accesses of instruction k with r as base or as index (SchmdBreakDep 100e5fa0, case 1: scale * constant for the index);
+        /// None when k must stay on its side</summary>
         // rclow.py:1966
-        public Lst<long>? based(long k, string r) {
+        public Lst<(long d, long f)>? based(long k, string r) {
             var x = ins[k];
             if (x.rep || x.@lock || x.mn is "call" or "ret" || x.mn[0] == 'j' || written(x).Contains(r) ||
                     x.mn is "mul" or "div" or "idiv" or "imul" or "cdq" or "cqo" or "cdqe" or "cwde" && r is "rax" or "rdx") return null;
-            Lst<long> @out = [];
+            Lst<(long, long)> @out = [];
             foreach (var o in x.ops) {
-                if (o.k == "r" && o.reg == r || o.k == "m" && (o.index == r || x.mn == "lea" && o.@base == r)) return null;
-                if (o.k == "m" && o.@base == r) @out.Add(o.disp + bias.Get((k, r), 0));
+                if (o.k == "r" && o.reg == r || o.k == "m" && (o.index == r && (o.@base == r || !Py.on(o.@base) || opts.Get("dep") == "b") || x.mn == "lea" && (o.@base == r || o.index == r))) return null;
+                if (o.k == "m" && o.@base == r) @out.Add((o.disp + bias.Get((k, r), 0), 1));
+                if (o.k == "m" && o.index == r) @out.Add((o.disp + o.scale * bias.Get((k, r), 0), o.scale));
             }
             return @out;
         }
@@ -2064,14 +2641,14 @@ public static partial class rclow {
                 var (r, c) = u.Value;
                 seen.Add(K[p]);
 
-                bool ok(long d) => 0 <= d && d < abs(c);
+                bool ok((long d, long f) q) => 0 <= q.d && q.d < abs(c) * q.f;
                 bool went = false;
                 foreach (long way in new long[] { -1, 1 }) {
                     long? at = null; long j = p + way;
                     while (0 <= j && j < K.Count) {
                         var D = based(K[j], r);
                         if (D is null || any(D, ok)) break;
-                        if (Py.on(D) && all(D, d => ok(d + way * c))) at = j;
+                        if (Py.on(D) && all(D, d => ok((d.d + way * c * d.f, d.f)))) at = j;
                         j += way;
                     }
                     if (at is not null) {
@@ -2181,7 +2758,7 @@ public static partial class rclow {
                     wr(o[0].reg, 8, rd("sat", 8), k);
                 else {
                     long n = fdiv(o[0].w, 8);
-                    wr(o[0].reg, n, new N("sel", [cond(c), val(o[1], k), rd(o[0].reg, n)], (0, n)), k);
+                    wr(o[0].reg, n, swapped(k, true) is { } w ? new N("sel", [cond(NCC[c]), w.@base, w.other], (0, n)) : new N("sel", [cond(c), val(o[1], k), rd(o[0].reg, n)], (0, n)), k);
                 }
                 return null;
             }

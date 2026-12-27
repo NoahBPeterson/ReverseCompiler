@@ -1161,6 +1161,7 @@ public static partial class rcobj {
                     return $"*({t[1]}*){(m[1] != "0" ? $"((s8){me} + {m[1]}i64)" : "(s8)" + me)}";
                 }, tx);
             }
+            if (decl.Contains($"P {me};")) throw new Fail("frame object of a plain type");      // been here before: the address is still the object's (a text with another cast in front of it)
             L = each(L, f);
             if (rcscope.word(v, flat(L))) throw new Fail("frame object of a plain type");
             type[me] = "s8";

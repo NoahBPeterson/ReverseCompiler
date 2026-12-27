@@ -24,7 +24,7 @@ public static partial class rcobj {
     public static readonly Rx PIN = re.compile(@"^(?:x\d+_)?FUN_ea([0-9a-f]{2})\((.*)\);$");
     public static readonly Rx MARKS = re.compile(@"^(?:extern ""C"" void )?(?:x\d+_)?FUN_e[0-9a-f]{3}\(.*\);$");
     public static readonly Rx SIG = re.compile(@"^extern ""C"" (.*?)\brt_fn\((.*)\)$");
-    public static readonly Rx DECL = re.compile(@"^(?:volatile )?[\w<>]+(?: \*)?\*? ?[va]\d+(?:\[\d+\])?;$|^struct \{.*\} v\d+;$");
+    public static readonly Rx DECL = re.compile(@"^(?:__declspec\(align\(\d+\)\) )*(?:volatile )?[\w<>]+(?: \*)?\*? ?[va]\d+(?:\[\d+\])?;$|^struct \{.*\} v\d+;$");
     public static readonly Rx NAME = re.compile(@"\b[av]\d+\b");
 
     /// <summary>(lines in front of the signature, return type, [parameter], declarations, body lines) of a printed text</summary>

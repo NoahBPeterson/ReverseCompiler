@@ -1,0 +1,146 @@
+using static rclow;
+/// <summary>Objects of different scopes in one cell range of the frame.  ComputeReachesAndAliases 101ca080 keeps a stack of sets: at the begin of a scope (0x598) its variables whose address was taken join the set of the
+/// scope around it, at the end (0x599) the outer set is back, and a call reads and writes what the set on top holds.  So no call behind the scope uses the object, ComputeLocalLiveness 100d4540 ends its life at the last use
+/// in front, ComputeLiveOnDef 100d3980 finds no overlap with an object born later, and colorElemental 10052ec0 gives that one the same cells.  The temporaries of an expanded function are such objects, one for every call.
+/// AddStackElement 10091770 has the references of every object on its own in the sorted list: the place of a shared cell comes from the object with the most, not from the sum</summary>
+public static partial class rclow {
+    /// <summary>one access to the frame: block, place in the block, 'l' read, 'e' its address, 's' written, offset, width, tree node</summary>
+    public sealed record Touch(long b, int p, char kind, long off, long n, N? node = null);
+
+    /// <summary>the accesses A (block -> in order) to one range of bytes cut into lives.  A new one begins at a run of stores in one block, each cell once, the first cell among them, behind a read or a use of the
+    /// address (or behind older stores to the same cells), when everything read later without the address going out in between was written by the run, and the run has two stores or one of 16 bytes and reaches the middle of the z bytes (one store sets a member, `buf[0] = 0` begins nothing)</summary>
+    public static Lst<Lst<Touch>> lives(Lst<long> order, long z, Dict<long, Lst<Touch>> A, Func<long, IEnumerable<long>> succ, Func<long, IEnumerable<long>> pred) {
+        var all = order.Where(A.Has).SelectMany(b => A[b]).ToLst();
+        if (all.Count == 0) return [];
+        long lo = all.Min(t => t.off);
+        if (all.Count(t => t.kind == 's' && t.off == lo) < 2) return [all];
+        static bool over(Touch a, Touch b) => a.off < b.off + b.n && b.off < a.off + a.n;
+        Lst<Touch> at(long b) => A.Get(b, null!) ?? [];
+        bool before(long b, Lst<Touch> W) {                                   // at the start of a block: what was done last on the ways to it
+            var seen = new Set<long>(); var todo = new Lst<long>(pred(b)); bool any = false;
+            while (todo.Count > 0) {
+                long q = todo.Pop();
+                if (seen.Has(q)) continue;
+                seen.Add(q);
+                if (at(q) is not { Count: > 0 } Q) { todo.Extend(pred(q)); continue; }
+                if (Q[-1].kind == 's' && !W.Any(w => over(w, Q[-1]))) return false;      // one object, written in two blocks
+                any = true;
+            }
+            return any;
+        }
+        bool used(long b, int from, Lst<Touch> W) {
+            bool any = false; var seen = new Set<long>(); var todo = new Lst<(long, int, Lst<Touch>, Lst<Touch>)>([(b, from, W, W)]);
+            while (todo.Count > 0) {
+                var (q, p, w, own) = todo.Pop(); bool stop = false; (w, own) = ([.. w], [.. own]); var Q = at(q);       // written on this way; what still stands of the run
+                for (; p < Q.Count && !stop; p++) {
+                    var t = Q[p];
+                    if (t.kind == 'e') any = stop = true;
+                    else if (t.kind == 's') { w.Add(t); own = own.Where(v => !over(v, t)).ToLst(); stop = own.Count == 0; }
+                    else if (w.Any(v => over(v, t))) any |= own.Any(v => over(v, t));
+                    else return false;
+                }
+                if (!stop) foreach (long n in succ(q)) if (!seen.Has(n)) { seen.Add(n); todo.Add((n, 0, w, own)); }
+            }
+            return any;
+        }
+        var starts = new Dict<(long, int), long>();                           // (block, place in its list) -> number of the life
+        foreach (long b in order) {
+            var L = at(b);
+            for (int y = L.Count - 1; y >= 0; y--) {
+                if (L[y].kind != 's') continue;
+                int x = y; while (x > 0 && L[x - 1].kind == 's') x--;
+                int t = y; while (t > x && !range(t, y + 1).Any(j => over(L[(int)j], L[t - 1]))) t--;
+                var W = L.Cut(t, y + 1).ToLst();
+                if (W.Any(w => w.off == lo) && 2 * (W.Max(w => w.off + w.n) - lo) >= z && (W.Count > 1 || W[0].n == 16) && (t > 0 || before(b, W)) && used(b, y + 1, W)) starts[(b, t)] = starts.Count + 1;
+                y = x;
+            }
+        }
+        if (starts.Count == 0) return [all];
+        var I = order.ToDict(b => b, b => new Set<long>()); var O = order.ToDict(b => b, b => new Set<long>());
+        for (bool more = true; more;) {
+            more = false;
+            foreach (long b in order) {
+                var i = new Set<long>(pred(b).Where(O.Has).SelectMany(p => O[p])); if (b == order[0]) i.Add(0);
+                var o = i;
+                for (int p = 0; p < at(b).Count; p++) if (starts.TryGet((b, p), out long g)) o = [g];
+                if (i != I[b] || o != O[b]) (I[b], O[b], more) = (i, o, true);
+            }
+        }
+        var up = new Dict<long, long>(); long root(long g) { while (up.TryGet(g, out long h) && h != g) g = h; return g; }
+        var of = new Lst<(Touch, long)>();
+        foreach (long b in order) {
+            var now = I[b];
+            for (int p = 0; p < at(b).Count; p++) {
+                if (starts.TryGet((b, p), out long g)) now = [g];
+                long f = now.Count > 0 ? root(now.First()) : 0;
+                foreach (long h in now) if (root(h) != f) up[root(h)] = f;
+                of.Add((at(b)[p], f));
+            }
+        }
+        return of.GroupBy(t => root(t.Item2)).Select(g => g.Select(t => t.Item1).ToLst()).Where(g => g.Any(t => t.kind != 's')).ToLst();
+    }
+
+    public partial class Lift {
+        /// <summary>the accesses of the statements to the bytes [e, e + z) of the frame</summary>
+        public Lst<Lst<Touch>> lives(long e, long z) {
+            var A = new Dict<long, Lst<Touch>>();
+            bool hit(long o) => e <= o && o < e + z;
+            foreach (long b in order) {
+                var L = A[b] = [];
+                void put(int p, N n, char kind) {
+                    if (n.op == "sa" && hit(n.i)) L.Add(new(b, p, 'e', n.i, 0, n));
+                    else if (n.op is "m" or "ea" && n.mem.so is long o && hit(o)) L.Add(new(b, p, n.op == "ea" || n.a[0] is not null || n.a[1] is not null ? 'e' : kind, o, n.T.n, n));
+                }
+                for (int p = 0; p < B[b].S.Count; p++) {
+                    var s = B[b].S[p]; bool st = s.kind == "store";
+                    foreach (var n in s.nodes()) if (!(st && ReferenceEquals(n, s.dn))) put(p, n, 'l');
+                    if (st) put(p, s.dn, 's');
+                }
+            }
+            return rclow.lives(order, z, A, goes, b => B[b].pred);
+        }
+
+        /// <summary>for the cells C of the local area (rcframe.cells): references of the life with the most in the cells i .. j, and the number of its last one</summary>
+        public Func<long, long, (long, long)> most(Lst<rcframe.Cell> C) {
+            var ways = fn.blocks.ToDict(b => b.idx, b => b); var line = sorted(fn.blocks, b => b.start).Select(b => b.idx).ToLst();
+            return (i, j) => {
+                long lo = C[i].off, hi = C[j].off + max(C[j].w, 1);
+                var A = new Dict<long, Lst<Touch>>(touch.Items.Select(q => (q.k, q.v.Where(t => lo <= t.off && t.off < hi).ToLst())).ToLst());
+                return rclow.lives(line, hi - lo, A, b => ways[b].succ.Where(ways.Has), b => ways[b].pred.Where(ways.Has)).Select(g => ((long)g.Count, (long)g.Max(t => t.p))).OrderByDescending(q => q.Item1).ThenBy(q => q.Item2).First();
+            };
+        }
+
+        /// <summary>every life of an object becomes an object in a scope of its own (offsets from APART upwards, `lies` says where it lies).  One variable set anew gives the same stores and calls, so the bytes say it only
+        /// where the order of the frame asks for it (rcframe.apart).  Option apart: "1" wherever there are several lives, "0" never</summary>
+        void apart() {
+            lies.Clear(); spans.Clear(); aparts = 0;
+            string how = (string)opts.Get("apart", "");
+            long at = APART;
+            foreach (var (e, z) in objs.Items.ToLst()) {
+                if (e >= 0 || z < 8) continue;
+                var V = lives(e, z);
+                if (V.Count < 2) continue;
+                aparts += 1;
+                if (how == "0" || how != "1" && !split.Has(e)) continue;
+                foreach (var g in V) {
+                    long to = at; at += -fdiv(-z, 16) * 16 + 16;
+                    (objs[to], acc[to], lies[to]) = (z, acc.Get(e, []), e);
+                    foreach (long o in acc.Keys.Where(o => e < o && o < e + z).ToLst()) acc[o - e + to] = acc[o];
+                    if (algn.TryGet(e, out long al)) algn[to] = al;
+                    spans.Add(to);
+                    foreach (var t in g) {
+                        var n = t.node!;
+                        if (n.op == "sa") { if (n.i < APART) n.x = n.i - e + to; }
+                        else if (n.mem.so is long o && o < APART) n.x = n.mem with { so = o - e + to };
+                    }
+                }
+            }
+        }
+        /// <summary>objects made by apart(): offset -> where the range lies in the frame</summary>
+        public Dict<long, long> lies = new();
+        public Lst<long> spans = [];
+        /// <summary>frame objects whose place in the order fits only when several objects shared the cells; how many objects have several lives</summary>
+        public Set<long> split = []; public long aparts;
+        public const long APART = 1L << 28;
+    }
+}

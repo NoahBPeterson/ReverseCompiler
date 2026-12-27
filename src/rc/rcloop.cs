@@ -105,9 +105,9 @@ public static partial class rcloop {
     public static readonly Rx SUM = re.compile($@"\s*(\(|\)|\+|-(?!\d)|\*(?!\()|{NUM}\b)");
 
     static readonly Rx OPERAND = re.compile(@"&?[A-Za-z_]\w*(?:\.\w+)*"), NUMB = re.compile(NUM + @"\b"), SIZED = re.compile(@"\([suf][1248]\)"), ISV = re.compile(@"^v\d+$"),
-        SUMS = re.compile(@"^[()\w\s+*-]*$"), OPS = re.compile($@" [+*] |^\(s8\)(?:\(u8\))?{V}$"), NAMED = re.compile(V), PLUS = re.compile(" ([+-]) ");
+        SUMS = re.compile(@"^[()\w\s+*-]*$"), OPS = re.compile($@" [+*] |^(?:\(P\))?\(s8\)(?:\(u8\))?{V}$"), NAMED = re.compile(V), PLUS = re.compile(" ([+-]) ");
     /// <summary>linear form of an address or index text; deep: casts of a sum are looked through.  Variables with one definition are
-    /// replaced by it when that is a sum itself</summary>
+    /// replaced by it when that is a sum itself (a variable that holds a loaded value stays: the loop may change the place)</summary>
     // rcloop.py:101
     public static Lin lin(Src s, string e, bool deep = false, long depth = 4) {
         long pos = 0;
@@ -151,7 +151,7 @@ public static partial class rcloop {
             string t = atom(), k = plain(t);
             if (ISV.Is(k) && depth != 0) {
                 var D = s.body.Where(y => y.StartsWith(k + " = ")).Select(y => rcalt.DEF.match(y)).Where(d => d is not null).Select(d => d!.g(2)).ToLst();
-                if (D.Count == 1 && SUMS.Is(D[0]) && OPS.Has(D[0]) && (deep || s.type(k).Item1 is "P" or "s8" or "u8") &&
+                if (D.Count == 1 && !D[0].Contains("*(") && SUMS.Is(D[0]) && OPS.Has(D[0]) && (deep || s.type(k).Item1 is "P" or "s8" or "u8") &&
                     all(NAMED.findall(D[0]).Prepend(k), x => { var rx = sets(x); return count(s.body, y => rx.Has(y)) == (x[0] == 'v' ? 1 : 0); }))
                     return linear(s, D[0], deep, depth - 1) ?? new Lin(new([(k, ((Int)1, t))]));
             }
@@ -185,7 +185,7 @@ public static partial class rcloop {
     // rcloop.py:182
     public static bool narrow(Src s, string e) {
         var m = NARROWV.match(e);
-        return NARROWC.Is(e) || m is not null && @typeof(s, m.g(1)) is "s4" or "u4" or "s2" or "u2" or "s1" or "u1" && !e.StartsWith("((s8)");
+        return NARROWC.Is(e) || m is not null && @typeof(s, m.g(1)) is "s4" or "u4" or "s2" or "u2" or "s1" or "u1" && !e.StartsWith("((s8)") && !e.StartsWith("((u8)");
     }
 
     static readonly Rx OUTCAST = re.compile(@"^\((?:PC?|s8|u8)\)(?=\()");
@@ -243,7 +243,41 @@ public static partial class rcloop {
             (this.s, this.t) = (s, t);
             var P = rcalt.walk(t).Where(w => !w.L[w.i].line && w.L[w.i].h == "do {" && w.L[w.i].z == key).ToLst();
             if (P.Count != 1) return;
-            (L, i, _) = P[0];
+            read(P[0].L, P[0].i);
+        }
+        /// <summary>variables of iv whose start stands further away than right in front of the loop or its guard</summary>
+        public Set<string> far = [];
+        /// <summary>the loop at one place of the tree; its index may start further away: FgTryHeadMerge 100b4540 (rc_passes 44.3) puts equal heads of two arms in front of their branch,
+        /// and the constant start of an index stays where the source wrote it</summary>
+        public Loop(Src s, Lst<Nd> t, Lst<Nd> L, long i) {
+            (this.s, this.t) = (s, t);
+            read(L, i);
+            foreach (var (j, x) in enumerate(n.b!)) {
+                if (!x.line || step(x.h) is not var (v, d) || iv.Has(v)) continue;
+                var rx = rcloop.sets(v); var w = word(v);
+                if (count(inside, y => rx.Has(y)) != 1 || any(rcalt.lines(n.b!.Cut(j + 1)), y => w.Has(y)) || start(v) is not string a) continue;
+                iv[v] = (d, j, a); far.Add(v);
+            }
+        }
+        /// <summary>the one definition of v that reaches the loop from outside: the last one in the lists around it, not across a loop, a label or an arm that sets v</summary>
+        public string? start(string v) => start(v, L, i);
+        /// <summary>the one definition of v that reaches a place of the tree</summary>
+        public string? start(string v, Lst<Nd> l, long k) {
+            var rx = rcloop.sets(v);
+            while (true) {
+                for (long z = k - 1; z >= 0; z--) {
+                    var y = l[z];
+                    if (y.line && rx.Has(y.h)) return rcalt.DEF.Is(y.h) ? y.h : null;
+                    if (y.line && y.h.EndsWith(": ;") || !y.line && any(rcalt.lines(new([y])), u => rx.Has(u))) return null;
+                }
+                var up = rcalt.walk(t).Where(p => !p.L[p.i].line && (ReferenceEquals(p.L[p.i].b, l) || ReferenceEquals(p.L[p.i].e, l))).ToLst();
+                if (up.Count != 1 || !rcalt.isif(up[0].L[up[0].i])) return null;
+                (l, k) = (up[0].L, up[0].i);
+            }
+        }
+        void read(Lst<Nd> L, long i) {
+            (this.L, this.i) = (L, i);
+            string key = L[i].z!;
             n = L[i];
             foreach (var (l, k, _) in rcalt.walk(t)) if (rcalt.isif(l[k]) && ReferenceEquals(l[k].b, L) && l[k].e is null) G = (l, k);
             all = rcalt.lines(t);
@@ -376,7 +410,7 @@ public static partial class rcloop {
             bool wide = tv is "P" or "s8" or "u8";
             string ix = wide ? WIDE[T].Replace("%s", i) : T is "s4" or "u4" ? i : "(s4)" + i;
             string x = d * d0 == 1 ? ix : $"{ix} * {d * d0}{(wide ? "i64" : "")}";
-            string? e = L.text();
+            string? e = L.text()?.Replace("(P)", "(s8)");                          // an address sum: no arithmetic on P
             if (e is not null) {
                 if ((first || any(q.inside, y => rcmem.kills(y, e, rcmem.refs(e, ctx), ctx))) && L.at.Count + (e[0] == '*' ? 1 : 0) > 1) {
                     string w = "v" + str(int64(s.@new().Cut(1)) + extra.Count);
@@ -402,8 +436,8 @@ public static partial class rcloop {
 
         Lst<Nd> rid(Lst<Nd> L) => new(L.Where(y => !(y.line && inits.Has(y.h))));
         if (q.G is not var (GL, _)) {
-            q.L.SetCut(q.i, q.i + 1, [.. front, start, node]);
-            q.L.SetCut(null, null, rid(q.L));
+            Lst<Nd> ahead = rid(q.L.Cut(0, q.i)), behind = q.L.Cut(q.i + 1);        // the old start lines go before the new one comes: both may have the same text
+            q.L.SetCut(null, null, [.. ahead, .. front, start, node, .. behind]);
         }
         else {
             Lst<Nd> rest = rid(q.L.Cut(null, q.i)), tail = q.L.Cut(q.i + 1);

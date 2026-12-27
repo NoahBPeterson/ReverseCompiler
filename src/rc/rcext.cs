@@ -38,9 +38,10 @@ using System.Text;
 /// Undefined functions: the link wrote 16 bytes `int3` for each.  C and std names become `jmp [slot]`, what the game has for
 /// its imports; other C++ names get the argument registers of their decorated type (the game has a body to read there).</summary>
 public static partial class rcext {
-    public static readonly string BUILD = winpath.P(rcpath.ROOT, "local", "ext_build");
+    /// <summary>RCEXT_DIR: a folder of own images (script readown) in the place of the projects</summary>
+    public static readonly string BUILD = env("RCEXT_DIR") is { Length: > 0 } d ? winpath.P(d, "build") : winpath.P(rcpath.ROOT, "local", "ext_build");
     /// <summary>folder of the indexes; a test can name another one</summary>
-    public static string DB = winpath.P(rcpath.ROOT, "local", "ext_db");
+    public static string DB = env("RCEXT_DIR") is { Length: > 0 } e ? winpath.P(e, "db") : winpath.P(rcpath.ROOT, "local", "ext_db");
     public const long BASE = 0x140000000;
     public static readonly Lst<string> PROJECTS = ["bullet", "angelscript", "recast", "ogre", "irrlicht", "newton", "box2d", "squirrel", "assimp", "cegui", "torque3d"];
     /// <summary>what the objects were built with (/W0 /Z7 change no code)</summary>
@@ -211,7 +212,7 @@ public static partial class rcext {
         var T = new Types(msf);
         var pub = _publics(msf);
         var im = _image(project);
-        string root = resolved(extbuild.trees()[project].root).ToLowerInvariant().Replace("/", "\\");
+        string root = env("RCEXT_DIR") is { Length: > 0 } ? "" : resolved(extbuild.trees()[project].root).ToLowerInvariant().Replace("/", "\\");
         Directory.CreateDirectory(DB);
         string tmp = winpath.P(DB, project + ".tmp");
         File.Delete(tmp);

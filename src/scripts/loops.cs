@@ -33,7 +33,7 @@ public static class loops {
         double t0 = time();
         var A = game.pick(int64(argv[0]), int64(argv[1]), 40, 900);
         var R = Pool.map("scripts.loops.f", A.Select(x => (object?)new Tup(x.va, x.size)), 2).Where(r => !r.IsNone).ToLst();
-        Json.dump(R, rcpath.in_project("runs/low/main_loops.json"));
+        Json.dump(R, rcpath.in_project("runs/low/loop_loops.json"));
         print(A.Count, F("functions, %d s, do loops without a place %d", (long)(time() - t0), R.Count(r => r[0] == "noplace")));
         foreach (var (nm, Q) in new[] { ("marked", R.Where(r => r[0] == "loop" && (bool)r[6]).ToLst()), ("other", R.Where(r => r[0] == "loop" && !(bool)r[6]).ToLst()) }) {
             long low(Val r) => min((long)r[4], (long)r[5]);

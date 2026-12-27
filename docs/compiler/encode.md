@@ -105,7 +105,7 @@ Dispatch: `switch(form & 0x1f)` at 100c12fe, `jmp [eax*4 + 0x100c26b8]`.
 | 0x15 | x87 st(0) op | dst reg id 0x4b (st0): src reg id !=0x4b -> opcode/=4 variants (d8/dc), swaps; falls to 0x10 modrm path |
 | 0x16 | SSE shift imm | src ICONST: modrm(rm=op0, reg=byte2>>3) + imm8 (opbyte[1] variant used when src is not ICONST: register-count form) |
 | 0x17 | SSE cmp predicate | modrm(rm=op0,reg=op1) then Opcode_byte2 emitted as trailing imm8 predicate (cmpeqpd etc. -> cmppd+imm) |
-| 0x18 | S: modrm rm=op1 reg=op1reg | pTVar15=reg(op1); makeEA(op1 as rm) |
+| 0x18 | S: modrm rm=op1 reg=op1reg | r=reg(op1); makeEA(op1 as rm) |
 | 0x19 | S: modrm(op0 rm, op1 reg)+imm(op2) | makeEA(rm=op0, reg=op1reg) then immed(op2 as imm8) (shld/ pshuf/ palignr...) |
 | 0x1a | S: modrm(op1 rm, op0 reg)+imm | makeEA(rm=op1, reg=op0reg) then immed(second src) (imul r,r/m,imm style) |
 | 0x1b | jcc/setcc-by-opcode | opbyte/= (opcode+0x8a)&0xff  (condition-code derived from the opcode number), then general modrm |
@@ -123,12 +123,12 @@ id 1 = accumulator family), 0x45..0x4a segment regs, 0x4b x87 st0, 0x53..0x67 x8
 ## 4. Form 0x0d sub-dispatch (opcode specific)
 
 For each opcode whose first template is form 0x0d the handler indexes a byte table by opcode number [C addresses, case semantics C/I]:
-- op in 0x54..0xff: byte `0x100c2b02+op` -> jt 0x100c2ad0 (table A; value > 0xf = default -> next template);
+- op in 0x12..0xff: byte `0x100c2b02+op` -> jt 0x100c2ad0 (table A; value > 0xf = default -> next template);
 - op 0x121: form 0x1d; 0x100/0x212: special-cased before (0x100 -> `rst`-style imm5 into opcode, 0x212 = ret, CoIsLoneRet);
 - op in 0x122..0x22c: byte `0x100c287e+op` -> jt 0x100c2970 (table B; value 0xc = default);
 - op 0x22d: form 0x18; op in 0x247..0x374: byte `0x100c2511+op` -> jt 0x100c2714 (table S, 16 cases; 0x10 = default -> next template);
 - op 0x375..0x377 and 0x379, 0x475: form 0x19; 0x46d/0x46e: modrm(reg=byte2>>3)+imm32; 0x46f..0x4e9: form 0x18; 0x4ea/0x4eb: form 0x1d; 0x4ed..0x4f4 (xrelease, xbegin, xabort, xend, xtest): jt 0x102d8ea8 [target roles I];
-- ops 0x12..0x17 (bt, btc, btr, bts, lock_btr, lock_bts) are outside table A's range, so they fall to their second template (0F A3 /r style) [I; the BA /n ib imm form is not produced through this path - unresolved].
+- ops 0x12..0x17 (bt family) use table A as well: with a constant they take the form BA /n ib, with a register 0F A3 /r (corrected on 2026-12-25).
 
 Table A (jt 0x100c2ad0):
 | case | meaning |
@@ -202,6 +202,17 @@ After the template emits: (a) if dope low & 0x20000: append `opbyte` as a suffix
 - The REX.W exemption list above is exact only for the 0x74..0x1d4 range; ranges 0x1d5.. (0x28e.., 0x2c4..0x2cb, 0x4e8) are summarized.
 - Branch length selection (EncSetOffsets / EncLengthenBranches) and the call/jump fixup decision (form 0x08 vs 0x09, which only differ by `size`) were not read: the tuple's size word chooses rel8 vs rel32.
 - IL level above this (which front/mid-end tuple opcode becomes which machine opcode) is isel, not the encoder; see pipeline.md.
+
+### 6.1 Corrections of 2026-12-25 (read in the machine code, `src/model/Encode.cs`)
+
+The model writes the bytes of every instruction of the 417 known functions as the compiler does (`csize` and `decode`, every call).
+
+- Table A is valid from opcode 0x12 on. Its default is the next form; the default of tables B (0x100c287e) and S (0x100c2511) is the general form 1.
+- Real and vector types get REX.W only for opcode 0x256, for 0x66/0x67 with a source of 8 bytes, and for 0x13e/0x328 with 8 bytes on both sides.
+- `mov r64, imm` with a negative value of 32 bits takes C7. `ret` that pops nothing is `c3`; a function that is only a return ends in `c2 00 00`.
+- `[base]` with the hardware number 4 mod 8 needs a SIB byte, rbp and r13 a distance. An index rsp is exchanged with the base, which changes the tuple itself.
+- Jumps: a distance of 4 bytes for 0xfb-0xff, 0x103, 0x104, of 1 byte for 0x100, 0x102, 0x107.
+- Not modelled: XOP and FMA4 forms, x87, far jumps, segment registers on the stack, opcodes from 0x4ec on, a vector register as index.
 
 ## 7. Per-opcode table (generated, 1208 opcodes with templates)
 

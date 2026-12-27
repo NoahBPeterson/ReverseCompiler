@@ -561,14 +561,67 @@ public static partial class rcun {
             return L;
         }
 
+        /// <summary>the 64 bits of a constant as a signed number (an unsigned one of 8 bytes is stored as it is)</summary>
+        static long signed(System.Numerics.BigInteger v) => (long)(((v + (System.Numerics.BigInteger.One << 63)) & ulong.MaxValue) - (System.Numerics.BigInteger.One << 63));
+        /// <summary>what OptPushCstMask 1016fa40 leaves of the constant c of a sum of which only the low bits m are used</summary>
+        static long pushed(long c, long m, long size) {
+            long all = size == 8 ? -1 : (1L << (int)(8 * size)) - 1, low = c & m, high = m & ~c;
+            return ((ulong)high < (ulong)low ? c | ~m : low) & all;
+        }
+
+        /// <summary>`(x + C) &amp; M`, M = 2^k - 1, with a C the compiler would have changed: OptPushCstMask 1016fa40 hands M down the tree under an `&amp;`, so there was none when it ran. It came later, out of
+        /// `v ^ (v &amp; ~M)` (the common factor v, Factoring 100ae870), v = x + C read twice.  Any other way to write the remainder ends in `x + C'` (probe: 13 forms)</summary>
+        public void masked() {
+            index();
+            var behind = new Dict<long, rcil.Row>(); var front = new Dict<long, rcil.Row>();
+            foreach (var (n, r) in enumerate(rows)) {
+                if ((r.fl & 1) == 0 || r.op != 0x531 || r.src!.Count != 2 || !istemp(r.src[0]) || r.src[1].k != 7 || r.dst!.Count != 1) continue;
+                var (o, k) = (r.src[0], r.src[1]);
+                if (k.val!.Value > long.MaxValue) continue;                          // an unsigned mask with the top bit is none of low bits
+                long m = (long)k.val!.Value, t = key(o.sym!.Value);
+                if (m <= 0 || (m & unchecked(m + 1)) != 0 || o.size is not (4 or 8) || !tdef.TryGet(t, out long d) || tuse[t].Count != 1 || const2(rows[d]) is not { } c0) continue;
+                long c = signed(rows[d].op == 0x52d ? -c0 : c0), all = o.size == 8 ? -1 : 0xffffffff;
+                if ((c & all) == pushed(c & all, m, o.size)) continue;
+                long v = temp(o.sym), t2 = temp(o.sym);
+                var y = syms[v];
+                (y.kind, y.f9, y.hex) = (4, 1, "00000000010000000401" + "00".Times(0x5a));
+                typed(v, o); typed(t2, o);
+                var set = rows[d].deepcopy();                                        // v = the sum
+                rcil.Leaf x = o.copy(), w = o.copy();
+                (x.p, w.p, w.k, w.sym) = (fresh(), fresh(), 2, v);
+                (set.p, set.op, set.cc, set.kind, set.src, set.dst) = (fresh(), 0x510, 0, 0xc, [x], [w]);
+                if (rcil2c.on_("wrap")) {                                            // `v = x + C; i = v % N; __assume(i < N);`: rcil2c.wrapped
+                    rcil.Leaf v0 = w.copy();
+                    (v0.p, r.src) = (fresh(), [v0, k]);
+                    behind[d] = set; (F.wraps ??= []).Add(r.p!.Value);
+                    continue;
+                }
+                var and = r.deepcopy();                                              // v & ~M
+                rcil.Leaf v1 = w.copy(), v2 = w.copy(), nm = k.copy(), z = o.copy(), z2 = o.copy();
+                (v1.p, v2.p, nm.p, nm.val, z.p, z.sym, z2.p, z2.sym) = (fresh(), fresh(), fresh(), ~m & all, fresh(), t2, fresh(), t2);
+                (and.p, and.src, and.dst) = (fresh(), [v1, nm], [z]);
+                (r.op, r.src) = (0x533, [v2, z2]);
+                (behind[d], front[n]) = (set, and);
+            }
+            if (behind.Count == 0) return;
+            var R = new Lst<rcil.Row>();
+            foreach (var (n, r) in enumerate(rows)) {
+                if (front.TryGet(n, out var f)) R.Add(f);
+                R.Add(r);
+                if (behind.TryGet(n, out var b)) R.Add(b);
+            }
+            F.rows = R;
+        }
+
         // rcun.py:489
-        public rcil.Fun run() {
+        public rcil.Fun run(bool mask = true) {
             F.opt = true;                                                            // an optimizer's list: index 0 has been folded away
             cse();
+            if (mask) masked();
             foreach (var (i, r) in enumerate(F.rows)) r.i = i;
             return F;
         }
     }
     // rcun.py:497
-    public static rcil.Fun undo(rcil.Fun F) => new Un(F).run();
+    public static rcil.Fun undo(rcil.Fun F, bool mask = true) => new Un(F).run(mask);
 }

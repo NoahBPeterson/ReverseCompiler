@@ -173,11 +173,12 @@ public static partial class rckeep {
     public static readonly Rx BYTE = re.compile(@"(?m)^\s*return (?!true;|false;)(?!\([us]1\)[01];)(?!\([us]1\)\(s4\)).*;$");
 
     /// <summary>results that were widened to int on their way into al: the function returns bool, `return a == b`.  Beside a byte that
-    /// is no constant the type stays, and the way over int goes</summary>
+    /// is no constant the type stays, and the way over int is written down: `(u1)(s4)(a == b)` keeps the zero in front of the comparison
+    /// (QuesTrySetCCPattern 10045940, L149: the type of the choice is wider than a byte), `(u1)(a == b)` has none (probe zero4.cpp; over = false: as before)</summary>
     // rckeep.py:183
-    public static string truth(string t) {
+    public static string truth(string t, bool over = true) {
         if (!WIDE.Has(t)) return t;
-        if (BYTE.Has(t) || re.search(@"(?m)^extern ""C"" [us]1 rt_fn\(", t) is null) return WIDE.sub(m => m.g(1) + "(u1)" + m.g(2), t);
+        if (BYTE.Has(t) || re.search(@"(?m)^extern ""C"" [us]1 rt_fn\(", t) is null) return WIDE.sub(m => m.g(1) + (over ? "(u1)(s4)" : "(u1)") + m.g(2), t);
         t = WIDE.sub(m => m.g(1) + m.g(2), t);
         t = re.sub(@"(?m)^(\s*return )\([us]1\)([01]);", m => m.g(1) + (int64(m.g(2)) == 0 ? "false" : "true") + ";", t);
         return re.sub(@"(?m)^extern ""C"" [us]1 rt_fn\(", @"extern ""C"" bool rt_fn(", t, 1);

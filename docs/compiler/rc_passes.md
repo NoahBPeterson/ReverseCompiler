@@ -1072,7 +1072,7 @@ returned its parameter too (constructor, `return *this`). Results: `x = h(..)` a
 **24.3 Scopes.** The reader hands over scope begin / end tuples 0x598 / 0x599 with the locals of each block. `ItfRepairScopes` moves
 locals used outside to an outer scope; `ItfRemoveScopes` turns the rest into lists per block and puts a 0x577 "dead at entry"
 in front for address-taken aggregates over 16 bytes (`StkIsScopeSensitiveLocal`); `MscRemoveAcyclicScopeEntryKills` drops those
-outside loops. An address-taken local lives only inside its scope: decides shared frame slots (`StackPack`), tail calls (jmp
+outside loops (order of the routines and the way back: 57.1). An address-taken local lives only inside its scope: decides shared frame slots (`StackPack`), tail calls (jmp
 against call + ret) and stores that may be dropped.
 **24.4 Evaluation order: `MoveExpr` / `MoveExprTuple`.** A written expression is evaluated left to right. An expression moved by the
 inline expansion comes out right to left (each operand's definition is put in front of the ones before it), recursively.
@@ -1099,10 +1099,14 @@ Own words; each rule: compiler routine, effect, what the bytes tell about the ot
 not read, r not rsp) and a memory access M with r as base or index may trade places. U stood first and M overtakes it: M's
 displacement grows by C. M stood first and U overtakes it: M's displacement shrinks by C. So the displacement tells which of
 the two stood first, never the order in the bytes. Lifter: `moved()`.
+With r as INDEX the displacement changes by scale * C (`SchmdBreakDep`, case 1; missing in `moved()` until 2026-12-24 21:00, option value `dep=b`): 26 of 8,000 first texts changed, 16 closer, 4 further away, none lost.
 **25.2 Constant stores merged late (`PpSsaCombineStores` 1007de40, up to 4 rounds, functions below 2,000 instructions).** Two
 stores of integer constants of the same size (1, 2, 4) at neighbouring places in one block, at most 50 instructions apart,
-become one store of exactly twice the size in the place of the LATER one; two 4-byte constants only when the 8-byte value is a
+become one store of exactly twice the size in the place of the FIRST one; two 4-byte constants only when the 8-byte value is a
 sign-extended 32-bit immediate; vector stores join to 16 bytes. Inverse: axis `split`.
+The place (corrected on 2026-12-24, here stood "the later one") is decided in `PpSsaBlockSIMD` 1007e0e0, search loop lines 49-88, by the length of the chain behind the store: a store whose value needs no instruction of its own (a constant)
+is moved UP to the first store, so nothing between the two may write or read its place (lines 64-71); stores with a load or an operation behind them are moved DOWN to the last one, so nothing behind each earlier store may write or
+read its place (lines 72-87), while their loads go up to the first load (`PpSsaInterferenceCheckChainTable` 101a3870). The search ends at an instruction of another exception state and after 50 instructions.
 **25.3 A compare-exchange loop gets its own `prefetchw` (`CgiAddPrefetchWForLockCmpXchg` 101ac9a0).** It is not in the source.
 **25.4 Masked merge.** `(t & m) | (v & ~m)` becomes `((t ^ v) & m) ^ v` between GlobalOptimize and Mul2Shift.
 **25.5 Division by a constant (`MsSignedDivide` 10158aa0, `MsUnsignedDivide` 10194fe0; magic numbers `MsGetSignedMagic`
@@ -1724,7 +1728,8 @@ void 70): the preferences of the allocator have to be excused first, see §33.1.
 **35.1 When a last call becomes a jump** (`LoFinalTryCallRetToJmp` 1016cba0, run at every epilogue marker by `LoFinalRunAtEnd`
 100e0760; decision `LoCheckCallRetToJmp` 1016cfe0). In front of the epilogue only restores of saved registers and marker tuples may
 stand, then the call. Conditions: the arguments need at most 0x20 bytes, or the caller's own parameter area is large enough and every
-stack argument is dead or is the caller's parameter of the same place (`ArgumentIsSameSlotParameter` 1016dad0, `MscParamIsDead`); behind
+stack argument is unused by the callee (`MscParamIsDead`) or moved into its place between the last call or branch and this call, whatever its value
+is (corrected 2026-12-24: `ArgumentIsSameSlotParameter` 1016dad0 only decides whether that move is dropped; see 69.7); behind
 the call nothing but writes of saved registers and rsp; and **no points-to operand of the call (destination or source list) holds a
 symbol of kind 3, 4, 5 or 6: a temporary, local or parameter of this function**, i.e. the callee cannot reach an object that dies with
 the frame.
@@ -1851,7 +1856,7 @@ a named variable by default: of 209 functions 80 are exact with the name and 29 
 |---|---|---|
 | exk | a copy that is a bare epilogue directly behind a `ret` | a return of its own: it held the known 0 (4, 5) |
 | exr | all ends return one value, restore different registers, and a restore set occurs twice or the value comes from different registers (`sole`) | one statement (1, 2) |
-| exb | a conditional jump BACK to a block that only returns | own return there, merged as a whole block (3); the layout is a reverse post-order, a shared end stands behind its ways |
+| exb | a conditional jump BACK to a block that ends in a return and lies in no loop (73.6; at first only blocks that hold nothing but the return) | own return there, merged as a whole block (3); the layout is a reverse post-order, a shared end stands behind its ways |
 | exo | a shared epilogue is reached by a way on which a test makes the returned variable a known constant | one statement that returns the variable |
 | exv | a bare epilogue directly behind a `ret`, function read as void | not void: the value is in rax |
 | exm | a way into the return block ends with a definition of the register X that `mov rax,X` there hands over | one statement that returns a variable |
@@ -2411,17 +2416,24 @@ Of the 134 functions of two random draws that had no text about 110 have one now
 from every pointer parameter (`SSSetIsWpaNoRestrict` 100ceb40) but those `WpaIsRestrictByDesignParam` 101976c0 accepts:
 - the hidden pointer to the object returned by value: `WpaSymIsHiddenParam` 10197720 → `EntryHasReturnUDT` 10095c30 looks at the NAME
   `__$ReturnUdt` of the first two parameters (an ordinary parameter with that name is treated the same way);
-- `this` of a constructor, only with the option at TLS+0x123f4 on (whole program; off in this game);
+- `this` of a constructor, only with the switch at TLS+0x123f4 on (managed code; never set for native code);
 - a parameter with a recorded answer (`WpaCodeGenParamIsRestrict` 101016d0, whole program).
 A pointer VARIABLE keeps it only while every definition is the constant 0 or the result of a restrict call (`WpaBUProcessDefinitions` 1010df20;
 `WpaTupIsRestrictCall` 10103640: callee declared `__declspec(restrict)`, i.e. malloc, not operator new).  `__restrict` on the variable
 (`WpaSymIsUserRestrict` 1010dab0) needs neither.
 
-**48.2 Which uses end it.** `WpaBUProcessUses` 1010dbb0: a use as an address (bit 0x100 of the operand) or in a compare is harmless, also through one added
-offset with a single reader (`WpaBUTupUsedInRestrictSafeContextOnly` 1010e6a0: 0x52c / 0x52d, end in an address or a compare); being an argument
+**48.2 Which uses end it.** `WpaBUProcessUses` 1010dbb0: a use as an address (bit 0x80 of the operand's flags at +0x1c; machine code 1010dc51 .. 1010dc5f) or in a compare is harmless, also through one added
+offset with a single reader (`WpaBUTupUsedInRestrictSafeContextOnly` 1010e6a0: 0x52c / 0x52d, end in an address or a compare); a volatile operand (bit 0x100) ends it at once; being an argument
 ends it unless the callee's parameter is known as unaliased (`WpaBUOpargIsRestrict` 100cf640), being stored ends it, being returned ends it for all but the design
 parameters (case 0x528).  Probe `slotp.cpp`: used as an address and returned: kept; argument, argument + 8, stored: lost; compared with a
 value from memory: kept; with `__restrict` written, being an argument does not matter.
+
+**48.3 The alias index of a named pointer** (`GetDerefIndex` 100d3340, read to the end 2026-12-24). Every pointer variable that is read through gets an index; two accesses with different indexes may
+hit each other, so a store through one ends what is known through the other. In this order: (1) the definitions that reach the access are the ones of an earlier access through the same variable
+(`ItfSameValue` 100d3790: equal sets, also in another block when the live-in / live-out sets agree): the same index; (2) several definitions reach, or the variable is `__restrict`, or it still has the property
+of 48.1: a new index; (3) its one definition is a plain copy (0x510) of another tracked pointer VARIABLE (`GetCopy` 10196810: source is a symbol with bit 3 of +9): the index of that variable; (4) every other definition
+(an addition, also of 0; a value loaded from memory; a call): a new index. Above 0x17b8 indexes: index 1, which meets everything.
+So `q = a;` changes nothing, `q = &a->first;` and `q = a->p;` do: a value known at a place is loaded again behind a store through the other pointer.
 
 **48.3 What it changes.** `ComputeSymPointsAtSets` 100708f0 gives such a pointer an object of its own, so in the first copy pass and in the scheduler accesses through
 it pass every other access.  `MscRVOProcessFunc` 10095540 replaces the one local object that is copy-constructed into the hidden pointer by the
@@ -2828,10 +2840,11 @@ Probes: `probes/cal1.cpp`, `cal2.cpp`, `cal3.cpp` (`run/pr.py FILE`).
   backwards, stops at the first difference; merges what is longer than 2 bytes (size) or 20 bytes (speed), or a whole block
   (`FgTailMergeWithoutCheck` 10197990). All of them run after registers are given out.
 - `LoCheckCallRetToJmp` 1016cfe0 (the test `LoFinalTryCallRetToJmp` makes before a call in front of the return becomes a jump). No jump
-  when: the call hands over more than 32 bytes of arguments and the caller's own parameter area is smaller, or such a stack argument is
-  not a plain store in front of the call; the alias set of one of the call's operands holds a symbol of storage class 3, 4, 5 or 6 (a
+  when: the call hands over more than 32 bytes of arguments and the caller's own parameter area is smaller, or such a stack argument has no
+  store into its place between the last call or branch and the call (69.7); the alias set of one of the call's operands holds a symbol of storage class 3, 4, 5 or 6 (a
   local or a parameter whose address is known); something behind the call sets anything but the move of the result between rax/xmm0 and the
-  return register and back. How the end of a scope takes an object out of the alias sets: not verified in the code (probes i6..i9).
+  return register and back. How the end of a scope takes an object out of the alias sets: `ComputeReachesAndAliases` 101ca080 keeps a stack of
+  symbol sets, see 68.7 (probes i6..i9).
 - `NColCanRecalc` 1009ae10 (most of it read): a value may be computed again at its uses when all its definitions are the same instruction, that has no side
   effect and reads only registers that are not changed while the value lives, or constants and addresses. (For §34.7; the note is right.)
 - `GdfInsertAssertion` 100bf0f0 (first half read): no assertion behind a compare one of whose operands is a temporary with a definition of its own (field at
@@ -3006,7 +3019,7 @@ without; none lost.
 Routine: LoCmp 101860b0 with LoCorrectRelativeCCForNanCompare 10186360 and Tuple::SwapSrcs 10186340. Read, all branches probed (`run/p/rel1.cpp`,
 6 relations x register / memory x 4 surroundings, `cm1`..`cm3.cpp`: values, pointers, literals; both modes).
 - fast: the operands are exchanged (relation turned round) when the first one is read through a pointer (leaf kind 6), or when it is a float literal
-  and the second one is not read through a pointer; a compare whose value is used (setcc) is exchanged for `>` / `>=` and kept for `<` / `<=`.
+  and the second one is not read through a pointer. Compares whose value is used (setcc, cmov): corrected on 2026-12-24, see 66.6.
 - precise: exchanged so that the jump is not taken on an unordered result with ja / jae or taken with jbe / jb: the greater side is always the first
   operand (`a < b` = comiss b,a; jbe). `==`, `!=` stay as written, with jp.
 So the unordered bit of the branch (0x546 + 0x20, `ifN` in the lists) changes no code under /fp:fast; the brief's example "comiss b,a; jbe = a < b
@@ -3228,3 +3241,953 @@ into its operand: all taken back, same list; `(&v)[0] = E;` or a pointer: list r
 - `rcread.name`: when the named expression is also the place stored to (`*p = *p - 1`), the store was renamed as well and got lost. The walk of the vocabulary
   test had used that in 0x142329870: part of its 7 leftover lines before was this wrong text.
 - `rcmem.reach_`: `this` reaches what a parameter reaches.
+
+## 55. A value with two sources: compiler temporary or variable of the source (read 2026-12-24)
+
+A value that is set on two ways and read behind the place where they meet is, in the first list, either a variable of the source (symbol kind 4; `if (c) v = A; else v = B;`) or a temporary of the compiler
+(kind 3, no definition link). The statements look alike; the optimizer treats them differently.
+
+**55.1 Who makes the temporary.** `RdrQuestionOp` 10112720 reads `c ? A : B`. It is ONE select operation (0x552, no jump) when both arms are safe, the condition is a single compare and `MscIsQuestionable`
+100ce380 agrees; else a branch, two stores into a new temporary, a jump over the second, a label at the end, and the temporary is the value (`RdrTopStackDst`
+1014a330 comes here as well when `&&`, `||` or a compare is wanted as a value). An arm is unsafe (`RdrUnsafeQuestionArm` 101132f0, `RdrUnsafeQuestionArm1` 101133e0, `MscUnsafeQuestionArmLeaf` 10113340) when
+statements hang on it, when it holds an assignment, a division or a remainder, a volatile operand, or a load through a pointer that is not marked as harmless. `MscIsQuestionable` says no for struct classes
+and vectors up to 16 bytes, and otherwise only when an absolute value or one of the three jump-free patterns (`QuesNoJumpsNeeded` 10045050: sbb, setcc, cmov)
+can write it (its reasons "equal arms" and `x == 0 ? 0 : x` do not count here, they pass by the last question; exact conditions: 66.4). A `new` expression is the same thing: pointer tested, constructor and pointer on one way, 0 on the other. Structs of other sizes than 1, 2, 4, 8 bytes get a symbol of kind 4.
+
+**55.2 What it changes.**
+- `GoptReverseCopyProp` 1015dd70 (gopt.md 3.2): `x = t` behind the end label disappears, the arms write x. Only for the temporary. A variable of the source keeps its copy `x = v`.
+- `GoptCanCopyValue` 1010f280, lines 83-206: a temporary may stand in for another temporary, or for an automatic variable WITHOUT A NAME (a parameter or variable the expansion of a call made) that nothing aliases; anywhere else its readers keep reading the copy.
+  A variable of the source is propagated freely.
+- `UseCallDst` 10197c30: the result of an expanded call that goes into a temporary gets a `t = 0` in front of the body.
+So when a list or a text built from the bytes writes the temporary as a variable, one copy too many stays (or one too few), and with it another register, another order, another tail.
+
+**55.3 How it was found.** `rcfork 0x140303dc0 --lists opt` and `0x1428f5200`: first lists equal, first difference behind `GoptReverseCopyProp`; in both the true source had a temporary there (a `new` expression, a `?:`).
+Inverse in the printer: a diamond whose two stores go to a kind-3 symbol is written as `c ? A : B`, statements of an arm in front of its value with commas.
+
+## 56. Loops, `break` and joined tests in the first list: what moves, and the way back (read and inverted 2026-12-24)
+
+The first list (`GlobalOptimize:enter`) no longer has the block order of the source. Three passes in front of it move blocks: the order walk `FgDFOReorderLoopRecogEx` 10107f20 (22.3), then per loop,
+inner loops first, `LgRemoveBreakBlocks1` 1004a6b0 and `LgZtripTest1` 100496c0. All jumps they add are 0x103 (0x547 = 0x103 + 0x444 in managed code only, `FgMakeGoto` 10048440), so a 0x103 is never
+written in the source. The printer has to undo the passes in reverse order: rotation, then break blocks, then the walk.
+
+**56.1 `LgRemoveBreakBlocks1`: foreign blocks leave the loop.** Per loop, from its first block to its tail in list order:
+
+| condition | what happens |
+|---|---|
+| loop flagged 4, or the block has no arc in or out | nothing |
+| the block belongs to the loop or to one inside it (parent chain, `LgIsParentLoop` 1004ab50) | stays |
+| else: a run starts, up to the last block in front of one that belongs to the loop | the whole run moves behind the tail, in front of the first block there that lies outside the loop and has a higher number in the order walk; runs therefore keep their old order, and stand in front of everything that followed the loop |
+| the loop has inner loops and own blocks behind its tail | first the tail block moves behind the last of them (split-off code 102a6bc8) |
+
+Every cut (`FgMoveBlock` 1004b190) asks `FgBreakFallThrough` 101070e0 for a jump to the old follower when the block fell into it. Is the block in a loop, the old follower outside of it and the block's
+last instruction a two-way test, `LgInvertBreak` 101a92e0 turns the test round (`FgJumpInvert` 10048620: relation inverted, the two targets exchanged). That gives four traces:
+
+| source | in the first list |
+|---|---|
+| `if (X) { S; break; }` inside the loop | the test jumps out to a block behind the loop's last jump: `if(X) B; .. goto top; B: S; goto out` |
+| `if (X) break;` | the run holds only the jump `goto out`; its emptied block goes, the test jumps to `out` itself |
+| the loop's last block fell out of the loop (test at the bottom) | the tail is turned round as well and gets its own jump back 0x103: the last test stays apart from the jump |
+| `if (X) return E;` in a loop | as the first row, the run ends in the return |
+
+**56.2 `LgZtripTest1`: the test at the top gets a copy at the bottom.** Only when loops are optimized (TLS +0xdcf4), and only when all of this holds:
+
+| condition (in the order of the code) | routine |
+|---|---|
+| the loop's first block holds no operation 0x583 | 100496c0 |
+| its tail ends in a plain jump to the first block | 100496c0 |
+| the first block ends in a two-way test whose target lies directly in the parent loop, or the loop has no parent. An exit that leaves two loops at once is not rotated | `LgHasZtripTest` 1004a810 |
+| the tail holds more than its jump; or it is only a jump and somewhere between first block and tail stands a real statement, unless the block in front of the tail ends in a test that leaves the loop | `LgUsefulZtripTest` 10102a90 |
+| the first block has no intrinsic 0xde and no group 0x555 | `LgDontDupLoopTest` 100483b0 |
+| nothing stands between the compare and its branch, or the exit is not itself the body of a loop. What stands there is copied to both exits | 100496c0 |
+
+Two consequences for reading: `while (X);` with an empty body is not rotated but turned into a loop on its own test (first block = tail, test inverted); and `for (; A;) { ..; if (B) break; }`, whose
+bottom test already leaves the loop, keeps both tests where they are. A loop that is rotated has its test twice, the second one inverted, marked 0x80 at +0xd, with a jump 0x103 to the exit behind it.
+
+**56.3 The walk and joined tests.** In `if (x || (s, !z)) S else REST` the walk puts REST first and S behind a jump 0x103. Statements that stand between two tests with the same target belong to the second
+test: `a || (s, b)`. They are written so only where the whole `if` / `else` is printed; between two separate `if`s they are statements.
+
+**56.4 The way back in the printer (`rcil2c`):** `unrotate` (56.2), `breaks` with `stretch` (56.1), `shortcut` and the join in `block` (56.3), `loop` / `bottoms` (a `do` .. `while` only for a jump back
+that the compiler did not make). A run behind the loop's last jump goes back in front of the block that its test fell into. Two conditions keep that right: the jump back must be the LAST one to that
+label (an inner jump back is a `continue`), and the run must be entered only from inside the loop.
+- Round trip of the 417 known functions, first list equal / same code: 330 / 328 before, 337 / 332 after, none lost. 8,000 first texts from bytes: 5,481 -> 5,482 exact, 20 with fewer differing rows, 0 with more.
+- `bin/rc flowitems ADDR` prints the items of a function as read, after `breaks` and after the joins.
+- Open: functions that still need a `goto`: 0x14159eef0, 0x140bdef50, 0x141e0b2a0, 0x142973980, 0x142370cf0, 0x141cf34e0, 0x140e90bf0 (switch inside a loop, two exits into one block, scopes with destructors).
+  The move of the tail behind the last own block (last row of the first table) has not been seen in a known function and is not inverted.
+
+## 57. Marks at the entry of a scope, and the protected copies of /GS (read and inverted 2026-12-24)
+
+**57.1 Scope marks.** `ItfRemoveScopes` 100cc6d0 replaces the scope tuples 0x598 / 0x599 by block lists and puts an operation 0x577 with bit 1 at +0x3c ("this object is dead here") at the entry of the scope
+for each local that `StkIsScopeSensitiveLocal` 100cc8f0 names: address taken, automatic, larger than 16 bytes. `MscRemoveAcyclicScopeEntryKills` 100822e0 runs directly behind the loop graph is built
+(`dop2_InitialOptsAndSetup` 100961b0) and removes every mark whose block lies in no loop. So a mark that is still there says two things about the source: the object is declared inside a loop, and its scope opens
+at this statement. Inverse (`rcil2c`, `statement` and `scoped`): the block opens at the mark, and the object is declared there. 24.3 has the pass, but not the order of the two routines.
+- Nine known functions lost differing rows: 0x1421b9580 132 -> 48, 0x14159eef0 437 -> 354, 0x141e9fa00 393 -> 337, 0x141e0b2a0 114 -> 77, 0x142370cf0 613 -> 577, 0x141f818f0 686 -> 648, 0x1410cdf70 493 -> 461,
+  0x141e8ab40 266 -> 235, 0x141e76000 280 -> 275. The marks stand only in true lists; the machine code shows them at most as a frame slot that is shared.
+
+**57.2 Protected copies.** `GSShadowPtrParams` 100967f0 gives some parameters a second home among the protected locals (`GSMakeProtectedCopy` 1016e610): `copy = parameter` at the entry, then 0x577 with bit 2
+on the parameter, and every use goes over to the copy (`GSReplaceVulnerableAppearances` 10051840). The copy is not in the source. All of this must hold:
+
+| condition | routine |
+|---|---|
+| optimized, /GS on, not managed, no variable argument list for the last parameter | 100967f0 |
+| one local variable is a buffer: its type is marked by the front end and it is larger than 4 bytes (any size with the strict pragma) | `GSIsPtrParamCandidateFunction` 1019efa0, `GSBufferCandidate` 1005f210 |
+| the parameter is a pointer, or is used as one | `GSIsPtr` 10051120 |
+| its value, or one computed from it (each parameter has the set of symbols its value flows into), is the address of a STORE (0x510, 0x525), an argument of a call, the function called, or an operand of an intrinsic that reads or writes memory. Reading through the pointer is not enough | `GSMarkParamCands` 100511e0, `GSPropagateVulnerable` 10053200 |
+| no copy for an argument handed on to a function of the same file that is known to treat that parameter safely | 100511e0 |
+| plain data passed by value (symbol flag 0x40000000): copied as soon as it is used at all, when its type is marked as a buffer or a part of it is used as a pointer; other classes passed by value never | 100511e0 (end), `GSPODParamHasPtrMember` 101b0bf0 |
+
+The front end marks a class as a buffer (`Symbol_t::HasStringBuffer` in c1xx.dll) when it has an array member whose elements are no pointers (`DefineMember` 10081600), a member or a base that is marked
+(10081600, `AddBaseClassToCurrentTag` 10072c80), or when it is plain data of more than 8 bytes without a pointer in it (`EndCSUDefinition` 100c7b10, `CheckForEnhancedGSPOD`).
+
+Inverse (`rcil2c.unshadowed`, before anything else is read): the copy becomes the parameter again and its two rows are dropped.
+- 57.1 and 57.2 together: first list equal 337 (as before), same code 332 -> 334 of 417, none lost.
+- A by-value class parameter WITHOUT a copy in a function where the others got one has a class with a constructor of its own: the last part of `GSMarkParamCands` 100511e0 copies only plain data by value (front-end flag
+  0x40000000). Probe: `struct {s8}`, `struct {void*}`, `struct {s8[1]}` copied, a class with a constructor not. The printer gives such a parameter's type a constructor (`guarded` in `rcil2c.unshadowed`): 0x142370cf0 577 -> 470 rows,
+  no other of the 417 texts changes.
+- Open: a parameter only used as a whole is declared `B8` / `B24`; these are arrays, so they count as buffers.
+
+## 58. Leaving a scope with destructors: marks, copies, and one shared copy for returns (read 2026-12-24)
+
+**58.1 Who writes the destructor calls.** The front end does not. It keeps a stack of states and hands over three marks: 0x579 behind a constructor (holds the destructor call), 0x57a when the state ends, and
+0x57b at every way out of the scope: closing brace, `break`, `continue`, `return` (`CFlow_Break` 100b4d70, `CFlow_ExitReturn` 100cd900, `CFlow_ExitBlock` 100cd820, `unwind` 100cdac0 in c1xx.dll). A `goto` to
+a label that comes later goes to a private label first; that piece (0x57b, `goto L`) is put directly in front of L, and the straight way jumps over it (`CFlow_Goto` 10134c80, `CFlow_Label` 10134d70).
+The back end replaces each 0x57b by a COPY of the destructor calls of all states that end there, the newest object first (`CxxEH_canons` 1007c7d0, `canon_OPDTORACTION` 100bc630). So each exit has its own copy, and
+each copy is expanded by the inliner on its own.
+
+**58.2 `FgCppDestructorMerge` 10166760: the returns share a copy.** It runs behind 58.1 and in front of the inliner, for the whole function:
+
+| condition | routine |
+|---|---|
+| not when the function flags +0xe4 have a bit of 0x4800000 (meaning not verified) | 10166760 |
+| only jumps to the exit label of the function, so only `return`; `break`, `continue` and `goto` keep their copies | 10166760 |
+| with a returned value: it must lie in an automatic variable WITHOUT a name, the front end's temporary (`return E` in such a scope always saves E first); a return that hands over a named variable or a constant is left out | 10166760 |
+| the destructor group stands between the marks 0x5a7 and 0x5a8; one group without its first mark ends the pass | `AddDestructorGroup` 10166ba0 |
+| only calls with the object's address as the single argument, or the array form with four | `MatchDestructor` 10166c10 |
+| two groups are alike from the END: same destructor, same object, counted backwards | `CompareDestructors` 10167260 |
+
+For each group, in the order of the jumps to the exit, the later group with the longest common end is taken (of equal ones the first). `MergePath` 10167070 puts in front of the common part of the earlier
+way `result of the later way = own result; goto common part`, both with line number 0; what stood behind is dead.
+
+**58.3 What it looks like.** `{ O a(n); if (c) return 5; g(); return h(); }` gives in the first list `t3 = 5; t4 = t3; goto L; .. t4 = h(); L: ~a; return t4`. In machine code this is a variable set on several ways,
+followed by the clean-up code and one exit. The same code can come from a result variable in the source; the temporaries have no name (24.1, 55.2), a variable has one.
+Inverse, not built: statements in front of the only `return t` that each touch one local object, with `t` a temporary set on several ways, are destructors; the ways that set `t` are returns.
+- In the known functions: 2 of 417 (0x142973980 with three merged ways, 0x1410cdf70 without a value). `bin/rc atpoint FILE FUNCTION ROUTINE:enter ..` prints the list at any routine before the optimizer.
+
+## 59. A text the compiler changes again is the wrong text (2026-12-24)
+
+**59.1 The principle.** The lifted list is what stood behind the optimizer. Printed as C++ and compiled again it must come back unchanged. Where it does not, a fold of the compiler acted on our text that did not act on the original,
+so the original was written in a form this fold cannot reach. That is a question to ONE routine: under which condition does the fold not act?
+`bin/rc selfrt N SEED NAME` makes both lists for random functions, no known source needed; `runs/low/main/selfcen.py` counts what differs, separately for functions with and without a row left.
+
+**59.2 A constant under a mask of low bits.** `OptPushCstMask` 1016fa40 (called for every `&` with a constant, OptPeeps 100aca70 lines 473-497) hands the mask M down through sums, differences, products, shifts by constants and
+`& | ^`, through the narrowing conversion (0x515) but not through a widening one (0x514). For a sum the bits up to the highest bit of M count. A constant c it meets becomes `c & M`, or `c | ~M` when `M & ~c` is
+the smaller number: `(x + 511) & 511` ends as `dec; and`.
+So `add r,511; and r,511` says that no `&` stood over the sum when the masks were handed down. A variable for the sum does not help (GoptSingleUseCopyProp puts it back into one tree), nor does a mask of 64 bits, `% 512`, a shift
+to and fro, a bit field. Of 13 forms compiled one keeps the constant: `v ^ (v & ~511)` with v the sum. v has two readers there, so GoptSingleUseCopyProp 1010c770 leaves it alone; then the common operand v is pulled out of the
+exclusive or (`Factoring` 100ae870, FactVar with 0x531, then OptPeeps once more), the operand of the new `& 511` is the leaf v, and the push stops at it. At the end of the optimizer the sum and the `&` are two statements.
+- In the reader: `masked` in `rcun.cs` (option `mask`), for a constant the push would have changed. 24,000 functions (seed 5): 55 texts change, 14 become exact, 41 lose rows, none gets worse. In the bytes of 40,000 functions
+  147 have such a pair, 115 of the 168 places with c = M.
+
+## 60. A struct handed over by value in a register lives in its home cell (2026-12-24, read, recorded, 60 probes)
+
+Routines: `ComputeAddressTaken` 1010be60, `LoAllocFormalArgReg` 10064e40 (called by `LoProcessFormalParams` 100645c0), `LoCheckCallRetToJmp` 1016cfe0.
+
+- `ComputeAddressTaken` walks the parameter list that hangs on the entry tuple (kind 0x17). Every parameter whose type class is 6 or 7 (struct, class, union) gets the mark "address taken", whatever the function does with it and
+  whatever its size (1, 2, 4 or 8 bytes; larger ones are passed by address). A marked symbol is no register candidate. Locals of the same type get no mark: `F t; t.b = x; g(t);` compiles like a plain number.
+- Consequences in the bytes: the register is stored in the home cell `[rsp + 8 + 8i]` in front of the prologue, at the width of the struct; every use behind a call reads the cell again (in front of the first call the value
+  still comes out of the register); a changed member is stored back although nobody reads it (`bts r,10; mov [cell], r`); the function has no tail call. Members of 4 + 4 bytes are read from the cell each on its own or by a shift.
+- What does NOT look like this: a scalar converted to a struct inside the function (register, tail call), a volatile scalar (cell, but the tail call is there), a struct copied into a local at once (callee-saved register).
+- *Inverse* (`rclow.bycell`, option `bycell`; `rcvar.byvalue`): the parameter is stored in front of the prologue, its address is not taken by the code, its cell is read, and a callee-saved register is still free: a scalar
+  would have got that register (NColor spills only when none is left). The parameter gets a struct type of the width of the store, both its register copy and its cell are the variable itself. When no register is free it is mostly
+  a real spill (61 of 77 functions): then the struct is only the second reading of the search (`bycell` = 1).
+  8,000 first texts: 56 changed, 17 exact instead of 2, 2 worse (a variable argument list, a cleanup fragment), none lost.
+- Not covered: a function with a variable argument list stores all four registers as well (0x142136430).
+
+## 61. A function that calls itself has four callee-saved registers (2026-12-24, read, probe with twins)
+
+- `Lower` 10144c70, last loop over the list: every call that is left sets "function has calls" (function +0xe4 bit 0x4000). When its target, direct or through a known function pointer, is the function being compiled, it also sets
+  function +0xe8 bit 0x1000. That is the only place that sets this bit. A tail recursion that became a loop is gone by then and does not count.
+- `NColMdPerFuncInit` 100925b0 is the only reader: with the bit set it takes the "extended" registers out of the usable set (`NColMdInitialize` 100fc340 fills that set with r12, r13, r14, r15 in all four widths). What is left are
+  rbx, rbp, rsi, rdi; the fifth value that lives over a call is spilled.
+- Probe: the same tree walk calling itself and calling another function: rbx, rdi, rsi, rbp and two home cells against rbx, rdi, rsi, rbp, r14, r15.
+- *Inverse*: `rclow.selfcall` lowers the number of registers that `bycell` expects from 8 to 4. The other way round: r12 to r15 in use means that no call of the function names the function itself. A self-call must be printed as
+  one (`rt_fn`), also when a parameter is a struct (`rcil2c` hands the struct on by name).
+
+## 62. Base and index of an address made of a variable and a loaded pointer (2026-12-24, read, recorded, 31 probes)
+
+- `OptFuncExpr` 100a74b0 (second run, behind GlobalOptimize) sorts the operands of a sum by weight (`OptLeftWeightTree` 100abf60, section 8): a load through `p + C` is a tree and goes in front of a plain variable, so
+  `x + [p + C]` becomes `[p + C] + x`. Seen in the list on entry and return of the routine.
+- `BuildAddr` 10062950 then makes the address. Its case "first operand in memory, second a register" exchanges the two again when the sum has a reader that is a copy (0x510), a return value (0x528), a compare (0x53d), or an
+  argument (0x50d) that is the sum itself. A reader of any other kind, above all an argument that is read THROUGH the sum, leaves the memory operand as base. Two registers are never exchanged here.
+- So for an element `p->a[i]` in a loop, where the strength reduction made `x = i * 8`, three sources give three codes:
+  `use(p->a[i], ..)`: `mov rcx,[p+C]; mov rcx,[rcx+x]`; `c = p->a[i]; use(c, ..)` and every inlined accessor: `mov rax,[p+C]; mov rcx,[x+rax]`; `q = p->a; use(q[i], ..)`: `mov rcx,[p+C]; mov rcx,[x+rcx]`.
+- *Inverse* (`rcvar.indexed`, option `idxv`): the lifted text says one, the order of base and index the other: the value gets a variable of its own, or the pointer does when the load overwrites the pointer's register.
+- With the value in a variable the call has nothing in front of it that keeps it in place: `w = f(c); i++; x += 8; v = w` would sink to the last line (`GoptSingleUseCopyProp` 1010c770). The machine code has the call first,
+  so the result went into `v` at the call and the late `mov v, eax` is only the scheduler's order. *Inverse* (`rcvar.callto`, option `callto`).
+  8,000 first texts: `idxv` 27 changed, 13 exact instead of 1, none worse; `callto` 29 changed, 16 exact instead of 5, 1 worse.
+
+## 63. A frame cell written by one register class and read by the other (`GrgIdentifyCandidates` 100de7e0, axis `pun`)
+
+The allocator looks at each operand of a local by itself: a local whose accesses are of both classes (general and float) is no register candidate and stays in memory, each access with
+the type of its instruction. So a cell of the frame that is stored by a float instruction and read by a general one (or the reverse), or a float cell stored and read back in one block without a call,
+was a local read through another type (a union, `*(int*)&f`). Inverse: `puns()` (rclow.b.cs) gives such a variable an own frame object at `PUN + 16 * number`, every store and read typed by its
+instruction. Left out: cells of outgoing stack arguments (an operand counts only when the reading instruction has the memory operand itself). `_mm_set_ss(m[cell])` is written `_mm_load_ss(&cell)`.
+Measured (8,000 first texts, seed 31): 24 changed, 1 exact, 12 closer, 2 further away, none lost. Not verified by a probe for each branch: 8-byte cells with halves of both classes.
+
+## 64. Unrolled and vectorized loops (`LurUnroll` 100866b0, `Vectorize` 101637f0, axis `unr`)
+
+**What the compiler does.** `LurDetermineDoUnrollAmount` 10086ac0 with `LurCountTuples`: a loop is counted (instructions n, blocks, loads, stores, float instructions, products of two variables,
+divisions, float compares). No unrolling with stores but no loads, or n > 24 (128 with floats). As many loads as stores and no float: only for a KNOWN count above 24 (factor 2, or 3 when the count is at least
+1000 and divisible by 3). Otherwise, below 16 blocks: known count: the largest divisor from 10 (floats without a float compare) or 6 down to 2; only floats, no memory, n < 85: 8; unknown count: 4.
+Two loops come out: a guard `n >= 4`, the main loop with 4 copies (count `((n - 4) >> 2) + 1`), then the rest test `i < n` and the rest loop, which is the loop of the source. A vectorized loop has the
+guards `n > 0`, `n >= 4` or `8` and, for two arrays, "do not overlap"; its rest loop is unrolled in turn when it has floats.
+
+**Consequences for the source.** An unrolled loop of unknown length that only copies has FLOAT copies (4 bytes through a general register are what `f = g` becomes). A vectorized loop has no variable for the address of
+an element: `T* p = &a[i]; *p = *p + ..` and a reference are refused (`VECT_LoopIsGoodCandidate` 10163320; probe), `a[i] += ..` and `a[i] = a[i] + ..` are taken.
+
+**Inverse.** `Fn.unroll()` (rcfn.cs), on the blocks before anything is lifted: the first guard goes to the rest test always, what only the guards led to falls away (no call or return in it, entered at the guard only,
+a compare with 2..64 and `<` among the guards, a loop inside). Tests in front that the rest test asks again (`n > 0`; the rest test of a vectorized loop whose rest was unrolled) are dropped by the lifter (`asked()`),
+after the return value was decided. A rest test on two extended registers compares the 4-byte halves (LurHoistConverts 10049d40). `rest()` (rclow.rest.cs) then brings the rest loop into its form: down counter ->
+`i < n`; pointer biased by a constant -> the pointer itself, `lea v,[p - C]` in the loop -> a variable `v = p`; f4 copies; a limit read by `movzx` from a byte or word is signed when the test is.
+Is the pointer of the rest loop taken from a pointer that went on through the main loop, the source steps a pointer; is it made anew from the index (`lea r,[a + i*..]`), the source has `a[i]` (loopix `p` / `i`).
+
+**Which address the stepped pointer sits on (`nested()`).** `LoptStrengthReduce` 1015e900 works in rounds. `LoptFindCandidates` 1010e7f0 pushes the sums `pointer + constant` in block order, `LoptGetCandidate` pops them, so the
+starts are appended to the landing pad from the last to the first. An address of an address (`q = p + X`, then `q + m`) is found one round later, its start stands behind the others.
+`LoptCombineInductionVariables` 1015f1c0 begins at the end of the landing pad; with equal uses the next start absorbs the one in hand and keeps all. So the SECOND address found in the LAST round stays:
+all members read through one pointer: the second member address (`+8` for floats); a nested object at X with its own copy constructor: X + its third member. The constant C in the bytes therefore says
+where the first nested object begins: two member addresses before C. Probe with ten layouts: `runs/low/main/unr/bias.cpp`. A nested object with only two members: not verified in the code (it should give the first member address).
+
+Measured: the five functions of the sample pool with an unrolled copy loop are exact in the first text (before: 6 rows each, or not at all in this form); probes `unr/own.cpp`: plain, unrolled, scale (314 bytes, vectorized),
+add (vectorized) exact in the first text, sum exact with the right /fp flag. Open: factor 2 (`isum`: the rest is a single round, the sums are split), constant counts (k copies without a loop), loops completely unrolled.
+
+## 65. Expression trees: bit assignments, masked values, one-byte results, ranges, bit tests, block copies (read and checked 2026-12-24)
+
+Options of the reader: `rmwk`, `msk`, `ret4`, `nar`, `range`, `btv`, `mcpy`, `and8` (all on, `=0` switches one off). Files: `rclow.cs`, `rclow.b.cs`, `rclow.c.cs`, `rcsig.cs`. The counts come from one scan of
+59,838 functions (seed 7, holdout samples left out): how many texts an option changes, how many of these are exact with / without it, sum of differing rows with / without it.
+
+**65.1 A bit assignment is cut in two, or not (`rmwk`).** `OpeqBitAssigns` 1009a970 runs once, behind the global optimizer. It looks at every plain assignment (0x510) to a place read through an address whose tuple directly in
+front is an OR, and hands it to `OpeqTryBitAssignRewrite` 101a45b0. That routine writes `[m] = [m] & K; [m] = [m] | v`, two instructions on memory, when all of this holds:
+- the OR's result is the stored value and a compiler temporary; the place is a plain memory leaf; the base of its address is no expression tree of its own;
+- `OpeqSearchForAndOfOpr` 101a4720 finds under the OR an AND whose FIRST operand is the same memory leaf and whose second is a constant (it walks into operands that are expressions, not into variables);
+- after the tree has been put into its canonical form the top is still an OR;
+- no source of any instruction from the one `SduTreeTop` 1005fd90 hands back up to the store may be the same place (`ItfPartialInterf` 100ddb70), the AND itself excepted. `SduTreeTop` steps back once more behind the
+  last operand, so the instruction directly IN FRONT of the expression is asked too.
+
+  In the bytes: `and [m],K; or [m],v` when cut, one load, `and`, `or`, one store when not. In front of the assignment `v = [x]`, `[y] = [x]`, a call whose result nobody takes, an address read in the same expression
+  (`F((*a)[2])`) keep it whole. A value that was worked out (`*b + 1`, a cast, a compare), the result of a call, a store of a constant, a label or branch, and an address sum made here for the first time let it be cut.
+  A value a test has read before is a register: there is no memory operand, nothing is cut.
+  "The constant C lies inside the mask K" is no sign of anything: `OptPushCstMask` 1016fa40 ORs the constant of a field assignment into the mask.
+  *Inverse* (`rmws` with `own` and `cut`): a store whose value was loaded for this statement alone, with both constants, C inside K, at a place where the plain assignment WOULD have been cut: the source set bits first and
+  cleared others behind it (`m |= C; m &= K`: at that point the last operation is the AND, so nothing is cut). Everywhere else the plain assignment is right.
+  Probes: 4 files, 87 functions, what stands in front in each form. 12 functions, exact 3 / 1, rows 123 / 198. The first version of the rule acted in 87 functions; in the 75 it no longer touches the plain text has the same
+  number of exact functions (62) and 291 rows instead of 299.
+  No inverse: `and [m],K; or [m],C` where a plain load in front of it in our text gives one load (15 functions).
+
+**65.2 A masked value keeps a variable of its own (`msk`).** `and r,C; jcc` where nobody reads r again, although `if (x & C)` gives `test`. The variable v of `v = x & C; if (v)` disappears when `GoptSingleUseCopyProp` 1010c770
+puts its value into the reader. For that:
+- `GoptSingleUseCopyPropRebuildCandidateList` 1009b790: v is the target of an assignment; `GoptSingleUseCpropUse` 1010d710, `GoptSingleUseCpropDef` 101a7ba0: exactly one definition reaches the reader, the definition has
+  exactly one reader, same storage and offset, no struct, nothing volatile, v does not live on behind the block;
+- `GoptSingleUseCopyPropLegal` 1009b880: the reader is no choice (`?:`), and the value may move over everything between definition and reader and over the whole tree the reader stands in (`ItfMovableInRange` 100dd090).
+
+  When it fails the compare is `test v,v`; `PpSsaTest` 1007ff90 drops that behind the operation that made v and brings the operation down in front of the jump. What is left is `and r,C; jcc`.
+  *Inverse* (`unread`, `hold`): one of four sources, told apart by the frame and the flow. (1) Two definitions, the other one in a block whose test goes to one of the same two places (`if (g) v = E; else v = 0; if (v)`).
+  (2) A second reader that went later (`v = v ? v : v`): the variable leaves a hole among the home cells of the register saves. (3) *New:* one definition, one reader, but a store or a call stands between the LOAD and the test:
+  `v = [m] & C; [p] = x; if (v)`; the mask is written where the load stands (`early`). (4) An argument list with another call.
+  Probe: 17 of 20 exact. 53 functions, exact 13 / 0, fewer rows 39, more 0, rows 1625 / 1774; form (3) 11 functions, 554 / 607.
+  No inverse: a masked value read as a choice in an argument list that holds another call (3 functions).
+
+**65.3 The 16-byte loop of a block copy (`mcpy`, new).** `CgiMemcpy` 10152e80 (memcpy and struct assignment are the same operation there) asks `CgiBestBlockIntrinExpansionMethod` 101533f0 for one of seven methods. For a
+constant size, optimizing for speed: both addresses known to be aligned to 16 bytes: unrolled aligned moves (method 1); else size class 1 to 4: method 6, `CgiXmmLoopForBlockIntrin` 10154110. Size 0 or unknown is
+class 5 (`CgiGcpuClassifyMemBlockType` 10153800) and goes on to the methods for a string instruction, a loop or a call.
+- Method 6 up to 0x80 bytes: plain moves. Above that: a copy of the target address OR the source address, AND 15, jump if not 0 to the call of `memcpy`; a counter (size / 0x80); a loop with eight aligned loads and stores, both
+  addresses go on by 0x80, `dec`, jump back; the rest of the size in moves of 16, then 8, 4, 2, 1 bytes; a jump over the call.
+- When the target is a local nobody reads, the stores and loads go as dead and the loop stays with nothing but its counting.
+- *Inverse* (`blockcopies`, before the lifting): AND with 15 of an OR of two 64-bit registers, `jne`, a loop of 16-byte moves only (or of none) with two steps of 0x80 and one `dec; jne`: the way through the loop is taken out,
+  the call stays and is written as `memcpy(target, source, size)` with the size from its third argument. rax then holds the counter on one way, so a function whose rax comes from there returns nothing.
+- Probe: memcpy and struct copies of 144 to 65,664 bytes, 11 of 13 exact. 31 functions, exact 11 / 0, fewer rows 26, more 5 (four of them one constructor template with two copies into locals nobody reads; why the rows grow was not traced), rows 1224 / 3064.
+  Before, the `and r,15; jne` was read as a variable of 65.2: 36 of the 89 functions of that option.
+
+**65.4 Width of an operation (`nar`, `and8`).** `OptPushShortConvert` 1004c6a0 takes a narrowing conversion that stands over an operation and gives it to the operands: +, -, *, &, |, ^, - (sign), ~ always; << only when the new
+width is not 4 and the old one not 8; leaves and memory operands are read narrower. `SmdResizeWorthIt` 10142330 decides later which operation is done in fewer bytes than written. Asked with the new width:
+- not when the first reader takes more bytes than that (a shift count excepted); 2 bytes to 1: yes; 8 bytes to 1: yes, every operation;
+- 4 bytes to 1: a compare yes; an AND only when its reader is a compare with 0 or with a power of two that is not the mask itself; copies of constants other than 0; other operations no;
+- 8 bytes to 4 or 2: only copies, +, -, *, &, |, ^ with a memory operand (or a register that holds a part of a larger value).
+- *Inverse, `nar`* (`rets`): `and al,C` in front of every way out: 4-byte arithmetic would have stayed `and eax,C`, so the operation was written in 8 bytes: `(u1)((u8)x & 1ui64)`. 47 functions, exact 22 / 0, fewer rows 46,
+  rows 128 / 195. The same bytes come from a bit field in a unit of 1 or 2 bytes and from an accessor of one byte; all of them give this code, the 8-byte text stands for all.
+- *Inverse, `and8`* (new, `and8` in `rclow.c.cs`): `or rax,rcx; and eax,15`. The text `(s4)(a | b) & 15` gives `or eax,ecx`, so an 8-byte operation under a 4-byte AND with a constant below 2^31 belongs to an 8-byte AND.
+  Written so under a widening (index), in a returned value and in a masked variable with its compare. Probe: 3 forms exact, 0 before. 4 functions change, rows 310 / 296.
+
+**65.5 A choice between two constants needs a zero (`ret4`).** `QuesTrySetCCPattern` 10045940 takes two constants, or 0 and anything. For a result that is not 1 byte wide it writes `mov r,0` in front of the compare, then `setcc`
+into the low byte, then: constants from -1 to 2: a table of short forms; one apart: the lower one is added; one of the two is 0: minus 1, AND with the other value; 2, 4 or 8 apart and at least 4 bytes wide: `lea` with a scale;
+else minus 1, AND with the difference, plus the lower one. A result of 1 byte gets no zero.
+- `LgoDeadCode` 1007bb90 / `LgoCanDeleteTup` 1007c0f0 take the zero out when no reader of it is left. With several ways to the exit every byte write of al is joined into the whole of rax, which reads the zero.
+- *Inverse* (`ret4`): exactly one lifted `ret`, `setcc al`, and a zero in eax nobody reads: the result is wider than a byte (4 bytes written; 2, 4 and 8 give the same code). 12 functions, exact 5 / 0, fewer rows 12, rows 120 / 145.
+
+**65.6 Two order tests of one value (`range`).** `GoptRangeCmpFold` 10155b40, not in a profile-instrumented build. First compare: integer, one operand a constant, its only reader a branch. The next instruction (no label in between) is
+a compare of the same type with a constant and the same leaf, its only reader a branch to the SAME label, the leaf unchanged in between. One relation says below (or below-equal, constant + 1), the other above (or above-equal,
+constant - 1), upper bound not below the lower one. Result: `t = leaf - low` in a temporary, one unsigned compare with `high - low`, branch "above" to that label.
+- In the bytes: the leaf stays a variable, so the difference is made as an address: `lea r,[v - low]`, or `add r,-low` where v ends. A difference written in the source is a temporary: `sub r,low`.
+- *Inverse* (`ranges`): `add` or `lea` with a negative constant, unsigned compare, `ja`: `v >= low && v <= high`. Equality tests with neighbouring constants (`BtCodeGen` 10043d60, cases of a switch) end in the same shape with
+  `jbe` into the range; the jump's direction tells them apart. No sign: low 1 or 128, low below 0, values of 1 or 2 bytes, a value with other readers.
+- 57 functions, exact 17 / 0, fewer rows 52, more 2 (registers), rows 1100 / 1218.
+
+**65.7 One bit by a variable number (`btv`).** `PpGenBitTest` 10080fb0 makes `bt r,n; jb / jae` out of a compare with 0 whose only reader asks == or !=: the compared register is wider than 1 byte, set once, read once, by an AND without
+a constant; one operand of the AND is the constant 1 shifted left (`PpIs1ShiftLeft` 1019f650: a shift of the AND's own width, the 1 set by a move), the other one a register or memory; the AND is at least as wide as the count.
+- So `x & (1 << n)` gives `bt` and `(x >> n) & 1` stays `shr; test`. *Inverse* (`i_bt`): `bt r,r` of a value that is no constant: `x & (1 << n)`. 58 functions, exact 8 / 0, fewer rows 52, more 3 (registers), rows 1874 / 2158.
+
+**65.8 `neg; sbb` (no option).** `QuesTrySBBPattern` 10045180 makes the pair for == and != of whole numbers only; the other relations are taken when the compare is unsigned, as `cmp; sbb`. The reader takes the pair as a
+whole (`negof`, `carried`) before it reads the `neg` alone; an option for the single `neg` was reached by none of 59,838 functions and is gone.
+
+**65.9 The target of a conditional move is read.** `cmovcc r,x` leaves r as it was when the condition is false. The search for the parameters of a function (`rcsig.live_in`) did not count that as a reading: `max(a, b)` lost a parameter.
+Probe 7 of 9 exact, 2 before; one function of 59,838 changes.
+
+First texts with all of this: `first 8000 31` 5,656 exact (5,655 before; one gained, none lost), `first 8000 4711` 5,598 (5,598).
+
+### Not verified in the code
+- That a `return` of a narrower value carries no conversion (65.4) rests on the list printed for one probe, the routine that builds the return was not read for it.
+- The other sources of 65.4 (bit fields, accessors) rest on probes. The rule for `jbe` in 65.6: `BtCodeGenBasedOnMatch` 10043370 and `FgCrossJumpRemove` 100b58e0 were not read again.
+- 65.2, sources (1) and (2): the order in which the home cell is given up (`StackPacking` 10091a70, `MdmUsesOneParamHomeLocation` 1008fc00) was read by the author of the rule, not again.
+- 65.3: how the size reaches the third argument when it is no constant (class 5) was not followed.
+
+## 66. The reader of the back end: from the expression stream to the first list, and the text that gives a list back (read and checked 2026-12-24)
+
+`RdrGetTuples` 10129be0 takes the front end's trees as a postfix stream and works with a stack of values. Every entry holds the operations made so far (its list), a list that has to run before the statement (pre list) and one
+that has to run after it (post list, `i++`). The printer (`rcil2c.cs`) has to write a text for which these routines make the same list again. Switches: environment `RC_GIVEN=0`, `RCPR_<form>=0`. Counts: 417 functions with a
+known source, their true first list printed, compiled and compared; "lost" = equal lists (or equal code) lost when one form alone is switched off.
+
+**66.1 Order of the lists.** `RdrTopStackMerge` 10176540 joins two operands: list of the left one, then of the right one; pre lists left, right; post lists right, left. `RdrAssign` 100a6be0 joins the other way round: the VALUE's
+list comes first, then the list of the target's address; pre lists the same; post lists target, value. No inverse of its own: the lifter keeps the order of loads by variables.
+
+**66.2 Which constants the reader takes out (`putin`, one rule in place of two).** `RdrBinaryOp` 10148f10 is asked for every operator and every compare, with a parameter that is 1 only for two rare stream operators (0x68, 0x8b).
+In this order, with that parameter 0:
+- the left operand is an integer constant and the operator is +, *, &, | or ^: the operands change places. Everywhere, also inside a subscript;
+- the current node is the member access itself (0x27: object + offset), or any node above it, at any distance, is a subscript (0x28) of which it is in the SECOND operand: nothing below is done (native code; managed code does it);
+- the right operand is a constant: `x + 0`, `x - 0`, `x ^ 0`, `x << 0`, `x >> 0`, `x | 0`, `x * 1`, `x / 1`, and `x & m` with all ones of the operand's type: the operation is left out. `x | m` with all ones: only the constant is left;
+- `(x + c1) + c2`: the constants are added, repeatedly, for integers of every size and for pointers, when the type word (class, sign, size) of the outer sum equals that of the inner sum's first operand (`EquivType` 100cce90);
+- `x * 0`, `x & 0`, `x % 1`, `x ^ all ones`, differences `(x - c1) - c2` and all float operations stay as they are.
+
+  Two constants never arrive here: the front end works them out (`crush_bcons_worker` 100bd290 in c1xx.dll), also the sign and `~` of one constant.
+  So a list that still holds one of these forms had no constant there when it was read. It was put in later, for a parameter of an expanded function (`SubstituteActualAddresses` 1008ba80).
+  *Inverse*: `putin` says for each operand whether a plain constant would be exchanged, dropped, joined or worked out; such a one is written `kk<T, c>()`, a function that returns the constant. Inside a subscript the plain constant
+  is right for the last three. The parameter form and a real subscript give the same list there: a choice, the subscript is written (`rdridx`).
+  The two rules before took only 4-byte sums, compared the mask with -1 (an unsigned mask is held without sign extension, so it was missed), had `x * 0` and `x & 0` among the dropped ones and did not know `| all ones`.
+  Probes: 68 + 39 functions, one per branch: same list 68 and 39 (47 and 31 without the rule), same bytes 67 of 67 and 34 of 34. Without the rule 17 lists are lost; against the two old rules 3 lists more, none lost.
+
+**66.3 A subscript in the list.** `RdrOpIndex` 10176030 (native code) adds base and scaled index with `RdrBinaryOp` and marks the constant of the scale. The product itself comes from the front end: constant first (`4 * 5`) for a
+constant subscript, `index * 4` for a variable one. *Inverse*: an index with something under it that `RdrBinaryOp` would have folded, and `size * constant`, are written as `[]`.
+
+**66.4 `c ? A : B` (`rdrq`, `rdrsel`, option `ques`).** `RdrQuestionOp` 10112720. Completes 55.1; exact conditions for ONE select operation instead of a branch with two stores:
+- the condition is one compare, not a pending `&&` / `||`; neither arm has a pre or post list; the result is not void;
+- no arm is unsafe. `RdrUnsafeQuestionArm` 101132f0 / ..`Arm1` 101133e0: a store (0x510), a division, a remainder and everything that is no plain operation (call, intrinsic, another choice) is unsafe; of the rest every leaf is asked
+  (`MscUnsafeQuestionArmLeaf` 10113340): constants are safe; a memory operand only without side effect and with the mark "harmless" (who sets it was not read); a register, a variable or an address unless it is volatile. (The answer "a struct is
+  unsafe" belongs to managed code.);
+- `MscIsQuestionable` 100ce380 with 0 for its parameter "equal arms count" (so 55.1's `equal arms` and `x == 0 ? 0 : x` are no reasons of their own here; they pass by the last question): an absolute value (`MscQuestionToAbs` 1018ed30:
+  one arm is the negation of the compared value, compare with 0, relation not == or !=), else `QuesNoJumpsNeeded` 10045050: result of class 1 to 4 (no float, no struct); integers compared, or floats with a relation other than ==
+  and !=; optimizing for speed: no arm is the result of an operation. After that the cheapest jump-free pattern is asked for its cost, but the cost never decides: a conditional move costs 2, and 2 for each constant (3 in one
+  byte), limit 10; for size 3 and 4, limit 12.
+- A struct of another size than 1, 2, 4, 8 bytes: the arms give addresses, the choice is made between pointers.
+
+  Probe, 33 functions: a select for variables, constants, addresses, `x == 0 ? 0 : x`, equal arms, `x < y` of floats; a branch for a sum, a load, a call, a division, a conversion to another size, a comma with a call, a float result,
+  floats compared with ==, `&&`, `||`, a volatile, `i++`. The same list for all 33.
+  *Inverse* (`diamond`): two stores into one compiler temporary that is read once behind the label where they meet become `c ? A : B`. Without it the code of 9 functions is lost, and 2 lists are gained: the text for an expanded
+  function that sets the temporary is no longer recognised there. In lists lifted from the bytes the kind of the variable is not known; the default is `if` / `else`, because with `?:` in its place (`ques`, 231 of 8,000 texts
+  change) 59 are exact against 61. A branch that would have become a select as `?:` was an `if` (`rdrsel`; matters only with `ques`).
+
+**66.5 `!` and the bit it leaves.** A condition lies on the stack with the relation under which the FALSE way is taken (`x < y` as >=) and with a bit, clear at first. A bare value is compared with 0 (`RdrGetCondCode` 1008c880).
+- `!` (0x1a) inverts the relation and flips the bit; `!!` flips it back. On a pending `&&` / `||` it exchanges the two ways out.
+- "Branch if false" (0x38, every `if`) and the left side of `&&` take both as they are. "Branch if true" (0x39, the test of a `do`) and the left side of `||` invert the relation and flip the bit (`RdrShortCircuit` 1008bca0).
+- The choice (`RdrQuestionOp`) takes the inverse of the relation, so the written one, and the bit as it is.
+- So a choice with the bit had an odd number of `!`, its relation is the inverse of the written one. At a branch it is the other way round: with the bit the relation is the written one, without it the inverse. Only float compares ask for
+  the bit: it says on which side of an order test an unordered result falls (66.6).
+- *Inverse* (`not`, no switch): a choice with the bit is written `!(a R b)` with the relation before the inversion, `!x` only for a compare with 0. Before, every choice between 1 and 0 with the bit was written `!x` (`!(x < 5)`
+  became `!x`), and in all other choices the bit was lost. Branches were right. Probes: 18 of 18 lists (10 before), 33 of 33 (32), 28 of 28 with branches and loops. No list of the 417 has the form.
+
+**66.6 Order of the operands of a float compare (option `fcmp`; replaces the sentence about values in 53 F3).** Two steps decide:
+1. `QuesTrySetCCPattern` 10045940 and `QuesTryCMovPattern` 100468b0 hand every float relation to `LoCorrectRelativeCCForNanCompare` 10186360, WITHOUT asking for the float mode. For a relation as it was written `<` and `<=` are turned
+   round, so the greater side stands first (`seta`, `setae`, `cmova`, `cmovae`); for an inverted one (`!`, or arms that change places, `c ? 0 : 1`) `>` and `>=` are turned round (`setb`, `setbe`, `cmovb`, `cmovbe`).
+2. `LoCmp` 101860b0. /fp:precise: the same correction for jumps (bit of the branch), nothing else. /fp:fast: the operands are exchanged when the first one is read through a pointer, or is a literal and the second one is not read
+   through a pointer; for jumps, `setcc` and `cmov` alike, not for `sbb` / `adc`. (One exception, `[p]` against the only 0.0 of a function with loops, needs a function flag that `OtlScanTuplist` 101df620 and `PtInlProcessInstr` 1017e860 set:
+   both belong to profile-guided builds, a hook saw neither run in an ordinary one.)
+- So under /fp:fast only a JUMP shows the relation as it was written. For a value or a conditional move `comiss a,b; setb` with two registers is `!(a >= b)` in both modes, never `a < b`; with two operands read through pointers it is the
+  other way round under /fp:fast (`seta` is the inverted one); with one register and one memory operand the plain relation always works.
+- *Inverse* (`upright` in `rclow.cs`): asks whether the plain relation can give these operands and this test, else the inverse relation is written with the arms exchanged, or `!(..)` for the `if` made of a `cmov`.
+- Probe: 160 functions (4 relations, 4 pairs of operands, 10 surroundings). /fp:fast 126 -> 150 the same bytes, /fp:precise 152 -> 152; the 8 and 10 others fail in the test tool (it lays the code over a place that has callers): read from
+  an image of their own all 161 functions (one was added to make the image) are exact in the precise mode.
+- 237 of 60,000 game functions have a value or a conditional move behind such a compare: 17 texts change, exact 3 (1 before), fewer rows 8, more 0. The whole option in 8,000 functions: 29 texts, exact 6 with, 0 without.
+
+**66.7 Temporaries of the front end (`rdrvec`).** c1xx gives every function type whose result is a plain class a mark (`FixUDTReturnTypes` 100c8da0); `FinishFunctionCallTree` 100d0ac0 then keeps the value of each such call in a temporary
+of its own (`temp_tree` 100b4ce0) and reads it from there. Vectors are such classes, so every vector that an intrinsic or a function returns has one, and a named variable gets its value by a COPY of it. *Inverse*: a vector set straight
+from a call or an intrinsic and read once is nested into its reader. Without it 5 lists are lost.
+
+**66.8 Hoisted intrinsics (`rdrint`).** `RdrFunction` 1014a5a0 puts an intrinsic with a value in front of the statement, its value in a compiler temporary, when `MscHoistIntrinTuple` 1018f3c0 says so: numbers 0x73c to 0x741 never, 0x737 and
+0x738 when their constant is not 0, the others by a table of the target; 0xde and 0xdf are excepted. *Inverse*: such a temporary read once is written inside its reader. No list needs it alone: `RC_NEST` covers the same cases.
+
+**66.9 Struct values (`rdrref`).** `RdrAssign`: 4,096 bytes and more are a `memcpy`. A struct value that is read through an address is first copied into a temporary (0x525), one that is a plain variable is not; then comes the assignment.
+*Inverse*: a copy of a plain variable into such a temporary: the variable was read through a reference (parameter of an expanded function). Without it 6 lists are lost.
+
+**66.10 The value of a switch.** Stream operator 0x3b: always stored into a new compiler temporary, without any question. *Inverse*: that store is written into the `switch (..)` (in `nested`; a second rule for it, `rdrswi`, is taken out).
+
+**66.11 Alignment of a parameter that became a variable.** The variable an expanded function's parameter turns into gets the alignment of the parameter's own symbol (`ActualsToFormals` 10060930): 8 bytes for everything up to 8 bytes, 16 for
+a struct of 12; a local of the source has its own. *Inverse*: a variable with more alignment than its type asks for is declared with it (`aligned`, option `symal`). The second rule for scalars (`rdral`) is taken out: nothing changes.
+Probe: 14 functions, alignment of every variable printed.
+
+Numbers with all of this: round trip from the first list 371 equal lists (368 before), 349 with the same code (349), none lost; from the optimized list 280 / 306 (unchanged). `first 8000 31` 5,657 exact (5,655), `first 8000 4711` 5,598 (5,598);
+one of the two gained functions comes from 66.6, none lost. On lists lifted from the bytes none of these forms changes a first text (8,000 functions with every
+`RCPR_` form off; `putin` and `not` never act there): constants are plain, no choice carries the bit, and no variable is known to be a temporary of the compiler. 66.6 is the part that acts on them.
+
+### Found and not repaired
+- `bindings` in the printer reads the row BEHIND the definition of a parameter variable (the lists of the compiler count from 1). With the right row 12 lists and one code are lost, because more parameters are written as helper functions then,
+  and the test for them counts a store that itself reads the variable as "overwritten before the reading". `ExamineInlinee` 100bb180 and `InstrKills` 100bb710 ask for the time before the reading. Both belong together (`RC_REASON`).
+- A struct parameter of an expanded function comes back with a second copy (0x525 of 0x525) or as a variable that is copied once more (3 of 24 probe functions).
+
+### Not verified in the code
+- `RdrBinaryOp`: the special case that turns an operation 0xba5 into 0xba6 was not followed. Which option puts locals of the source on the unsafe side in `MscUnsafeQuestionArmLeaf` is not known.
+- `RdrFunction` was read only where it hoists; its order of arguments, the post lists of arguments and the hidden address of a struct result rest on the first author's reading, and so do `RdrOpEqs`, `RdrReturn`, `RdrArgument`,
+  `RdrOpField`, `RdrSetUnionAccess` and `RdrBitAssign`.
+- That the scale constant comes first for a constant subscript rests on the printed lists, the routine of the front end that builds the product was not read for it.
+- `RdrFinalCleanup` 100debc0, which runs over the finished list, was not read.
+
+## 67. Assertions of the source are invisible readers and walls (`GoptSingleUseCopyProp` 1010c770, read in text and assembly, 30 probes; 2026-12-24)
+
+The game was built with its assertions turned into assumptions, `__assume(condition)`. They leave no instruction, but they are in the list until the optimizer is done, and other passes see them.
+
+**67.1 What they are in the list.** `RdrGetTuples` 10129be0 makes a tuple of kind 0x14 (the kind of all marks for exceptions, scopes and lifetimes), operation 0x58d, with the condition as a tree at +0x3c; `GoptCanonicalize` 10110030 hangs the
+condition in front of it as ordinary statements and leaves the value as its source. `__assume(1)` stays as `0x58d <- #1`. `__noop` inside does not count as a condition that is known (the code behind the call becomes unreachable, `int 3`).
+`GoptRemoveAssumes` 10155fc0 takes the tuples (0x58d, 0x58e) away; `GlobalOptimize` 1009c270 calls it at its end, behind `GdfRemoveAssertions` and in front of the last `GoptDeadStores`, which removes the condition.
+
+**67.2 The wall.** `GoptSingleUseCopyProp` walks through a block and notes for every variable the pending definitions (list at symbol +0x5c, state at tuple +0x25: 0xa = read once so far, 0xb = refused). At every tuple of kind 0x14 except
+0x58f (exception state) and except 0x577 with bit 0 of +0x3c (scope marks of `ItfRemoveScopes` 100cc6d0), and at operation 0x548, ALL pending definitions of the block are refused, of all variables touched so far, unless the
+definition was already read once and its value is a plain operand (assembly 1010caf9, 1010d0a1 to 1010d12d, 1010d4a6). So:
+- behind `v = expression;` an assertion anywhere further down in the same block keeps v a variable of its own, although it is read once, whether the reader stands in front of the assertion or behind it, and whatever the assertion is about;
+- an assertion in front of the definition does nothing; a value that is itself a variable, constant or place in memory and was read before the assertion still moves.
+This is the usual reason for "a second reader that went later" (28.2, 65.2 form 2): of 74 texts the search had made exact with `v = v ? v : v;`, 47 do not need the line, 24 of the other 27 are exact with `__assume(1);` in its place.
+
+**67.3 What it changes in the machine code** (pairs with and without the wall, `runs/low/main/idx/wall1.cpp`): `T* d = a->data; assert; d[i]` gives `mov rax,[rcx]; movsxd rcx,edx; mov rcx,[rax+rcx*8]`, without it `mov rcx,[rcx];
+movsxd rax,edx; mov rcx,[rcx+rax*8]`; `k = i * 7; assert; p[k]` gives `imul edx,7; movsxd rax,edx` against `movsxd rax,edx; imul rax,56`; `k = x & 8; assert; if (k)` gives `and eax,8; je` against `test`; `k = n + 127; assert; k & 127` keeps
+`add r,127` against `dec r`; `k = a*3+5; f(); assert; g(k)` computes k in front of the call. `k = n - 1; assert; k + 1` and a copy of an element give the same code with and without.
+
+**67.4 A ring index** (59.2, second way): `v = x + C; i = v % N; assert(i < N); &p->a[i]`. The sum needs a variable of its own too: the assertion about i refuses both. i is a variable when `AddrModes` 10062620 looks at `i + C2`, so the
+addition is `lea r,[r+C2]`, base and result the same register, where an expression gives `add`. This is the natural source of the pairs of 59.2; `rcun.masked` marks them, `rcil2c.wrapped` writes
+`T wr(S k) { T i = k % N; __assume(i < N); return i; }`. First texts of 8,000 functions: 3 more exact, 4 closer, none worse.
+
+**67.5 Other passes that ask for the tuple.** `VNF_ShouldParseStatement` 1015f6d0: no vectorization of a loop with an assertion in it. `GdfInsertAssertion` 100bf0f0 and `GdfInsertAssertions` 100c0280 take the condition as a fact.
+`ExamineInlinee` 100bb180 looks at the parameters inside the condition of an inline function. `CgExamineFunc` 10136640 (size of a function for the expansion) names it. Read only at the place where they ask for 0x58d.
+
+**67.6 In the reader.** `rcread.WALL`, `wall`, `walls`: `__assume(1);` at the end of a straight stretch, of every stretch, behind one definition (`keep`) or behind a named part of an expression (`keepart`). As a blind rule for first texts it is
+wrong (8,000 functions: 16 won, 81 lost), so it is an alternative of the search. No rule yet that tells from the bytes in which block an assertion stood.
+
+## 68. The stack frame: alignment, home cells, values that go through memory (checked against the code 2026-12-24)
+
+Adds to sections 9 (`StackPack`), 11, 29.1, 49 and 54. "Right / corrected" says what the check of the rule against the routine gave. Numbers: 8,000 random functions, seed 31, first text; "changed" = texts that differ
+with the rule switched off, "exact" with / without the rule, "rows" = functions with fewer / more differing rows with the rule.
+
+**68.1 Which alignment a frame object has.**
+The frame offset is a multiple of the alignment in the symbol (+0x30 = log2 + 1). Who sets it:
+
+| Maker of the object | Alignment |
+|---|---|
+| `getsym` 10123ee0, for every automatic the first list hands over with a name (the front end's own `$S1`, a reference bound to a temporary, too), unless the source wrote an alignment | `MdmSizeBasedAlignment` 10197f60: 64 bytes and more 16, 8 to 63 bytes 8, 2 to 7 bytes 4, never below the type's own |
+| the same, alignment written in the source (`__declspec(align)` on the object, the struct or a member; `__m128` member) | as written, also when it is smaller than the table |
+| `do_allotemp` 10116630, asked by `RdrGetTuples` 10129be0: nameless objects of the front end (`f(V3(a, b, c))`, a class returned by value) | the type's own, no table: a struct of three floats 4 |
+| `newnametabwithname` 10122d40: objects of the back end, among them the place for a plain struct a call returns | the size, at most 8; a caller may hand in another one |
+| `MdmTransformArgs` 100dfda0, for each call: an argument of a struct type with more than 8 bytes, or a size that is no power of two | a temporary of the back end with at least 16, marked "written"; the argument becomes its address |
+| `ActualsToFormals` 10060930: parameter of an expanded function | that of the parameter's slot: 8 also for a number of 1 to 4 bytes |
+| `LoIsXmmMbMove` 100464e0: 16 bytes copied from one whole own object to another while optimizing | both are raised to 16, unless one carries another written alignment |
+
+Probes: al1 to al7 (records of the symbols at `GlobalOptimize`, and of the makers).
+
+**Inverse 1** (option `altab`, `rcframe.fit`; right, as an order): cutting the local area into objects, a layout in which an object has less than the size table gives comes behind those without one, because only the third,
+fourth and "written" makers give less. No proof: the other layouts stay as alternatives. Any weight from 2 to 4 gives the same first texts. Changed 316, exact 100 / 98, rows 21 / 3.
+**Inverse 2** (`decal` and, **new**, `decup`, in `Lift.partition`): when a chosen layout has an object off its table alignment, the declaration says so with `__declspec(align(n))`: smaller always, larger only where a hole in front of the
+object proves it. Changed 7 (seed 31) and 13 (seed 4711), rows 2 / 0 and 5 / 1. In the layouts chosen first no object has less than the table (0 of 8,000).
+**What the size of an object can be.** The size of a type is a multiple of its alignment, and a member of 8 bytes gives the type 8. Two conditions of `rcframe.fit` follow, both **new**:
+- (`mult8`) an object with a cell of 8 bytes has a size that is a multiple of 8. The fit had laid out sizes like 28 that the printed type cannot have (its `sizeof` is 32), so the order it had checked was not the one that was compiled. Changed 18
+  and 15, exact 2 / 2 and 4 / 2, rows 4 / 1 in both; the largest step from 59 to 17 rows.
+- (`almore`) an object with more alignment than the table gives, whose size is no multiple of it, is no declared variable. Left are the parameter of an expanded function (1 to 4 bytes in a slot of 8) and the temporary of `MdmTransformArgs`, which
+  the function itself never reads. Otherwise the hole means that the object in front is larger than what is touched of it. Changed 3 and 2, rows 2 / 0 and 0 / 0. Probe ap2.
+
+**68.2 Whose home cell a local may take.**
+`ColorStackElements` 100e1b40 offers the homes of the parameters to every object in list order (section 9): size ascending, inside a size by references. The first home that fits wins. Conditions:
+
+| Question | Routine | Branch | In the bytes |
+|---|---|---|---|
+| does the home take anything at all? | `MdmFlagUnsafeForStackPackParams` 10072750, behind Inline, before anything folds | the parameter must be a plain source operand of some instruction in a block that dominates the last one; tuples 0x50d / 0x524 (argument) do not count | an object in the home of p: p is read on every way |
+| what is a plain source? | `Tuple::AppendSrc` 100bebc0, `Tuple::AppendDst` 100bfc70, `AppendSrcMemRefRegs` 10141aa0 | base and index register of EVERY memory operand, read or written, stand in the tuple's own source chain | `x = *p`, `*p = 3`, `if (*p)`, `p->m`, a copy, a compare, a return, a switch, a widening count; `f(p)`, `f(*p)`, a narrowing or sign conversion inside an argument, a small struct handed on do not |
+| dominates the last block? | flow graph of that moment | an early `return` whose condition folds later still counts as a way out; the body of `do .. while` is on every way, that of `for` / `while` not; a call that never returns has a way to the end, an endless loop has none | a local in the first cell BEHIND the homes although a plainly read parameter's home is empty: a way out was folded away (section 49, `fold0`) |
+| does the object fit? | `ColorStackElements` | size at most the parameter's size rounded up to 4; offset fits the alignment; lives do not overlap | an object in the home of a parameter of 4 bytes or less has at most 4 bytes |
+| may the object share? | `DetectCantPack` 10185320, behind Inline, before the flow graph | the ADDRESS of the object is an operand of a compare: it shares with nobody | an object in a home was never compared as `&obj` in the text |
+| fewer than 4 parameters | `MdmAddDummyParams` 1008fb20 | made-up parameters fill up to 4; their homes are always open; none for a variadic function | objects in the cells behind the last parameter |
+
+Order of the homes: they stand in the same list as the objects, so by the parameter's size, then by its own count of cell references, then by who reached the count first. A parameter that stays in a register has count 1; only
+one that lives in its cell has more, and that cell is taken anyway. For free homes (size, position) is therefore the whole order.
+
+**Inverse** (`src/rc/rclow.d.cs`):
+- `rdplain`, **corrected**: `reads` now counts every access through the parameter; the first version left out `*(T*)p` at offset 0 because its probe read it inside an argument. About 130 probed forms agree. Against the first version: 107
+  texts change, exact 52 / 52, no function with more or fewer rows. Against "no access counts": 442 changed, exact 203 / 203, rows 3 / 1.
+- `homew`, right: an object known by its address only, in the home of a parameter of at most 4 bytes, has 4 bytes. Changed 24, exact 14 / 0, rows 24 / 0.
+- `hsize`, right: of two objects in homes the one in the earlier home is smaller, or as large with at least as many references; what lies in a wide home while a narrow one in front of it is free has more than 4 bytes.
+  Changed 16, exact 3 / 0, rows 16 / 0. Probe h1: a local does pass a free home when a parameter with more cell references offers its own first.
+- `homelocal` (`src/rc/rcvar.cs`), **corrected**: a fifth or later parameter whose cell is loaded into a register and filled again with that value: from the store on the cell holds a local set from the parameter. The first version took cells
+  of 8 bytes only and did not ask whether the home is open. Now: widths of 1, 2, 4 and 8 bytes, integer and float; the load, the only reading of the parameter, stands on every way; no open and empty home of a smaller parameter comes first (the
+  home of a 1-byte parameter takes 4 bytes: hl1 y5); the address of the local may be taken in front of the store, which the scheduler moves, and then the store is written in front of it, because an object whose address is out is alive
+  and cannot share the cell of a parameter that is still to be read (hl1 z1 lies in the home of the parameter, z2 does not). Where one of these fails only a volatile parameter gives the code: 0 of 16,000 functions, no inverse.
+  Probe hl1, 29 functions: 25 exact; of the first 19 of them 18 exact, 10 with the first version, 5 without the rule. Game code: it acts in 8 of 16,000 functions, 7 exact as before,
+  the eighth has 7 rows with and without it.
+- `cmpa`, right: `p != &obj` with obj in a home: the address went through a variable, the reference parameter of an expanded `operator=`. Direct forms (pointer, integer cast, member address, order compare, value, inside a choice, either
+  side) all keep the object out of the homes; through a variable, a reference, an expanded member or `p - &v` they do not (c1). Changed 3, exact 2 / 0.
+- No inverse yet: all plain reads of a parameter stand in an arm of a condition that folds later, not only behind an early way out. The home is closed then as well. 57 of 8,000 functions pass over an open home (9 exact); giving the
+  parameter a copy under `if (inline_true())` removed the frame rows of the four tried, none became exact.
+
+**68.3 A value in a cell although registers are free.**
+`NColProcessCandidateRegion` 10068680: a register candidate gets a register for every part of its life in which one is free; otherwise uses are folded, a better cover is tried, and `NColMakePhysregAvail` makes one free for one
+instruction. It stays in its cell only where all that fails. What is a candidate is decided before, per operand, by `GrgIdentifyCandidates` 100de7e0: a named place whose address is not taken, not the target of a call, of a type
+that fits a register (`TyMdCanEnReg` 100e0170: 1, 2, 4, 8 bytes, structs of these sizes too, 16 bytes of xmm).
+
+Consequences: (1) a cell that is written and read in one width and one register class, while a register a call leaves alone is never named in the function, is no spill: it belongs to an object whose address is taken, or to a
+volatile one. (2) Operands on the same bytes with another width, offset or register class are different candidates and meet in memory although registers are free: a union, a struct written whole and read by member, the bits
+of a float read as an integer.
+
+**Inverse** (`nospill`, `rcframe.cells` / `fit`), **corrected**: a layout that leaves such a cell alone as a variable costs more; the first version did not ask for one width and one class. Changed 52, exact 27 / 0, rows 52 / 0, the
+same for both versions. Probes n1, n2.
+(2) for the two register classes is inverted by the axis `pun` of section 63. Counted here with another tool: 18 of 8,000 functions (2 exact); two widths on one cell: 85 (16 exact), no inverse.
+
+**68.4 Struct copies of 16 bytes through memory.**
+`LoIsXmmMbMove` 100464e0, for exactly 16 bytes: both sides known to be aligned to 16 (an own object must carry "written"; a memory operand its +0x3c) = one aligned move; one side a vector temporary = one move, unaligned if the other side
+is; else in size mode one unaligned move, in speed mode the block copy. There `CgiGcpuMemcpyBlkMovAlignedXMMUnrollWorthIt` 10153860 asks for the LARGER alignment of the two sides: 16 or more, and at least 1 and fewer than 10 pieces
+(speed) or 4 (size) = pieces of 16 bytes, `movaps` on the aligned side, `movups` on the other. Otherwise pieces of the smaller alignment, at most 8, which end up in registers when the object's address is not taken.
+
+**Inverse** (`x16`, right): 16 bytes of an own cell at a multiple of 16, only moved as a whole from and to memory, while a call-saved xmm register is free: a struct aligned to 16. It was handed by value to an expanded function
+or declared so; the code is the same. Changed 5, exact 4 / 0. Probes cp16 to cp19.
+
+**68.5 Constants stored next to each other.**
+`RdrConstantVectorInitToIntrin` 1004f200 with `RdrConstantVectorInitHelper` 101a6760, asked by `dop2_PreLowerGlobalOpts` 1004ef00 for every assignment behind the global optimizer. Joined to one 16-byte store when all hold: the source is a
+constant; the target is a named place whose object is aligned to 16 or more; the offset is a multiple of 16; the type is a SIGNED integer of 1, 2, 4, 8 bytes (pointers count as such) or a float; the next instructions assign
+constants of the same type to the same object, each right behind the last one, until 16 bytes are full. A call of memset with 0 for the rest counts as the rest (`RdrRevertZeroInit` 101a6810). Any other tuple between ends the run.
+
+**Inverse** (`vecu`, right, one of three): constants kept apart although they fill 16 bytes of such an object were unsigned, or lay in an object of less alignment, or had another tuple between them that is gone now. Written as
+unsigned for integers, as less alignment for floats. Changed 10, exact 2 / 0, rows 6 / 2; all ten are integers, the float form was not met. Probe vi1.
+
+**68.6 A load through a parameter behind the store of that parameter.**
+From section 32.4 (`ComputeReachesAndAliases` 101ca080): a parameter reaches no own object, a pointer loaded from memory reaches every own object whose address leaves the function anywhere. So after `t.a = p`, with `&t` handed on, a load
+`*(p + 16)` may move in front of the stores into t, `*(t.a + 16)` may not, although both use the register of p.
+
+**Inverse** (`mread`, right as an equivalent): a load through p that stands behind the store of p into such an object, with no store between that p may reach, is written through the member. No proof, the scheduler may leave a load
+there for its own reasons; but the member only adds the order the bytes show. Changed 15, exact 10 / 0 (eight of them one template), rows 12 / 1. Probe mr1.
+
+**68.7 Several objects in one place of the frame.**
+How the end of a scope takes an object out of the alias sets (open in section 52, `LoCheckCallRetToJmp`, probes i6 to i9): `ComputeReachesAndAliases` 101ca080 walks the list with a stack of sets. At the begin of a scope (0x598) the variables of the scope whose
+address was taken join the set of the scope around it, and the new set goes on the stack; at the end (0x599) it is taken off, if the scope had such a variable. A call (`ItfBuildCallInterf`) and an access through a pointer
+nothing is known about (`IndirPas`) get the set on top. So no call behind a scope reads or writes the objects of that scope.
+
+| Step | Routine | What it does |
+|---|---|---|
+| life of an object | `ComputeLocalLiveness` 100d4540 | from the first definition on some way to the last use; an operand through memory uses every object of its set; a write of the whole object ends the life in front of it |
+| who may share | `ComputeLiveOnDef` 100d3980, `colorElemental` 10052ec0 | two objects are in each other's way when one is written while the other lives; an object looks through the cells from the one made last to the first and takes one that none in its way has and that is at least half its size, else a new one |
+| place in the list | `AddStackElement` 10091770, `FindStackElementInTuple` 10091610 | size, then the references of EACH object; a tuple 0x577 ("dead here") does not count |
+
+The temporaries of an expanded function are declared in a scope for every call, so three calls give three objects in one place, and the place is that of the one with the most references. One variable set three times has all references itself.
+
+**Inverse** (`src/rc/rclow.lives.cs`; option `shared` for the count, `apart` for the text), **new**. The accesses to a range of bytes are cut into lives: a new one begins at a run of stores (two or more, or one of 16 bytes) that reaches the middle of the
+range, behind a read or a use of the address, when everything read later was written by the run. `rcframe.fit` may take the references of the life with the most instead of the sum, at a small price; only when the chosen order needs that
+is every life written as an object in a block of its own.
+- Probe ap1: temporaries of an inline function, blocks written out, one variable set three times, the same in a loop: 5 of 5 exact, each with its own form; one form for all gives 102 or 103 differing rows.
+- Game code: 63 of 8,000 functions have an object that is written anew in this sense. The order asks for the split in 1 (seed 31) and 2 (seed 4711), with the same rows as one object of twice the size, which the fit takes otherwise: the split
+  gives the truer source, not more exact functions. The split everywhere: exact 8 instead of 12 (seed 31) and 10 instead of 12 (seed 4711), more rows in 32 and 21 functions, fewer in 6 and 7 (42 to 6, 82 to 33, 84 to 50). So one variable set
+  again is the more frequent source, the other form is a choice of the search (axis `apart`).
+
+**Not verified in the code.**
+- The argument of one shift in `ActualsToFormals` and one in `CgiGetBlockIntrinArgAlign` 101536c0 (lost by the decompiler).
+- Which routine splits a 16-byte struct whose address is not taken into registers.
+- The setters of "shares with nobody" that belong to exceptions, buffer checks and profile runs were found by search and not read.
+- The part of `ComputeReachesAndAliases` behind the points-to sets.
+
+## 69. Questions, switches, known values and exits (checked against the code 2026-12-24)
+
+Adds to sections 19, 20, 26, 32.1, 38, 44, 46, 48 and 51. Numbers as in the section on the stack frame: 8,000 random functions, seed 31, first text; "changed" = texts that differ with the rule switched off, "exact" with / without the rule,
+"rows" = functions with fewer / more differing rows with the rule. "Round trip" = 417 functions with a known first list, printed from that list and compiled again (first list) or from the list behind the optimizer (optimized list).
+
+**69.1 Which machine form a question gets.**
+`QuestionLower` 10046840 moves the compare next to the question and asks three patterns for a price: `QuesTrySBBPattern` 10045180, `QuesTrySetCCPattern` 10045940, `QuesTryCMovPattern` 100468b0, in this order. The cheapest is written, at
+equal price the one asked first. Prices when compiling for speed (tables at 10006114 to 1000614a, first byte of each pair), arms as (true, false), B any constant:
+
+| Pattern | Price | When |
+|---|---|---|
+| cmov | 2, and 2 more for each arm that is a constant | always possible |
+| sbb behind a borrow | 4 | (-1, 0); (1, 0) and (0, 1), but setcc costs 2 there |
+| | 5 | (0, -1), (B-1, B), (A, 0) |
+| | 7 | (B+1, B), (0, B) |
+| | 8 | any other two constants |
+| | 2 more | equality with a number other than 0 (a `sub` stands in front of the `neg`); an order compare that needs a load |
+| setcc | 6 | the arms differ by 1 |
+| | 8 | they differ by 2, 4 or 8 |
+| | 10 | one arm is 0 |
+| | 12 | any other two constants |
+
+With two constants the cmov costs 6. So the sbb wins for (-1, 0), (0, -1), (B-1, B) and (A, 0), and only behind a borrow (`x != 0`, an unsigned order compare; behind an equality the borrow says "not equal"); the setcc wins for
+(1, 0), (0, 1) and every other pair that differs by 1; all other pairs are a cmov between two registers. The setcc forms for 2, 4, 8, for one 0 and the general one are never written at speed. Probe st1, 31 pairs in 4 surroundings: the
+form in the bytes is the one the prices give, 124 of 124. With one variable arm it is always the cmov. Everything dearer behind an `sbb r,r` was an operation of the source: `sbb; and variable`, `sbb; not; ..`, `sbb; and; add`.
+
+**Inverse** (`sbbq`, `carried` in `src/rc/rclow.b.cs`), **corrected**: the first version took every constant pair, now only the forms that win. Probe sb1, 44 functions: 36 exact, 29 with the first version, 34 without the rule.
+Changed 15, exact 2 / 2, rows 2 / 0. First texts of st1: 121 of 124 exact, the other three (-2, -1) behind setcc (`add r, -2`, never met in game code).
+
+**The arms of the cmov.** The false arm goes into the target, the true arm is moved over it. Only when the true arm is the address of a symbol (leaf kind 3) are they exchanged and the condition inverted. A `?:` of the source stands in
+the first list, and `AddrModes` 10062620 has by then given the first global address of every row that is no plain move and no argument a register of its own: only the address of a FRAME object is still a leaf there. A question
+made of an `if` (`MscBuildQuestion` 1004e330) comes behind `AddrModes`: any address is a leaf. The address of a function never counts.
+
+**Inverse** (`qaddr`, `swapped` in `rclow.cs`), **corrected**: two addresses: for an `if` the one in the target is the true arm; for a `?:` only when it is one of the frame. Changed 19, exact 6 / 0, rows 18 / 0. Probe qa1.
+
+**One byte.** A question of 1 byte uses 4-byte registers, a constant arm by a plain move, the other by `movzx`. **Inverse** (`cmov2`, right): such a cmov whose low byte alone is read is a one-byte `?:`. Changed 2, exact 1 / 0.
+Probe cb3: 0 rows with the rule, 10 without.
+
+**A parameter that only a cmov reads.** The false arm of `return a < b ? x : y` is y's own register: `cmovl r9d, r8d; mov eax, r9d`. The register is read, because it keeps its value when the condition does not hold. The same
+finding as 65.9, made independently here. The table of register accesses calls the target of a cmov "written" only, the one wrong entry among the 44 instructions tried. Probe st2, 64 forms: all exact, 32 before.
+
+**69.2 Tests that are led past.**
+`GoptConstantFoldCompareBlk` 101119f0, asked for every block by `GoptOptimizeBlock` 1005a0d0 (not in a huge function): a way into a block with a test is led to the outcome when the outcome is known on it, by a constant in the tested variable or
+by the same compare with the same or the inverse condition in front. Conditions: the first instruction of the block is the load of the tested variable or the compare itself; the block lies further on; no other loop is entered; nothing
+is volatile; the reader of the compare is no question.
+
+So `r = C; if (a) r = s; if (r)` never leaves `cmov r,s; test r,r; jcc` in the bytes: the way with C would have been led past. `r = a ? s : C` does, a question is one row and no way.
+
+**Inverse** (`csel`, `nested`), right as a choice: cmov whose old value is a constant, then a test of the same register = `?:`. It is a proof only when no statement stands between; with one both sources give the same bytes (cs1). Changed
+40, exact 14 / 0, rows 37 / 3. (`qknow`, `asked`), right: the same when the old value is no constant but known on one way in. Only an `if` whose `r = d` stands elsewhere is excluded; `r = d;` directly in front of the `if` gives the
+same bytes (qk1). Changed 7, exact 3 / 0.
+
+**69.3 Joined tails.**
+`FgCrossJumpRemove` 100b58e0 joins equal ends of two ways and may exchange which arm a jump leads to. The last assignments must have the same register and a compatible type (`Tuple::AreSameFinalLeaf` 100b55e0), so `mov r32, C` joins with
+`mov r64, s`. `xor r,r` never does, its operands read the register.
+**Inverse** (`crossw`, `zeroed`), right, the `xor` taken out of the condition: with a constant side the statement form would be a cmov (`MscQuestionCanBuild` 1004e420, `QuesNoJumpsNeeded` 10045050), so the exchanged form is certain; with a
+value widened from 4 bytes both sources give the same bytes. Changed 29, exact 2 / 1, rows 6 / 1. Probes cw1 to cw4.
+
+**69.4 Switch.**
+| Question | Routine | Branch | In the bytes |
+|---|---|---|---|
+| which cases disappear | `SwTidyCases` 10165660 | the case label IS the default label, or the case begins with a jump to the default or to where the default jumps; `__assume(0)` as body | `case 3: default:`, `case 3: break;` without default, `case 9: break; default: break;`: gone. `case 3: goto D; default: D:` and `case 3: ; default:`: kept, the labels are two |
+| a default at all? | `SwNoDefault` 10165830 | the default begins with an assume of the constant 0 | no bounds test, every case kept |
+| table | `SwJumpTable` 101662b0 | smallest value not 0: value minus smallest in the variable itself; then `>` last unsigned to the default | the subtraction stands alone although the source has none |
+| order | `SwMakeCaseList` 10048120 | ascending by value | the order of the source shows only in the bodies |
+| dispatch | `LoSwitch` 10155030 | the address of the image goes into a register of its own for every jump through a table | the register holds it on until a call behind the switch |
+
+**Inverse** (`swbody`, `src/rc/rcil2c.sw.cs`), right: labels stand in the bodies; a case at the place of the default is written as `case v: goto L;`, which keeps its entry; no bounds test gives `default: __assume(0);`. Changed 56, exact 11 / 10,
+rows 11 / 2. Round trip 349 / 348 and 306 / 304. (`swval`), right: for lists of the compiler the value, the subtraction and the test are written as one `switch (value)`. 0 of 8,000 first texts; round trip 349 / 349 (2 functions more with
+the same statements). Probe sw1.
+(`swbase`, `imagebase` in `rclow.b.cs`), **new**: that register was taken for an argument of the next call whose parameters are unknown, because nothing else seems to read it (its readers went into the `switch`). A register that holds the
+address of the image on one way to a call is no argument. Changed 3, exact 1 / 0, rows 3 / 0. Probe sw2: 8 of 8 exact, 5 before.
+
+**69.5 Constants a register is known to hold.**
+`MscClean` 1013fa90 with `MdmGetLoadedImmed` 101410b0 and `MdmRemoveOrModifyDef` 101414d0, behind the last flow changes: a register holds C behind `mov r,C`, `xor r,r`, `or r,-1`, and on the way that falls through a `jne` directly behind
+`cmp r,C`, `test r,r` or an add, sub, and, or, xor, inc, dec with result r (not neg, shifts, products). A later load of C goes when it is not wider than what was compared. A label empties the memory.
+
+So `if (h()) {..} else return 0;` ends in `jne L; epilogue` with no `xor eax,eax`. A function without a value never has that jump: its exits are joined, and `je exit` goes to the common one.
+
+**Inverse** (`exj`, `knownhere` in `rclow.d.cs`), right, **one condition added**: an epilogue behind such a `jne` returns the constant; not when another way leads to it. Changed 7, exact 6 / 0, rows 7 / 0. Probe ex1: 14 forms without a value all
+`je`, 14 with a value all `jne`; ex2: exits that several ways reach keep `xor eax,eax`, 10 of 10 exact.
+
+**69.6 A relation that goes through a register before it is tested.**
+`b = x < y; .. if (b)` is one jump when b has exactly one definition and one use (`GoptSingleUseCopyProp` 1010c770: at a block with more than one way in every other candidate is given up; symbols whose address was taken are left out).
+`setcc r; test r,r; jcc` therefore says: a second reader or definition that is gone now (`twice`), or a variable whose address was taken (`aref`). With a `lock` instruction or a volatile access behind they differ: `ComputeReachesAndAliases`
+101ca080 lets a volatile access read and write every symbol whose address was taken, so `RewriteAsGlobregs` 100e1f70 keeps a store into its cell. No game function has that store (0 of 27 places).
+
+**Inverse** (`aref`, `aliased` in `rcclean.cs`), **corrected**: not when a locked instruction can follow; `twice` (`retested` in `rclow.c.cs`) takes over, now also for a relation widened to 4 bytes. Against the first version: changed 19, exact 2 / 0,
+rows 15 / 4. Elsewhere both give the same bytes: a choice of the search. Probes tw1 to tw3.
+
+**69.7 A last call with stack arguments that became a jump.**
+`LoCheckCallRetToJmp` 1016cfe0, asked by `LoFinalTryCallRetToJmp` 1016cba0 for a call right in front of the epilogue, has a branch for calls that hand over more than 32 bytes:
+- the own parameter area must be at least as large as the arguments, otherwise no jump;
+- for every stack argument: the callee is known not to use it (`MscParamIsDead` 1016d9d0), or a move into its place stands between the call and the call or branch in front of it; otherwise no jump;
+- the own parameter of the same number must not be read between that move and the call, otherwise no jump (tj1, b11x and e7: two parameters handed on crosswise stay a call).
+
+Then `LoFinalTryCallRetToJmp` makes the cell of that own parameter the target of the move. A move that only puts the own parameter back in the same width (`ArgumentIsSameSlotParameter` 1016dad0) is taken out; a parameter of 1 or 2 bytes goes
+through `movzx`, its width differs, and it stays: `movzx eax, byte [rsp+28h]; mov [rsp+28h], al; jmp`. The frame keeps the room for the outgoing arguments, because it was a call when the frame was laid out.
+
+**Inverse** (`outj`, `jumped` in `src/rc/rclow.cs`), **new**: a store in the block of the jump into a cell of the fifth or a later own parameter that nothing reads any more is the argument of that number; the cells below it without a store hold
+own parameters handed on; the first four are handed on as they are; the function has at least as many parameters itself. Not when the address of the cell is taken. Before, such a store was read as a volatile local or dropped.
+Probe tj1, 20 functions: 19 exact, 5 without the rule. Census: 23 of 16,000 functions have such a store, none of them was exact;
+with the rule 19 are. Seed 31: 13 more exact, none lost, rows 14 / 2; seed 4711: 6 more exact, none lost, 7 / 0. The two with more rows (28 to 36, 40 to 42) hand over the right arguments now, their registers differ for another reason, not looked at.
+A call whose stack arguments are all own parameters in their own places leaves only `jmp`: the text without them gives the same code, so they are not written.
+
+**69.8 Rules of the printer for lists of the compiler.**
+- `symal`, **corrected**: a 16-byte copy is one aligned move only when both sides are known to be aligned (`LoIsXmmMbMove` 100464e0). A local gets `__declspec(align)` only when the record says that the alignment was written; the one of the size
+  table comes back by itself, and written out it would keep the compiler from raising two whole objects to 16. Probe al8, 14 functions: 12 with the same code, 5 without the rule. Round trip 349 / 347 and 306 / 306.
+- `vecnest`, right, no effect on the bytes: a vector result with one definition and one reader is written into its reader. Round trips and 15 probes equal with and without.
+- `form` is no rule but an axis of the search: loops as they were, test at the bottom only, every jump a goto.
+- `early`, `elabs`: tests written as `if (R) jump` to one place behind. Right as a form. The sign is the order of the two arcs: `FgJumpInvert` 10048620 turns the test over the jump, and `FgChangeSink` 100b7280 puts the changed arc at the head
+  of the list. `goto`, `break` out of `do .. while (0)` and `return` of a function put in line give one and the same list (el1), so writing it as an inline function is a choice of the printer and proves none in the source. It is not the inverse
+  of `CleanupInlinee` 100a38c0: the exit jump 0x54e that routine turns round is made by `RdrFunction` 1014a5a0 behind a call that never comes back, and its inverse is the declaration `noreturn`. Round trip with / without: `early` same code
+  350 / 350 and 306 / 306, same flow graph 327 / 315; `elabs` 350 / 350 and 306 / 306, same statements 280 / 281.
+- **New**: when the part written as an inline function calls the function itself, the function is declared in front of it. Round trip 349 to 350, the text did not compile before.
+
+**No inverse.**
+- A constant loaded although the register is known to hold it: the value is wider than what was compared (`xor eax,eax` behind `test eax,eax`: 8 bytes). 11 places in 8,000 functions, 3 at exits.
+- A `?:` between two frame objects: which address the compiler counted first decides the layout. 4 of 8,000.
+- A question of 8 bytes whose `and` is written with 4 bytes is read as 4 bytes.
+- Early `return value;` of a function put in line: the arcs stand in another order than in the nested form the printer writes.
+- A struct whose alignment was written below its own (`symal`, probe al8 q2).
+
+**Not verified in the code.**
+- `SwSplitList`, `SwJumpTableSplit`: how the split is chosen from the runs. No reader rule for the binary search.
+- The order in which `GoptOptimizeBlock` reaches a block a second time after a way was led past.
+- `SwUseIgnore` 101e65f0 (whether the "no default" mode is given up): the table it jumps through is not read. What comes out is the switch of a source without the assume (sw2), so nothing has to be undone.
+- Where the return of a function put in line becomes a jump (`SubstituteReturnExpr` 10191ac0): not read for this; only the lists were compared.
+
+## 70. Loops: the count, the index and the stepped addresses (read and checked 2026-12-24)
+
+Supplements 28 and 63, 64. Order of the passes: `GlobalOptimize` 1009c270 runs `Vectorize`, then `LurUnroll` 100866b0, whose first step (`LurClassifyNests`) widens indexes (`LurHoistConverts` 10049d40) in every loop, then
+`LoptOptimizeLoop` 1015d8c0: induction variables, count, combining, strength reduction, clean-up, test replacement, address modes, counted loop. The inverse stands in `rcloop.b.cs` (`natural`); each part has a switch `lp_<name>`.
+
+**70.1 When a loop has a count (`noteq`, `turn`, `pair`, `bystep`).** `LoptCalcLoopLength` 10162900, asked by `LoptFinishLoopCount` 10159870:
+- relation `<` or `<=` with a step above 0, `>` or `>=` with a step below 0; `<=` not against the largest value of the type, `>=` not against the smallest;
+- `!=` when the step is 1 or -1, whatever start and limit are; with another step only when start, limit and step are constants;
+- `==` never;
+- a step below 0 exchanges start and limit before the difference is taken;
+- when the guard in front of the loop is not marked as the loop's own copied test: only a constant count is returned.
+
+  `LoptOverflowIV` 1015b100 is asked in the same place, but its answer decides only whether the index may be widened and whether the test may be replaced. It does not refuse a count. The sentence "`!=` has no count when start and limit are
+  not known" was wrong.
+  `LoptCountCalculator` 1008b4c0 builds the count: end - start, -1 for a strict relation, + step when the compare stands in front of the step or both ends are constants, then without a sign divided by the step, + 1.
+  *Left in the bytes*: the count in a register, the relation only in the guard. From 0, `!=` and an unsigned `<` leave the same guard: `<` is written. A count made of two sign extensions is a 4-byte index with a sign.
+  The exchange hides the direction: an address that starts at the limit and runs down shows it (`turn`).
+  *Probes*: `i != n` counts down for 4-byte, 8-byte and global limits; `i != n; i += 2` does not; without a guard the index stays.
+
+**70.2 Which counter is the source's own index (`self`).** `LoptCountedLoop` 10157900 makes a new counter from the count when the index is read by its step and its test alone. It leaves a loop alone that already runs down to 0
+in steps of 1. Its counter (`LoptMakeLoopCountTemp` 10157b50) starts in the landing pad and has 8 bytes without a sign (`LoptInit` 1015bbf0).
+*Inverse*: a counter that ends with `dec; jne` and is read in the loop, or starts further away, is the index of the source, which ran down to 0. These two were reasons to give up before. One exception stays: an 8-byte counter that
+starts at the zero extension of 4 bytes is always the pass's own (70.3).
+
+**70.3 Which index is widened (`alone`, `above`).** `LurHoistConverts` makes an 8-byte twin of a 4-byte index:
+- the loop needs a linear test (`LurLinearTestWithAnalysis` 10088d90): `<` `<=` with a step above 0, `>` `>=` with one below. `!=` counts only while a flag is set that nobody but the vectorizer sets. So an unsigned index with `!=` is
+  never widened (recorded: the routine answers 0 for `!=`, 1 for `<`). The rows of `LurIVMayOverflow` 1004a470 for `!=` are right but never reached from here;
+- the walk starts at loads, stores and the test at the end of the loop (`LurHoistAddr` 1004a010). An address that is only handed on does not start it. A conversion with a sign is always taken; one without a sign only below a
+  multiplication, or an addition with a constant or an address;
+- the compare is widened too when one of its sides has no other uses than phi, addition, subtraction and compare (`LurIsWideningComparison` 1004a240). `i * 12`, a stored `i` or `i` as an argument keep it in 4 bytes.
+
+  *Left in the bytes*: a count with a sign extension when index and compare were widened, else with a zero extension.
+  *Inverse*: a zero-extended count over a signed index says that no address of a load or store came from the index, unless the index has one of the other uses just named; then the bytes leave it open. The loop is turned back in both cases;
+  its addresses stay pointers of the source (`alone`). An address that is handed on gives the
+  same bytes from an index as from a pointer that steps by itself (four pairs of probes): both are candidates, the pointer is written. Two things contradict this reading, and the loop is refused as before: a start that is computed behind the guard,
+  because the source's own would stand in front of it, and a difference to such a start in the landing pad, because `LoptCombineInductionVariables` 1015f1c0 makes it when one address takes the place of another.
+  An unsigned index that runs down to 0 beside a stepped address had `>`: `!=` has no linear test, and both end as `dec; jne` (`above`).
+
+**70.4 Which stepped address comes from the index (`neg`, `atop`, `atom`, `same`, `indmem`).**
+- `LoptInit` turns `-x` into `x * -1` and `constant - x` into `x * -1 + constant`, so `p[n - 1 - i]` is a stepped address with a negative factor. An address that runs against the index may as well be the source's own pointer. Only a start
+  that holds the limit, scaled, says that it is the index (`neg`). Five spellings of `p[n - 1 - i]` give the same bytes.
+- `LoptInsertIVUpdates` 1015e410 steps the address where the index is stepped. A step in front of the reads was therefore written in the source, unless the index itself is stepped at the top of the body, as in `while (n--) p[n]`. That is
+  read only when the start holds the index's own start and the relation is strict, not `>=` or `<=` (`atop`). Without these two conditions the destructor loops of arrays were taken for it: 5 exact functions lost.
+- a 4-byte sum that was extended as a whole is one term, in the start of the address and in that of the index (`atom`).
+- `LoptBuildAddressModes` 10161000 puts pointer + constant back into its uses when the pointer is read in the loop anyway, and base + index * 1, 2, 4, 8 + constant when the 8-byte index is. So a pointer + constant that stands beside its
+  own pointer is no product of the pass (`same`: refused), and an address read by loads and stores alone beside an 8-byte index is a variable of the source (`indmem`, in `rcvar.indvar`, which had joined the two).
+- the start of an index address is written (base + constant) + n * S; a pointer of the source with a constant added in the landing pad is n * S + constant + base. The order shows from a scale of 16 on; for 1, 2, 4 and 8 the bytes are equal.
+
+**70.5 Between guard and loop.** Values between the guard and the loop would have been computed in front of the guard if the source had them there. At the very start of a function that is no evidence: `MdmEarlyExits` 10252c60 moves the
+first test in front of all of it (inverse: option `front`). An own rule for the loop on top of `front` changed 0 of 8,000 functions and was taken out.
+
+**70.6 No sign of the source.** `EncSetOffsets` 1011bd10 pads a loop label to 16 bytes when `AlignmentWins` 101965f0 says so: from the 9th byte of a 16-byte block on always, before that not when all instructions of the first 16 bytes, or
+more than 4 of them, fit into the block. This follows from the sizes of the instructions, not from `do`, `while` or `for`.
+
+**70.7 Numbers.** First text, compared with the program before these changes: 8,000 functions of seed 31: 5,711 exact before, 5,714 after; 3 gained, 0 lost, 9 with fewer rows, 3 with more. 8,000 functions of seed 4711: 5,635 and 5,636;
+1 gained, 0 lost, 5 with fewer rows, 3 with more. What becomes of the `do` loops of the first sample (functions, exact ones among them; the column "before" was counted with the program before `front` was added):
+
+| reason | before | after |
+|---|---|---|
+| all or some turned back | 419, 167 | 508, 229 |
+| zero extension | 130, 55 | 35, 14 |
+| count is read | 14 | 4 |
+| count starts further away | 6 | 3 |
+| no constant step | 284, 90 | 284, 91 |
+| test | 152, 76 | 152, 76 |
+
+Of the 89 functions more with a loop turned back 62 are exact, and most of them were exact as `do` loops too: the gain is a text closer to the source, hardly more exact functions. Probes read back: 233 of 292 exact before, 260 after. One rule switched off at a time:
+
+| rule | probes whose text changes | exact with / without it | of 8,000 functions changed | exact with / without | fewer / more rows |
+|---|---|---|---|---|---|
+| `pair` | 23 | 22 / 10 | 0 | | |
+| `neg` | 22 | 20 / 15 | 0 | | |
+| `turn` | 12 | 12 / 8 | 0 | | |
+| `self` | 1 | 1 / 0 | 5 | 2 / 0 | 2 / 1 |
+| `above` | 2 | 2 / 0 | 1 | 1 / 0 | 1 / 0 |
+| `atop` | 7 | 5 / 4 | 1 | 1 / 0 | 1 / 0 |
+| `alone` | 45 | 42 / 42 | 92 | 59 / 59 | 2 / 1 |
+| `noteq` | 14 | 14 / 14 | 1 | 0 / 0 | 1 / 0 |
+| `indmem` | 2 | 0 / 0 | 3 | 1 / 1 | 2 / 0 |
+| `over` | 0 | | 2 | 0 / 0 | 2 / 0 |
+| `same` | 0 | | 1 | 1 / 1 | 0 / 0 |
+| `atom` | 2 | 2 / 2 | 0 | | |
+
+`same` and `over` have no probe that shows them. `atom` acted on 13 functions while another rule, since taken out, was there; now on none.
+
+**Not verified in the code.**
+- Which of several addresses with equal steps stays when the pass combines them (the order of the starts in the landing pad): not part of this check.
+- The reasons "no constant step" (284 functions) and "test" (152): the conditions were read, not each refusal. The copied test in front of a loop (`LgZtripTest1` 100496c0) was read in part.
+- `p[i]` beside `p[i - 1]` with an unsigned index: the lifted text keeps two pointers and is not exact (two probes, 21 rows). The place of the starts behind the guard would show the index; no rule uses it.
+- A 4-byte variable that shares the register of the counter (part of the reasons "count is read" and "count starts further away"): seen, not inverted.
+- Two rules without any effect were taken out again: the start of an address that shares its value with the count (no probe changed, two functions worse), and a stepped 4-byte multiple of the index, `i * 12` (exact with and without it).
+- `GoptConstantFoldCompareBlk` 101119f0 (`idle`), `SsaGoptPartial` 1008eb30 (`again`), `FgTryHeadMerge` 100b4540 (`far`), `GdfRemoveDeadStores` 1009ea20 for loops (`acc`): the rules that name them were not compared with the code.
+
+## 71. Places that are read again: which pointer, which value, which type (read and checked 2026-12-24)
+
+Checks and completes 48.3 and the rules `own`, `link`, `twin`, `onpl` (`rclow.g.cs`). The global optimizer (`GlobalOptimize` 1009c270) keeps a table of values. A load whose place is in the table disappears. When the bytes load a
+place twice although nothing visible changes it, the two accesses had something the table keeps apart. Each of the four rules is one such reason. They run in the order `linked`, `onplace`, `ownptr`, `twins`; each has a switch of the
+same name as an alternative (`=0`).
+
+**71.1 Do two accesses meet?** `ItfPasInterf` 100de4f0 gets the numbers of the two accesses and asks in this order:
+- number 2 meets nothing; number 3 meets only number 3; equal numbers always meet; number 1 meets everything;
+- both are numbered accesses (a number at or above the first one given to a pointer variable) with the same base number: they meet only when their byte ranges overlap;
+- otherwise the sets of their alias classes are compared; a class of one kind that is known to be a pointer does not meet the other kind.
+
+  The question about the base number stands behind a flag of the thread block. The flag is set when a compile begins and is off only while `LoptCheckBlockMoveInitInterf` 10158520 asks its own question. So the answer "other offset
+  through the same pointer: does not meet" holds in every pass the rules stand for.
+
+**71.2 The number of a pointer variable (`own`).** `GetDerefIndex` 100d3340 keeps a list of numbers per pointer variable:
+- the same definitions reach both accesses (`ItfSameValue` 100d3790): the same number as before;
+- several definitions reach it, or it is `__restrict`, or it can still be shown to be alone: a new number;
+- its one definition is a plain copy of another tracked pointer variable (`GetCopy` 10196810: operation 0x510, the source is a symbol with the pointer bit): the number of that variable;
+- every other definition (an addition, a load, a call, a temporary): a new number;
+- at most 6,072 numbers are given. After that every new variable gets number 1, which meets everything.
+
+  *Left in the bytes*: `q = w + d` has a number of its own, so every store through w may hit `[q]`, and the place is loaded again behind it. The `this` of an expanded member function is such a variable only when the function uses it more
+  than once; used once, the argument stands in its place from the start (recorded: `x = v; o->c = w; y = x + 1` in a member function loads x again, `set(v)` and `get()` one behind the other do not).
+  *Inverse*: a place that is loaded again although only stores through the same variable to other offsets stand between is reached through a variable of its own (`own`); the alternatives `more` and `store` give the variable to one of the
+  stores instead. The bytes do not show which of the two had it: a choice, not a proof.
+
+**71.3 A variable that is stored (`link`).** `GoptCopyPropagation` 1005aca0: when a load behind the store `[p] = v` has become a copy of v, v is put on the kill list of that access (`HshAddToKillList` 1015dcf0, once per access). From
+then on every assignment to v ends what is known about the place, also one that stands in front of the store.
+*Left in the bytes*: a second load with nothing but an assignment to v between.
+*Inverse* (`link`): the uses of v behind the store were reads of the place.
+
+**71.4 Two names for one address (`twin`).** `HshFindEntry` 100a1f20 finds a value only for the same operation, the same type word (class, sign, size) and operands that are equal leaf by leaf: symbol and offset. For an operation that may
+be exchanged the other order is tried too. So `(w + d0) + n` and `w + (d0 + n)` are two values, and a pointer that was read twice from its place gives two of everything computed from it, unless the second name is replaced by the first in
+time. `GoptCanCopyValue` 1010f280 lets a named variable take the place of a temporary only while a flag is set that is off in the third sweep.
+*Inverse* (`twin`): the accesses behind the second load go through a pointer to the object around the place (`part`), or through a second read of the pointer (`read`). Floating point and vector places are left out: the register allocator
+loads such a value again by itself.
+It also explains a store followed by an operation in memory on the same place, `mov [p+8],x; and [p+8],7`: the source worked on the place through a pointer variable, `q = &p->b; *q = *q & 7`.
+
+**71.5 A store that ought to be dead (`onpl`).** A store through a pointer can be taken out at two places.
+
+The optimizer: `GdfInstrLiveDead` 100a0490, called by `GdfRemoveDeadStores` 1009ea20. The store goes when
+- the same block writes a place with the same address expression again, leaf by leaf,
+- the address expression is not changed in between,
+- no source operand from the next instruction on, up to and including the second store, may meet the place (`ItfUseInRange` 1016da30),
+- the statement has no other effect.
+
+The peepholes: `PpSsaDeadStores` 1007cec0. `PpSsaStCollectCandidates` 1007cf10 keeps a list of stores of a register through a pointer. A later instruction whose source may meet the place takes the store off the list; a later store that
+covers the place takes the store out of the function. Before that, `PpSsaIndirLoad` 10073630 has replaced loads by the register that was stored. It asks `MscCanResizeRegisterToSize` 10074e50 whether the register serves the size of the
+load: an xmm register does for 4 and 8 bytes, not for 16 (recorded: asked twice, twice no; the same source with a double: six times yes).
+
+  *Left in the bytes*: two stores to one place, the second value made from the first, and no load between.
+  *Why it can happen*: two things together. The optimizer did not know the value at the place, so the load kept the first store alive. And the value has 16 bytes, so the load outlives the peepholes as well; `MscClean` 1013fa90, behind the
+  register allocation, reads the register instead, and nothing looks for dead stores after that.
+  The optimizer does not know the value
+  - when the place is read as another type than it was stored as (`GoptCanCopyValue`: the type words differ): `*(__m128*)P = v; *(__m128i*)P = f(*(__m128i*)P)`;
+  - when it is read through a pointer variable: `q = &p->v; *q = f(*q)`. `[q]` and `[p + 16]` are two access entries. The load survives the third sweep (recorded for whole numbers and for vectors).
+  *Inverse* (`onpl`): the second statement reads the place with the other type, or through a pointer of its own when the value has 16 bytes and the offset is not 0.
+  *Corrected*: the second case had no condition on the size and was explained by an expanded member function. For up to 8 bytes the peepholes remove the first store (one exception among the probes, not explained: a `char` at `p[i]` keeps both). And in an expanded member function the first sweep writes the
+  address for `this`; the access then takes over the number of the store that is known at this address (`GoptOptimizeInstr` 1005a7a0, recorded: number 39 becomes 38). Two stores with a whole number made in a register say nothing.
+
+  | second statement (after a store to the same place) | up to 8 bytes | 16 bytes |
+  |---|---|---|
+  | `q = &p->b; *q = f(*q)`, f has a form in memory (`and`, `add`, `shl`, `not`) | store, then the operation in memory (`twin`) | - |
+  | `q = &p->b; *q = f(*q)`, f has none (`imul`, `idiv`, `mulsd`; with 16 bytes `rcpps`, `sqrtps`, `addps`, `paddd`) | one store | two stores |
+  | `p->m.f()`, expanded | one store | one store |
+  | `p->b = f(p->b)` | one store | one store |
+  | read as another type | not tested | two stores |
+  | second value independent of the first | one store | not tested without a load between |
+  | first value a constant | store, load, operation, store | not tested |
+
+**71.6 Numbers.** Probes read back, exact in the first text with all rules, and with one of them off:
+
+| file | all | `onpl` off | `twin` off | `own` off | `link` off |
+|---|---|---|---|---|---|
+| ds1 (10) | 7 | 7 | 6 | 7 | 7 |
+| ds2 (7) | 3 | 3 | 1 | 3 | 3 |
+| ds3 (10) | 7 | 1 | 7 | 7 | 7 |
+| ds4 (11) | 9 | 3 | 9 | 9 | 9 |
+| ds6 (26) | 23 | 23 | 16 | 23 | 23 |
+| ds9 (17), vectors through a pointer | 15 | 9 without the second case | | | |
+
+The same on 8,000 functions (seed 31), one rule switched off: `twin` 74 functions change, 12 exact with it and 8 without, 31 with fewer rows and 14 with more; `own` 34, 4 / 2, 16 and 4; `onpl` 6, none exact, 3 and 2; `link` 6, none exact,
+rows equal. The new condition of `onpl` lost no function in two samples of 8,000.
+
+One function in each file is a helper with a call (5 rows in all of them: the order of two calls in a sum) and says nothing about these rules.
+
+**Not verified in the code.**
+- Who fills the set of variables that `GoptSingleUseCopyProp` 1010c770 works on. The sentence "a variable read once goes into its use" rests on probes.
+- Which step lets a repeated load disappear when a register is free between store and load: `PpSsaIndirLoad` and `MscClean` do such a thing, but the probes behind that sentence were not recorded.
+- `(w + d0) + n` with d0 = 0, and the place itself as d0: probes only.
+- Why the first sweep writes the address for `this` and not for a named variable `q`: seen in the records, the condition was not found in the code.
+- The probes of `link` and the older ones of `own` were not compiled again in this check; their routines were read.
+- A shift in memory (`shl [p+8],3`) is printed as `* 8`. The product has no memory form, so that text gives one store (3 rows). Not corrected.
+
+## 72. What a call touches, how far a block reaches, and the number of a variable (read and checked 2026-12-26)
+
+The rules of this section were found by printing the compiler's own first list back as C++ and running both texts through the model of the compiler (`rc whatif`), step by step. Each names its routine; the switch turns the rule off in the printer.
+
+**72.1 Callees that touch only what they are given.** `ItfBuildCallInterf` 100d0d40 asks the callee's front-end record for the mark of `__declspec(noalias)`. With it `ItfBuildNoAliasCallInterf` takes over: a local whose address is handed over does not become visible to later calls, and other memory keeps its values across the call. A callee
+whose body stood in front in the same file has the same effect through its summary, so the mark stands for "the body was known" as well. Printer: `RCPR_noalias`. In the bytes the mark shows as values kept in registers across a call; the reader tries it as an alternative (`vowed` in `rcalt.cs`, switch `RCALT_vow`): of 16 functions
+with the mark 6 come out exact from the bytes, five of them had 27 differing rows before.
+
+**72.2 `__restrict`.** `WpaBottomUpLocalProcessFunc` 1010daf0 reads the mark of a pointer variable; its accesses then meet no others. Printer: `RCPR_restrict`.
+
+**72.3 How far a block reaches.** `ComputeReachesAndAliases` 101ca080: a block that declares a variable whose address is taken opens a "touched by anybody" set of its own between its two marks. So the braces must stand where the scope begins and ends in the list, not around the lines that name the variable. Printer: `RCPR_reach`.
+
+**72.4 Members of unions and base classes.** `RdrSetUnionAccess` 100b8920, asked by `RdrOpField` 100b86e0 for a member of a union: behind a calculated address the access is marked, behind a plain variable the variable's own mark is copied. The step to a base class behind a calculated address carries the mark too, without the mark of a member.
+A marked access is not told apart from others by its type. Printer: `RCPR_unionacc`.
+
+**72.5 Arguments that were never moved.** `MoveExpr` 100b8d10 (used by `ActualsToFormals` 10060930) leaves the operands of a tree calculated right to left, however often the tree is moved. A tree with several calculated operands that runs left to right was never moved: it stood in a variable in front of the call, the object of a `const T&`
+parameter or the result of another expanded call. The helper gets a `const T&` parameter. Printer: `RCPR_unmoved`. Probes `mo/m1`, `mo/m2`.
+
+**72.6 The number of a variable.** Operands of equal rank are ordered by a hash of the symbol's number (`OptCmpHashVal` 100aabb0, `OptHashNode` 100ac8c0; section 8). A variable gets its number at its first mention in the body (`getsym` 10123ee0), in groups: the first 31 locals, then other groups; globals have a group of their own. Variables of an expanded callee
+are numbered when it is expanded, so they come behind all variables of the function itself. The statement `(void)x;` at the top gives `x` the next number and leaves nothing in the list (`SduRemoveNoEffect`; probe `nu/n1`, lists equal but for the numbers). So a text can choose any order among its variables.
+Not reachable that way: numbers against globals and against temporaries, which depend on how much was expanded in the source. Six known functions have the true list and still other bytes for this reason. Printer: `RCPR_numbers=1`; it wins and loses nothing on 412 functions, so it is off.
+
+**72.7 `new T(x)`.** The test of the pointer and the constructor are a `?:` with jumps (`RdrQuestionOp` 10112720): a temporary of the compiler is written at the end of both ways. When the first way holds a whole expanded constructor, the printer writes it as a helper that returns the pointer, and the pair as `p ? h(p, x) : 0`; when nobody reads the value the
+statement stands alone. Printer: `RCPR_arms`. Two functions get the true list by it, their bytes still differ by 72.6. A constructor that writes an object of the caller is left as `if` / `else`: a reference would leave address steps in the list that the source does not have.
+
+**Numbers.** The true first list printed and compiled, 412 known functions: 350 the same code before these rules, 359 with them, none lost. With the optimizer's result list undone and printed (408 functions): 314, 306 before.
+
+## 73. A call replaced by the body of the function (read, modelled and proven 2026-12-26)
+
+Routines: `InlineInlinee` 100ba7b0 with `GetCandidateInsertionPoint` 100600f0, `BuildArgMap` 100b9e10, `ExamineInlinee` 100bb180, `NumCanSubstituteActualAddresses` 1017c9f0, `SubstituteActualAddresses` 1008ba80, `RewriteFormals` 100b99e0 / 100b9ac0,
+`ActualsToFormals` 10060930, `UseCallDst` 10197c30, `CleanupInlinee` 100a38c0, `PropagateFlags` 100ba640. Models: `src/model/Inline.cs`, `src/model/InlineBody.cs`. Proof: 5,228 expansions in the 417 known functions and 254 in probes, every list and every number of a variable
+as the compiler makes it. Not modelled, only read: which calls are expanded (`InlCallGraphDecision` 1010af70, block counts 10065100), returned structs (`MscRVOProcessFunc` 10095540), struct arguments built in place.
+
+**73.1 Where the body goes.** In front of the whole statement that holds the call. What the statement calculates in front of the call and what a real call of the body could change is calculated first and kept.
+
+**73.2 What stands for a parameter.** The argument itself (constant, address, variable, memory read, expression) when all of this holds: nothing between the argument and the call changes it; nothing anywhere in the body changes it, places behind the last reading included; memory
+is not told apart here, so every store in the body rules out a memory argument; the parameter is not written, its address is not taken, it is not read in another type or in parts. A memory read or an expression goes in at its FIRST reading only. An argument with an effect goes in only
+when nothing but straight code stands in front of that reading. In every other case the parameter becomes a nameless variable of the caller.
+
+**73.3 Order of these variables.** They are set directly behind the insertion point, last parameter first. Operands of a tree that moves are taken from right to left, however often it has moved.
+
+**73.4 The result.** One `return` and an expression that may move: the expression stands in the statement in place of the call. Otherwise the variable the call's result is copied to takes it, when its address is not known and the body does not touch it; otherwise a new nameless variable.
+
+**73.5 Addresses.** A parameter that is only used as an address and gets the address of a variable: the access becomes a plain access of that variable, so a local handed over by reference stays a register candidate.
+
+**For the way back.** An expansion printed flat gives the same list when the arguments follow 73.2 and 73.3. Its marks in the bytes: a member read in front of a real call of the same statement; argument sums calculated before the stores of the body; the operand order of a returned expression. The reader has no
+rule that uses these marks yet.
+
+**73.6 An ending that is written twice** (rule `exb`, extended). A conditional jump BACK to a block that ends in a return and lies in no loop: `FgDoCommonTailMerge` 100b4e10 joins a whole block with an equal one whatever it holds (`FgTailMergeWithoutCheck` 10197990), and `FgCodeMotion` 10048d90
+part A pulls it up behind the first jump. The reader writes the ending at both places, as the arm of the `if`. 8,000 random first texts: 9 changed, 8 exact with the rule, 7 without, none lost. `exb=ret`: only blocks that hold nothing but the return, as before.
+
+## 74. Marks in the bytes that say how a compare and a stack store were written (read and checked 2026-12-26)
+
+**74.1 `ja` / `jbe` against 0** (switch `RCLOW_unsigned`). An unsigned `x > 0` and `x <= 0` stay unsigned above / below-or-equal through the optimizer. Behind it they become `jne` / `je` at two places, and both need a compare that ends as `test r,r`:
+`PpSsaExtraCompare` 1018b170 (cold 102ceb72: a compare with a register known to be 0) and `PpSsaNotUseCarryOverflow` 10080510 (asked by `PpSsaTest` 1007ff90 for `test r,r`, also when the `test` stays). When the flags come from an `and`, `or`, `xor` or a `test` with two different sources,
+`PpExtraCompare` 100b17c0 drops the compare and links the jump to them with whatever condition it has. So `ja` / `jbe` / `seta` / `setbe` behind these is a written unsigned `> 0` / `<= 0`; `jne` / `je` says nothing about which of the two forms it was only behind `test r,r`.
+Probes: `(n & 8) > 0` gives `ja`, `(n & 8) != 0` `jne`; `n > 0` in a register ends as `test r,r` + `je`; a compare of memory with 0 keeps `jbe`. 8,000 random first texts: 4 changed, 2 more exact, none lost.
+
+**74.2 A stack store nobody reads** (switch `RCLOW_keeps`). `GdfRemoveDeadStores` 1009ea20 removes a store to a local that no later instruction can read; one that is still in the bytes belongs to something the compiler has to keep: an object whose address is known outside, a volatile variable,
+or a variable an exception handler reads. The reader takes the first case when the store lies directly behind an object whose address is used and the function has no handler: the object is that much larger. A second store to the same volatile cell is kept as well.
+8,000 random first texts: 16 changed, 1 more exact, none lost, 13 with more differing rows. Without the limits 13 were lost, all cells of handlers.
+
+## 75. Steps the search did not have, found on near misses (2026-12-26)
+Each was found by hand on a game function whose text was 1 to 8 rows off, and is now a general step of the search (`rcmut`, for texts that are close, or `rcways`).
+
+| step | what decides it in the compiler | state |
+|---|---|---|
+| the function itself has `...` (`rcways.dots`) | `MdmGenProlog` 10092c80 stores the registers of the open parameters to their home places in front of everything else (model `src/model/EntryExit.cs`); `va_start` is the intrinsic 0xdd, the address of the last named parameter + 8 | routine read and proven; the reader wrote fixed parameters |
+| one type of a parameter or result, also inside the type of a function called through a pointer | the conversion stands in the first list (chapter 02); which copy or extension is left is decided by the lowering of conversions (13) and by the order rules (20) | conversions read; no single routine named per case |
+| `x > 0` without a sign for `x != 0` | `PpSsaNotUseCarryOverflow` 10080510, see 74.1 | read and probed |
+| two stores of 0 of half the size for one | `PpSsaCombineStores` 1007de40 joins neighbours of one size; both constants equal and the first store's register from `xor r,r`: the joined store writes that register in the double width, else a literal | read and proven (model of the late pass) |
+| a bound one further with the other relation | both forms reach the code unchanged unless a folder turns them | **not verified in the code** |
+
+Seen, no rule made (3 of 600 functions): a difference of two addresses (`a2 - a0`) in a loop that `LoptCombineInductionVariablesCommonBase` 10159ab0 made of `a0 + i * k` and `a2 + i * k`, where the
+second address was calculated inside a condition (`new (&a[i]) T(b[i])`, 0x141a61860). The rule for joined counters in `rcloop.b.cs` only takes the ones outside.
