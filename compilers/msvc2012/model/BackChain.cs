@@ -81,6 +81,19 @@ public static class BackChain {
                     jmp.append(lr);
                     jmp.before(mk);
                     Flow.hook(jmp, tailLabel);
+                    // If this duplicated epilogue sits in a lone fallthrough block after `test reg, reg; jne @next`
+                    // where `reg` is the return register (al/ax/eax/rax), restore the redundant `mov reg, 0` that
+                    // LgoTrackZero deleted so PostCodegenFlowOpts does not invert `jne @next; jmp @tail` before
+                    // LateGlobalOptimize deletes `mov reg, 0` again and TailDup re-duplicates the epilogue.
+                    var prevT = jmp.prev;
+                    while (!prevT.no && prevT.kind is 0x19 or 0x1a) prevT = prevT.prev;
+                    if (!prevT.no && prevT.kind == 0x11 && (prevT.cc & 0x1f) == 2 &&
+                        prevT.prev is { no: false, op: 0x2a4 } tst &&
+                        !tst.src.no && tst.src.kind == 1 && !tst.src.phys.no && tst.src.phys.@base.id == 1 &&
+                        !tst.src.next.no && tst.src.next.kind == 1 && tst.src.next.phys == tst.src.phys) {
+                        var z = m.ins(0x13b, tst.src.type, Phys.leaf(m, tst.src.phys, tst.src.type), jmp, m.num(tst.src.type, 0));
+                        z.line = mk.line;
+                    }
                     for (var t = mk; ;) {
                         var nx = t.next;
                         t.remove();
