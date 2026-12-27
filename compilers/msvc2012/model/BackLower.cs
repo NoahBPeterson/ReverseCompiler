@@ -35,6 +35,26 @@ public static class FormalParamsBack {
                     t = prev;
                 }
                 for (int i = temps.Count - 1; i >= 0; i--) m.free(temps[i]);
+            } else {
+                // When chained after FrameBack + NColor (which delete 0x595 and 0x577), identify formal-param copy moves
+                // right after entry whose src is an undefined cls==3 temp or physical param reg and dst is a cls==5 param.
+                var defined = new HashSet<long>();
+                foreach (var x in m.list()) if (x.instr) foreach (var d in x.dsts()) if (d.kind is 1 or 2) defined.Add(d.sym.@base.p);
+                var freed = new List<Sy>();
+                for (var t = entry.next; !t.no;) {
+                    var nx = t.next;
+                    if (t.kind is 0x19 or 0x1a or 0x16) { t = nx; continue; }
+                    if (!t.instr || t.dst.no || t.src.no || !t.src.next.no) break;
+                    bool paramSrc = t.src.kind == 1 && (t.src.sym.cls == 3 && !defined.Contains(t.src.sym.@base.p) || t.src.sym.cls == 0x10);
+                    if (paramSrc && t.dst.kind is 1 or 2 && t.dst.sym.@base.cls == 5) {
+                        if (t.src.sym.cls == 3) freed.Add(t.src.sym);
+                        t.remove();
+                        t = nx;
+                        continue;
+                    }
+                    break;
+                }
+                foreach (var s in freed) m.free(s);
             }
             m.w32(m.tls + 0xdd18, 0);
             m.w32(m.tls + 0x116bc, 0);

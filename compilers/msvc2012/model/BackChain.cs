@@ -90,13 +90,30 @@ public static class BackChain {
                 }
             }
         }
-        // Rebuild basic blocks; if FgBuildFlowGraph created an empty block between 0x82 and exit (0x18), merge it back
+        // Ensure no non-prologue body instruction (e.g. test 0x2a4) was scheduled before the 0x595 prologue-end marker
+        var prologMark = m.list().FirstOrDefault(t => t.kind == 0x16 && t.op == 0x595);
+        if (prologMark is { no: false }) {
+            var entry = m.list().First(t => t.kind == 0x17);
+            for (var t = entry.next; !t.no && t != prologMark; t = t.next) {
+                if (!t.instr) continue;
+                bool isPrologOp = t.op == m.vex(0x7e) || t.op == m.vex(0x141) || t.op is 0x81 or 0x1fd or 0x29e or 0x114 or 0x13b or 0x159 or 0x154 or 0x13d or 0x15f;
+                if (!isPrologOp) { prologMark.cut(); prologMark.before(t); break; }
+            }
+        }
+        // Rebuild basic blocks; if FgBuildFlowGraph created an empty block between 0x82 and exit (0x18),
+        // move its 0x19 marker back to the start of the epilogue (0x597 or 0x82) so FrameBack only strips the epilogue.
         FgBuildFlowGraph.run(m);
         var bls = m.blocks().ToList();
         if (bls.Count >= 2 && bls[^1].first == exit.prev && exit.prev.prev.op == 0x82) {
-            m.w32(bls[^2].p, 0);
-            m.w32(bls[^2].p + 0x20, exit.p);
-            exit.prev.remove();
+            var epBlockStart = bls[^1].first;
+            var epStart = exit.prev.prev; // 0x82
+            for (var t = epStart.prev; !t.no && t != bls[^2].first; t = t.prev) {
+                if (t.kind == 0x16 && t.op == 0x597) { epStart = t; break; }
+                if (t.kind is 0x19 or 0x1a) break;
+            }
+            epBlockStart.cut();
+            epBlockStart.before(epStart);
+            m.w32(bls[^2].p + 0x20, epBlockStart.p);
         }
     }
 
@@ -107,17 +124,38 @@ public static class BackChain {
         FrameBack.back(m);
     }
 
-    /// <summary>Undo ToBytes steps 0..8 (all the way back to pre-Codegen IR).</summary>
-    public static void undoAll(Mem m) {
+    /// <summary>Undo ToBytes steps 2..8 (back to pre-GlobalRegAlloc state).</summary>
+    public static void undoFromReg(Mem m) {
         undoFromFrame(m);
-        var exit = m.list().Last(t => t.kind == 0x18);
-        if (exit.prev.kind != 0x1a) {
-            var exitLbl = m.label(new Bl(m, 0));
-            exitLbl.before(exit);
-        }
         FgBuildFlowGraph.run(m);
         FgLoopRecog.run(m);
+        // Ensure the last block in m.blocks() is an empty exit block ([0x19; 0x18]) as expected by FgEarlyTailDup
+        var exit = m.list().Last(t => t.kind == 0x18);
+        var lastBl = m.blocks().Last();
+        var lastT = Airlock.last(lastBl);
+        if (!lastT.no && lastT.instr) {
+            var k = m.make(0x19, 0x591, 0); k.before(exit);
+            var n = new Bl(m, m.alloc(0xe0));
+            m.w32(n.p, 0); m.w32(n.p + 4, lastBl.p); m.w32(lastBl.p, n.p);
+            m.w32(m.u32(m.func + 8) + 4, n.p);
+            m.w32(n.p + 0x1c, k.p); m.w32(n.p + 0x20, exit.p); m.w32(lastBl.p + 0x20, k.p);
+            m.w32(n.p + 0xb8, m.u32(lastBl.p + 0xb8) + 1);
+            m.w32(k.p + 0x28, n.p);
+            m.way(lastBl, n);
+        }
         RegistersBack.back(m);
+    }
+
+    /// <summary>Undo ToBytes steps 0..8 (all the way back to pre-Codegen IR).</summary>
+    public static void undoAll(Mem m) {
+        undoFromReg(m);
+        // Lower any Globregs 0x518/0x519 explicit moves emitted by RegistersBack back to machine moves before PeepsBack/CodegenBack
+        var L = new Lowering(m);
+        foreach (var t in m.list()) {
+            if (!t.instr) continue;
+            if (t.op == 0x518 && !t.src.no) t.op = L.move(t.src);
+            else if (t.op == 0x519 && !t.dst.no) t.op = L.move(t.dst);
+        }
         PeepsBack.back(m);
         CodegenBack.back(m);
     }
@@ -133,6 +171,39 @@ public static class FrameToBytesBack {
         ToBytes.from(m, 3, 9);
         BackChain.undoFromFrame(m);
         ToBytes.from(m, 3);
+    }
+}
+
+/// <summary>Full regalloc + frame + tail + encode backward chain (ToBytes steps 2..8 -> bytes).</summary>
+public static class RegToBytesBack {
+    public const long at = 0x1016a620;
+    public const string until = BytesFromRegisters.until;
+    public const bool only = true, chain = true;
+    public static IEnumerable<string> check(Mem a, Mem b) => EncodeFunction.compare(a, b);
+    public static void run(Mem m) {
+        ToBytes.from(m, 2, 9);
+        BackChain.undoFromReg(m);
+        ToBytes.from(m, 2);
+    }
+}
+
+/// <summary>Full post-lower + regalloc + frame + tail + encode backward chain (ToBytes steps 1..8 -> bytes).</summary>
+public static class PostLowerToBytesBack {
+    public const long at = BytesFromMachineCode.at;
+    public const string until = BytesFromMachineCode.until;
+    public const bool only = true, chain = true;
+    public static IEnumerable<string> check(Mem a, Mem b) => EncodeFunction.compare(a, b);
+    public static void run(Mem m) {
+        ToBytes.from(m, 1, 9);
+        BackChain.undoFromReg(m);
+        var L = new Lowering(m);
+        foreach (var t in m.list()) {
+            if (!t.instr) continue;
+            if (t.op == 0x518 && !t.src.no) t.op = L.move(t.src);
+            else if (t.op == 0x519 && !t.dst.no) t.op = L.move(t.dst);
+        }
+        PeepsBack.back(m);
+        ToBytes.from(m, 1);
     }
 }
 
