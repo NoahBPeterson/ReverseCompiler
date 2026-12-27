@@ -14,7 +14,95 @@ public static class GlobalOptimizeBack {
 
     static bool pureOp(long op) => op is 0x514 or 0x515 or 0x516 or 0x52c or 0x52d or 0x52e or 0x530 or 0x531 or 0x532 or 0x533 or 0x537;
 
+    /// <summary>Undo BtOpt "base with free bits" (BtOpt.cs:152):
+    ///   ADD t1 <- v, #(-based); AND t2 <- t1, #bitsOff; CMP f <- t2, #0; JCC(EQ/NE) @L_out, f
+    /// back into a chain of `v == val_i` equality tests so OptFuncExpr does not fold ADD #(-based) into SUB.</summary>
+    static void undoBtOptFreeBits(Mem m) {
+        bool changed = false;
+        for (var add = m.first.next; !add.no && add != m.last;) {
+            var next = add.next;
+            if (!add.instr || add.op != 0x52c || add.size is not (1 or 2 or 4 or 8)) { add = next; continue; }
+            if (add.src.no || add.src.next.no || !add.src.next.next.no || add.src.kind != 2 || add.src.next.kind != 7) { add = next; continue; }
+            if (add.dst.no || !add.dst.next.no || add.dst.kind != 1 || add.dst.sym.cls != 3 || add.dst.sym.def != add) { add = next; continue; }
+            var and = add.next;
+            if (and.no || !and.instr || and.op != 0x531 || and.src.no || and.src.next.no || !and.src.next.next.no) { add = next; continue; }
+            if (and.src.kind != 1 || and.src.sym != add.dst.sym || and.src.next.kind != 7) { add = next; continue; }
+            if (and.dst.no || !and.dst.next.no || and.dst.kind != 1 || and.dst.sym.cls != 3 || and.dst.sym.def != and) { add = next; continue; }
+            var cmp = and.next;
+            if (cmp.no || !cmp.instr || cmp.op != 0x53d || cmp.src.no || cmp.src.next.no || !cmp.src.next.next.no) { add = next; continue; }
+            if (cmp.src.kind != 1 || cmp.src.sym != and.dst.sym || cmp.src.next.kind != 7 || cmp.src.next.val != 0) { add = next; continue; }
+            if (cmp.dst.no || !cmp.dst.next.no || cmp.dst.kind != 1 || cmp.dst.sym.cls != 3 || cmp.dst.sym.def != cmp) { add = next; continue; }
+            var jcc = cmp.next;
+            if (jcc.no || !jcc.instr || jcc.op != 0x546 || jcc.src.no || jcc.src.next.no) { add = next; continue; }
+            if (jcc.src.next.kind != 1 || jcc.src.next.sym != cmp.dst.sym) { add = next; continue; }
+            long cc = jcc.cc & 0x1f;
+            if (cc is not (1 or 2)) { add = next; continue; }
+            long cAdd = add.src.next.val, bitsOff = and.src.next.val;
+            if (cAdd == 0) { add = next; continue; }
+            ulong mask = add.size == 8 ? ulong.MaxValue : (1UL << (int)(add.size * 8)) - 1;
+            ulong based = unchecked((ulong)(-cAdd)) & mask;
+            ulong freeBits = (~unchecked((ulong)bitsOff)) & mask;
+            int pop = System.Numerics.BitOperations.PopCount(freeBits);
+            if (pop is < 1 or > 4) { add = next; continue; }
+            // Enumerate all matching values: based + submask for every subset of freeBits
+            var bitList = new List<ulong>();
+            for (int b = 0; b < 64; b++) if (((freeBits >> b) & 1) != 0) bitList.Add(1UL << b);
+            var vals = new List<long>(1 << pop);
+            long vType = add.src.type;
+            for (int maskIdx = 0; maskIdx < (1 << pop); maskIdx++) {
+                ulong sub = 0;
+                for (int b = 0; b < pop; b++) if (((maskIdx >> b) & 1) != 0) sub |= bitList[b];
+                vals.Add(Expr.fix(vType, unchecked((long)((based + sub) & mask))));
+            }
+            var targetLbl = jcc.label();
+            if (targetLbl.no) { add = next; continue; }
+            Tu bodyLbl = m.tu(0);
+            if (cc == 2) {
+                var afterJcc = jcc.next;
+                while (!afterJcc.no && afterJcc.kind == 0x19) afterJcc = afterJcc.next;
+                if (!afterJcc.no && afterJcc.kind == 0x1a) bodyLbl = afterJcc;
+                else { bodyLbl = m.label(new Bl(m, 0)); bodyLbl.before(afterJcc); }
+            }
+            Tu anchor = add.prev;
+            Tu emitTest(long val, long brCc, Tu toLbl) {
+                var f = m.temp(0x9000);
+                var r = m.reg(0x9000, f);
+                m.w32(r.p + 0x28, f.p);
+                var vCopy = m.copy(add.src); vCopy.fl &= ~0xc0L;
+                var c = m.ins(0x53d, vType, r, m.tu(0), vCopy, m.num(vType, val));
+                c.line = add.line;
+                c.after(anchor);
+                f.def = c;
+                var j = m.jump(toLbl, c);
+                j.op = 0x546;
+                j.cc = j.cc & ~0x1fL | brCc;
+                j.src.next = m.use(c.dst);
+                m.w32(j.p + 0x3c, 1);
+                j.line = jcc.line;
+                anchor = j;
+                return j;
+            }
+            if (cc == 2) {
+                for (int i = 0; i < vals.Count - 1; i++) emitTest(vals[i], 1, bodyLbl);
+                emitTest(vals[^1], 2, targetLbl);
+            } else {
+                for (int i = 0; i < vals.Count; i++) emitTest(vals[i], 1, targetLbl);
+            }
+            var afterAll = jcc.next;
+            Sy s1 = add.dst.sym, s2 = and.dst.sym, sf = cmp.dst.sym;
+            jcc.unhook(); jcc.remove();
+            cmp.remove();
+            and.remove();
+            add.remove();
+            m.free(sf); m.free(s2); m.free(s1);
+            changed = true;
+            add = afterAll;
+        }
+        if (changed) { GoptRebuildFlowGraph.again(m); GdfInitFlowGraph.init(m, 1); }
+    }
+
     public static void back(Mem m) {
+        undoBtOptFreeBits(m);
         // Count defs and uses of every symbol (all classes for clobber check, cls==3 for CSE candidates)
         var allDefs = new Dictionary<long, List<Tu>>();
         var uses = new Dictionary<long, List<(Tu instr, Tu op)>>();
