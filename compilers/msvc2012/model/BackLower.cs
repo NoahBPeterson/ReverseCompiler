@@ -304,10 +304,14 @@ public static class LowerBack {
                 }
                 case 0x13b or 0x114 or 0x154 or 0x159 or 0x13c or 0x13d or 0x142 or 0x143 or 0x15e or 0x15f or 0x13e or 0x151 or 0x326 or 0x327 or 0x32a or 0x32b or 0x344 or 0x345: {
                     if (x.dst.no || x.src.no || !x.src.next.no || !x.dst.next.no) break;
+                    // Reverse LoFinalLower turning MOV dst, &global (kind=3, op!=0x4fc) into LEA (0x114), otherwise Legal.cs:52 wraps it in an extra MOV + LEA r, [r]
+                    if (x.op == 0x114 && x.src.kind == 3 && x.src.op != 0x4fc) x.op = 0x13b;
                     // Lift RETURN (MOV physRetReg <- val -> 0x528) when dst is the exact physical return reg for x.type
                     if (x.dst.kind == 1 && !x.dst.phys.no && x.dst.sym == x.dst.phys) {
                         long k = x.cls, n = x.size;
-                        if (n > 0 && x.op == L.move(x.src) && !x.next.no && x.next.op is 0x548 or 0x547 or 0x103) {
+                        var nx = x.next;
+                        while (!nx.no && nx.kind is 0x19 or 0x1a or 0x16) nx = nx.next;
+                        if (n > 0 && x.op == L.move(x.src) && !nx.no && (nx.op is 0x548 or 0x547 or 0x103 || nx.kind == 0x18)) {
                             long idx = k == 0xf ? 1 : k >= 0xc ? (n <= 16 ? 0x90 : 0x70) : k == 5 ? L.low(0x140, n).id : n switch { 8 => 1, 4 => 0x11, 2 => 0x21, 1 => 0x31, _ => 0 };
                             if (idx != 0 && x.dst.phys.id == idx) {
                                 x.dropDst(x.dst);
