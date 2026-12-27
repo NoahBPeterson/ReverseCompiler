@@ -46,8 +46,7 @@ public static class GlobalOptimizeBack {
         var removed = new HashSet<long>();
         for (var x = m.first.next; !x.no && x != m.last;) {
             var next = x.next;
-            if (removed.Contains(x.p) || !x.instr || x.effect(false)) { x = next; continue; }
-            if (!(pureOp(x.op) || x.op == 0x510 && !x.src.no && x.src.kind is 1 or 2 or 3 or 5 or 6 or 7 && !x.src.isvolatile)) { x = next; continue; }
+            if (removed.Contains(x.p) || !x.instr || !pureOp(x.op) || x.effect(false)) { x = next; continue; }
             var d = x.dst;
             if (d.no || !d.next.no || d.kind != 2 || d.sym.cls != 3 || !d.sym.def.no || d.sym != d.sym.@base) { x = next; continue; }
             long bp = d.sym.p;
@@ -129,6 +128,14 @@ public static class GlobalOptimizeBack {
                 t.sym.def = c;
                 return t;
             }
+            static void replaceUse(Tu uy, Tu uo, Tu r) {
+                uy.replace(uo, r);
+                foreach (var ea in uy.srcs().Concat(uy.dsts())) {
+                    if (ea.kind is not (5 or 6)) continue;
+                    if (ea.@base == uo) ea.@base = r;
+                    if (ea.index == uo) ea.index = r;
+                }
+            }
             foreach (var (uy, uo) in ul) {
                 var map = new Dictionary<long, Tu>();
                 foreach (var sub in tree) map[sub.dst.sym.p] = cloneOne(sub, uy, map);
@@ -136,7 +143,7 @@ public static class GlobalOptimizeBack {
                 var r = m.copy(rootT);
                 if (uo.type != x.type) m.retype(r, 0, uo.type);
                 r.fl = uo.fl;
-                uy.replace(uo, r);
+                replaceUse(uy, uo, r);
             }
             var oldSym = d.sym;
             removed.Add(x.p);
@@ -150,6 +157,103 @@ public static class GlobalOptimizeBack {
                 m.free(sSym);
             }
             x = next;
+        }
+        // Pass 1b: multi-def pure CSE multi-temps (e.g. PRE / loop-carried `n36. = v9. + 16` defined at multiple sites with identical RHS).
+        // Rebuild defs/uses/pos fresh after Pass 1 so no removed tuples or freed symbols are referenced.
+        allDefs.Clear(); uses.Clear(); pos.Clear(); idx = 0; removed.Clear();
+        foreach (var x in m.list()) {
+            pos[x.p] = idx++;
+            if (!x.instr) continue;
+            foreach (var d in x.dsts()) {
+                if (d.kind is 1 or 2) {
+                    long bp = d.sym.@base.p;
+                    if (!allDefs.TryGetValue(bp, out var dl)) allDefs[bp] = dl = [];
+                    dl.Add(x);
+                }
+            }
+            foreach (var o in x.srcs()) {
+                if (o.kind is 1 or 2 && o.sym.cls == 3) {
+                    long bp = o.sym.@base.p;
+                    if (!uses.TryGetValue(bp, out var ul)) uses[bp] = ul = [];
+                    ul.Add((x, o));
+                }
+            }
+        }
+        static bool sameLeaf(Tu a, Tu b) {
+            if (a.kind != b.kind || a.type != b.type) return false;
+            return a.kind switch {
+                2 or 3 => a.sym == b.sym,
+                7 => a.val == b.val,
+                8 => a.m.i64(a.p + 0x24) == b.m.i64(b.p + 0x24) && a.m.i64(a.p + 0x2c) == b.m.i64(b.p + 0x2c),
+                _ => false,
+            };
+        }
+        static bool sameExpr(Tu a, Tu b) {
+            if (a.op != b.op || a.type != b.type) return false;
+            var sa = a.srcs().ToList(); var sb = b.srcs().ToList();
+            if (sa.Count != sb.Count) return false;
+            for (int i = 0; i < sa.Count; i++) if (!sameLeaf(sa[i], sb[i])) return false;
+            return true;
+        }
+        var freedSyms = new HashSet<long>();
+        foreach (var (bp, dl) in allDefs) {
+            if (dl.Count < 2) continue;
+            var first = dl[0];
+            if (removed.Contains(first.p) || !first.instr || !pureOp(first.op) || first.effect(false)) continue;
+            var d0 = first.dst;
+            if (d0.no || !d0.next.no || d0.kind != 2 || d0.sym.cls != 3 || !d0.sym.def.no || d0.sym != d0.sym.@base) continue;
+            if (!uses.TryGetValue(bp, out var ul) || ul.Count == 0) continue;
+            if (ul.Any(u => removed.Contains(u.instr.p) || u.op.size != first.size || u.op.sym.@base != d0.sym)) continue;
+            // Every def must be pure, single-dst == d0.sym, leaf-only srcs, and identical to `first`
+            var leaves = first.srcs().ToList();
+            if (leaves.Any(s => s.kind is not (2 or 3 or 7 or 8) || s.kind == 2 && (!s.sym.def.no || freedSyms.Contains(s.sym.@base.p)))) continue;
+            if (dl.Any(dx => removed.Contains(dx.p) || !dx.instr || dx.effect(false) || dx.dst.no || !dx.dst.next.no || dx.dst.kind != 2 || dx.dst.sym != d0.sym || !sameExpr(dx, first))) continue;
+            var leafVars = leaves.Where(s => s.kind == 2).ToList();
+            if (leafVars.Any(s => s.sym.@base.cls != 5 && (s.sym.@base.b9 & 2) != 0)) continue;
+            // Safety check: whenever any leaf var is written by instruction w within [minDefPos, maxUsePos), s must be redefined before any subsequent use of s or block exit
+            var defSet = dl.Select(dx => dx.p).ToHashSet();
+            var useSet = ul.Select(u => u.instr.p).ToHashSet();
+            int minDefPos = dl.Min(dx => pos[dx.p]);
+            int maxUsePos = ul.Max(u => pos[u.instr.p]);
+            bool safe = true;
+            foreach (var lv in leafVars) {
+                if (!allDefs.TryGetValue(lv.sym.@base.p, out var wlist)) continue;
+                foreach (var w in wlist) {
+                    if (removed.Contains(w.p)) continue;
+                    int wPos = pos[w.p];
+                    if (wPos < minDefPos || wPos >= maxUsePos) continue;
+                    bool refreshed = false;
+                    for (var y = w.next; !y.no && y.kind is not (0x19 or 0x1a); y = y.next) {
+                        if (defSet.Contains(y.p)) { refreshed = true; break; }
+                        if (useSet.Contains(y.p)) { safe = false; break; }
+                        if (y.kind is 0xe or 0xf or 0x11 or 0x13) break;
+                    }
+                    if (!safe) break;
+                    if (!refreshed) { safe = false; break; }
+                }
+                if (!safe) break;
+            }
+            if (!safe) continue;
+            // Inline fresh single-use clone of `first` before each use and remove all defs of s
+            foreach (var (uy, uo) in ul) {
+                var t = m.reg(first.type, m.temp(first.type));
+                var newSrcs = leaves.Select(s => { var cp = m.copy(s); cp.fl &= ~0xc0L; return cp; }).ToArray();
+                var c = m.ins(first.op, first.type, t, uy, newSrcs);
+                c.line = uy.line;
+                t.sym.def = c;
+                var r = m.copy(t);
+                if (uo.type != first.type) m.retype(r, 0, uo.type);
+                r.fl = uo.fl;
+                uy.replace(uo, r);
+                foreach (var ea in uy.srcs().Concat(uy.dsts())) {
+                    if (ea.kind is not (5 or 6)) continue;
+                    if (ea.@base == uo) ea.@base = r;
+                    if (ea.index == uo) ea.index = r;
+                }
+            }
+            foreach (var dx in dl) { removed.Add(dx.p); dx.remove(); }
+            freedSyms.Add(d0.sym.p);
+            m.free(d0.sym);
         }
     }
 }
