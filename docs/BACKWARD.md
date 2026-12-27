@@ -18,7 +18,8 @@ Measured on `t42c..f` (417 functions: `t42c` = 147, `t42d` = 137, `t42e` = 109, 
 
 | Pass (last to first) | Result on `t42c..f` | Status / what is missing |
 |---|---|---|
-| `dop2_EncodeAndRelated` (`1011b150`) | **414 / 417 (99.3%)** (`EncodeBack`) | Reverses branch shortening, label/hot-patch/int3 padding, `EncCondCodes`, and `SymSetOffsets` (3 EH funclet diffs left); raw-byte lifting (`rcdis` → `Mem`) still to wire |
+| Raw bytes → post-Encode `Mem` (`Encode` `100c0a30`) | **417 / 417 (100.0%)** (`DecodeBack`, `deep=1`) | Complete in `BackDecode.cs`: decodes raw x86-64 bytes via Capstone into fresh `Mem` tuples and re-encodes byte-for-byte identically via `EncodeFunction.bytes` (including dynamic opcode-table search fallback) |
+| `dop2_EncodeAndRelated` (`1011b150`) | **414 / 417 (99.3%)** (`EncodeBack`) | Reverses branch shortening, label/hot-patch/int3 padding, `EncCondCodes`, and `SymSetOffsets` (3 EH funclet diffs left) |
 | `LoFinalRunAtEnd` (`100e0760`) | **417 / 417 (100.0%)** (`LoFinalRunAtEndBack`) | Reverses tail-call `jmp`, `bt`/`btr`/`bts`/`btc`, `rep ret`, `cdqe`/`cwde`, `0x161`, and widened short `mov` (`0x160`/`0x162`) |
 | `Schedule` (`100bf7e0`) | **399 / 414 (96.4%)** (`ScheduleBack`) | 15 stretches remaining (iterative `SchmdBreakDep` unbreaking + tie-break search implemented) |
 | `MscClean` (`1013fa90`) | **417 / 417 (100.0%)** fixed point | `MscCleanBack` handles post-`Schedule` order interactions |
