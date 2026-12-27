@@ -35,7 +35,9 @@ Measured on `t42c..f` (417 functions: `t42c` = 147, `t42d` = 137, `t42e` = 109, 
 | `dop2_PostLowerPreRegAllocGlobalOpts` (`10081d70`) | **416 / 417 (99.8%)** (`PostLowerBack`) | 1 diff (`0x141d70df0`: removed acyclic `0x577` scope-entry kill) |
 | `dop2_Codegen` (`100971a0`, lowering) | **417 / 417 (100.0%)** (`CodegenBack`, `LowerBack`, `FormalParamsBack`) | Complete in `BackLower.cs`: lifts machine ops to IR (`COPY`, `ADD`, `SUB`, `MUL`, `SHL`, `SHR`, `AND`, `OR`, `XOR`, `NOT`, `NEG`, `CONVERT`, `COMPARE`+`BRANCH` int/float, `GOTO`, `BT`, `RETURN`, `CALL`+`ARG`), strips `FLAGS`, TLS loads, switch jump tables, `0x595`/`0x597` pragmas, and formal-param prologue copies |
 | `ListBeforeRegisters` (steps 0–1 chained: `Codegen` + `PostLower`) | **414 / 417 (99.3%)** (`BeforeRegistersBack`) | 3 diffs (`0x141d70df0`, `0x141a3e470`, `0x142973980`) |
-| `GlobalOptimize` (`1009c270`) | **207 / 417 (49.6%)** (`GlobalOptimizeBack`, `t42c`: **127 / 147 = 86.4%**) | Started in `BackGlobal.cs`: un-shares single-def pure CSE multi-temps (`163/417` -> `207/417`, 0 failed); remaining diffs are nested-temp CSE, `ADD`+neg-const -> `SUB`, and loop-hoisted defs |
+| `ChainToLower` (`100de7e0`, pre-lower opts) | **384 / 417 (92.1%)** (`ChainToLowerBack`) | In `BackGlobal.cs`; 33 diffs left (mostly `SizeOpt` `AND`/`SHR` temp splits and `FgDoEarlyLateFlowOptsOnce` labels) |
+| `ChainToAlias` (`1009a970`, post-opt `Expr` + bit assigns) | **414 / 417 (99.3%)** fixed point | 3 diffs (`0x1407d1400`, `0x14214bce0`, `0x14281e610`) |
+| `GlobalOptimize` (`1009c270`) | **209 / 417 (50.1%)** (`GlobalOptimizeBack`, `t42c`: **127 / 147 = 86.4%**) | In `BackGlobal.cs`: un-shares single-def pure CSE multi-temps + recursive sdsu trees (`163/417` -> `209/417`, 0 failed); remaining diffs are `ADD`+neg-const -> `SUB`, loop-hoisted defs, and cross-block loads |
 | Inliner, set-up, reader (chapters 04, 03, 02) | forward model complete (`BytesFromStream`) | Backward steps from IR to C++ text (flat printer already right for 359 / 412 known functions) |
 
 ## Order of work
