@@ -97,7 +97,7 @@ public static class FrameBack {
         }
 
         // RestoreCallees 1006bdc0 puts moves before the release. With no release they can precede the block marker.
-        while (saved(end.prev) && physical(end.prev.dst) && end.prev.src.kind == 6) end.prev.cut();
+        while (!end.prev.no && saved(end.prev) && physical(end.prev.dst) && end.prev.src.kind == 6) end.prev.cut();
         // MdmAdjustRegParams 1015d430 rewrites stores of register arguments to [rsp+8*(index+1)].
         var ps = MdmInitParamShadowUsage.parameters(m).ToArray();
         var hidden = m.sy(0);
