@@ -39,7 +39,7 @@ Measured on `t42c..f` (417 functions: `t42c` = 147, `t42d` = 137, `t42e` = 109, 
 | `ChainToLower` (`100de7e0`, pre-lower opts) | **386 / 417 (92.6%)** (`ChainToLowerBack`) | In `BackGlobal.cs` (reverses volatile `COPYV` + signed `Mul2Shift.divide`); 31 diffs left (mostly `SizeOpt` `COPY`/`AND` temp splits and `FgDoEarlyLateFlowOptsOnce` labels) |
 | `ChainToAlias` (`1009a970`, post-opt `Expr` + bit assigns) | **414 / 417 (99.3%)** fixed point | 3 diffs (`0x1407d1400`, `0x14214bce0`, `0x14281e610`) |
 | `GlobalOptimize` (`1009c270`) | **209 / 417 (50.1%)** (`GlobalOptimizeBack`, `t42c`: **127 / 147 = 86.4%**) | In `BackGlobal.cs`: un-shares single-def pure CSE multi-temps + recursive sdsu trees (`163/417` -> `209/417`, 0 failed); remaining diffs are `ADD`+neg-const -> `SUB`, loop-hoisted defs, and cross-block loads |
-| Inliner, set-up, reader (chapters 04, 03, 02) | forward model complete (`BytesFromStream`) | Backward steps from IR to C++ text (flat printer already right for 359 / 412 known functions) |
+| Recovered IR → C++ (`BackToC` + `rcil2c`) | **408 / 417 (97.8%)** (`BackToC`, `deep=1`) | Complete in `BackToC.cs`: converts `GlobalOptimizeBack` `Mem` state into `rcil.Fun` and emits C++ via `rcil2c.Printer` (`t42c` 146/147, `t42d` 135/137, `t42e` 104/109, `t42f` 23/24; 9 remaining are 3 EH `0x579`, 5 unmapped intrinsics, 1 branch condition) |
 
 ## Order of work
 

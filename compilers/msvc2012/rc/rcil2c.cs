@@ -59,7 +59,7 @@ public static partial class rcil2c {
 
     // rcil2c.py:57
     public static Obj? intrin(long? n) {
-        _INTR ??= Json.obj(path(rcpath.ROOT, "data", "intrin.json"));
+        _INTR ??= Json.obj(rcpath.in_compiler("data/intrin.json"));
         return n is long k && _INTR.Get(str(k)).As<Lst<Val>>() is { Count: > 0 } L ? L[0].As<Obj>() : null;
     }
 
