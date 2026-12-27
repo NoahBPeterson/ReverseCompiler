@@ -31,7 +31,7 @@ Measured on `t42c..f` (417 functions: `t42c` = 147, `t42d` = 137, `t42e` = 109, 
 | `dop2_PostCodegenFlowOpts` (`10091c10`) | 417 / 417 fixed point | — |
 | Tail chain behind frame (`TailBehindFrame`, steps 4–7) | **357 / 417 (85.6%)** (`TailBehindFrameBack`) | Adds `MdmOptimizePrologBack` + `LateGlobalOptimizeBack` (`LgoTrackZero.zeroed`); 32 non-`TailFromFlow` diffs left |
 | `dop2_CodegenUpdate` (`10092120`, frame/prologue/epilogue) | **417 / 417 (100.0%)** (`FrameBack`, `FrameFromResult`) | Complete in `BackFrame.cs` |
-| `dop2_GlobalRegAlloc` (`1016a620`, `RegistersAgain`) | 235 / 417 (134, 82, 19, 0) | In progress: register choice order (coalesced copies), folded loads, duplicate stores |
+| `dop2_GlobalRegAlloc` (`1016a620`) | **404 / 417 (96.9%)** (`RegistersBack`, `RegistersFromResult`) | In `BackReg.cs` (`t42c` 147/147, `t42d` 137/137, `t42e` 103/109, `t42f` 17/24; 0 failures; 13 spill/split-lifetime diffs left) |
 | `Peeps` (`100805c0`) | **417 / 417 (100.0%)** (`PeepsBack`) | Complete in `BackPeeps.cs` (`Peeps.compare` `TEST`+`MOV`, dead `MOV`, `Peeps.stores` `PpLocalCSE`) |
 | `dop2_PostLowerPreRegAllocGlobalOpts` (`10081d70`) | **416 / 417 (99.8%)** (`PostLowerBack`) | 1 diff (`0x141d70df0`: removed acyclic `0x577` scope-entry kill) |
 | `dop2_Codegen` (`100971a0`, lowering) | **417 / 417 (100.0%)** (`CodegenBack`, `LowerBack`, `FormalParamsBack`) | Complete in `BackLower.cs`: lifts machine ops to IR (`COPY`, `ADD`, `SUB`, `MUL`, `SHL`, `SHR`, `AND`, `OR`, `XOR`, `NOT`, `NEG`, `CONVERT`, `COMPARE`+`BRANCH` int/float, `GOTO`, `BT`, `RETURN`, `CALL`+`ARG`), strips `FLAGS`, TLS loads, switch jump tables, `0x595`/`0x597` pragmas, and formal-param prologue copies |
