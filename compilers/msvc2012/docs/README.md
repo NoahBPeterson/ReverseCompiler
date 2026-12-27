@@ -15,6 +15,7 @@ Notes written by hand from the decompiled compiler, checked on the running one w
 | `pipeline.md` | the per-function pipeline with the smaller passes | read |
 | `frontend.md` | the front end: what of the source changes the first instruction list | read; rules marked [D] come from notes on another compiler version and were not read again |
 | `decision_tree.md` | the way from the last pass back to the first, one page | overview |
+| `odl_crosscheck.md` | rules of `rc_passes.md` tried from outside, as small source pairs: 32 entries in a public library, and five remarks on single rules | compiled; no compiler routine was read for it |
 | `../../data/probes.jsonl` | the small functions the notes name by key (`opt|licm|list_load`); `bin/rc cppprobe show KEY` prints source and code | compiled |
 | `inverse/*.json` | the same rules in machine-readable form | made with the documents; the reader does not load them |
 
