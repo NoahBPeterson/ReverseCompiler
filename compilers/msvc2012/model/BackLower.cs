@@ -308,8 +308,8 @@ public static class LowerBack {
                 }
                 case 0x13b or 0x114 or 0x154 or 0x159 or 0x13c or 0x13d or 0x142 or 0x143 or 0x15e or 0x15f or 0x13e or 0x151 or 0x326 or 0x327 or 0x32a or 0x32b or 0x344 or 0x345: {
                     if (x.dst.no || x.src.no || !x.src.next.no || !x.dst.next.no) break;
-                    // Reverse LoFinalLower turning MOV dst, &global (kind=3, op!=0x4fc) into LEA (0x114), otherwise Legal.cs:52 wraps it in an extra MOV + LEA r, [r]
-                    if (x.op == 0x114 && x.src.kind == 3 && x.src.op != 0x4fc) x.op = 0x13b;
+                    // Reverse LoFinalLower turning MOV dst, &global/@func (kind 3 or 4, op!=0x4fc) into LEA (0x114), otherwise Legal.cs:52 wraps it in an extra MOV + LEA r, [r]
+                    if (x.op == 0x114 && x.src.kind is 3 or 4 && x.src.op != 0x4fc) x.op = 0x13b;
                     // Lift RETURN (MOV physRetReg <- val -> 0x528) when dst is the exact physical return reg for x.type
                     if (x.dst.kind == 1 && !x.dst.phys.no && x.dst.sym == x.dst.phys) {
                         long k = x.cls, n = x.size;

@@ -240,6 +240,43 @@ public static class BackChain {
             else if (t.op == 0x519 && !t.dst.no) t.op = L.move(t.dst);
         }
         PeepsBack.back(m);
+        // Before CodegenBack, re-bind any undefined cls==3 temp holding a formal parameter register (rcx/rdx/r8/r9 or xmm0..3)
+        // back to its cls==5 formal parameter symbol p_i, so LoProcessFormalParams + Globregs promote p_i cleanly instead of
+        // leaving p_i unused in memory (where StackPack would overlay a local onto p_i's home slot).
+        {
+            var defined = new HashSet<long>();
+            var usedSyms = new HashSet<long>();
+            foreach (var x in m.list()) if (x.instr) {
+                foreach (var d in x.dsts()) if (d.kind is 1 or 2) defined.Add(d.sym.@base.p);
+                foreach (var o in x.srcs()) if (o.kind is 1 or 2) usedSyms.Add(o.sym.@base.p);
+            }
+            var ent = m.list().First(t => t.kind == 0x17);
+            int[] wholeRegs = [2, 3, 9, 0xa], realRegs = [0x140, 0x141, 0x142, 0x143];
+            var regToParam = new Dictionary<long, Sy>();
+            int pi = 0;
+            for (var p = m.tu(m.u32(ent.p + 0x2c)); !p.no && pi < 4; p = p.next, pi++) {
+                if (p.sym.no || p.sym.@base.cls != 5 || usedSyms.Contains(p.sym.@base.p) || defined.Contains(p.sym.@base.p)) continue;
+                var R = L.low(p.cls == 5 ? realRegs[pi] : wholeRegs[pi], p.size);
+                regToParam[R.@base.id] = p.sym;
+            }
+            if (regToParam.Count > 0) {
+                var replaced = new HashSet<long>();
+                foreach (var x in m.list()) if (x.instr && (x.dst.no || x.dst.kind == 1) && !x.srcs().Any(s => s.kind is 2 or 6)) {
+                    foreach (var o in x.srcs().ToList()) {
+                        if ((o.fl & 0x80) == 0 && o.kind == 1 && o.sym.cls == 3 && o.sym == o.sym.@base && !defined.Contains(o.sym.p) && !o.phys.no &&
+                            regToParam.TryGetValue(o.phys.@base.id, out var ps) && o.size == ps.size && o.cls == (ps.type >> 12 & 0x1f)) {
+                            var np = m.make(2, 0x4fc, o.type);
+                            np.sym = ps;
+                            x.replace(o, np);
+                            replaced.Add(o.sym.p);
+                        }
+                    }
+                }
+                var stillUsed = new HashSet<long>();
+                foreach (var x in m.list()) if (x.instr) foreach (var o in x.srcs().Concat(x.dsts())) if (o.kind is 1 or 2) stillUsed.Add(o.sym.@base.p);
+                foreach (var sp in replaced) if (!stillUsed.Contains(sp)) m.free(m.sy(sp));
+            }
+        }
         CodegenBack.back(m);
         // Undo MdmAdjustRegParams (Frame.cs:81) calling m.exposed(v) on register parameters:
         // if no operand in the function takes &p (kind 3) or an LEA referencing p (kind 5), clear b9 & 2 so Globregs does not treat p as address-taken.
