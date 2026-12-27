@@ -30,7 +30,7 @@
   </PropertyGroup>
   <ItemGroup>
     <RuntimeHostConfigurationOption Include="System.Runtime.TieredCompilation.CallCountingDelayMs" Value="0" />
-    <Compile Include="base/*.cs;rc/**/*.cs;model/*.cs;scripts/*.cs;test/*.cs;*.cs" />
+    <Compile Include="base/*.cs;../compilers/msvc2012/rc/**/*.cs;../compilers/msvc2012/model/*.cs;../compilers/msvc2012/scripts/*.cs;test/*.cs;*.cs" />
     <Using Include="Py" Static="true" />
     <Using Include="System.Int128" Alias="Int" />
   </ItemGroup>

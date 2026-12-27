@@ -38,13 +38,13 @@ public static class ccmap {
     /// <summary>the table of the modules in README.md, between the marks `modules`: read = read, checked or proved; rebuilt = proved, or named in a model of src/model. The test results stand in docs/compiler/map/tests.tsv (set, right, all, date, written by hand)</summary>
     static void readme(System.Func<string, string> R, Lst<(string ch, string va, string name, long size, string st)> T) {
         const string BEGIN = "<!-- modules: written by `bin/rc ccmap`, do not edit -->", END = "<!-- end of modules -->"; string file = R("README.md"), text = System.IO.File.ReadAllText(file); int i = text.IndexOf(BEGIN), j = text.IndexOf(END); if (i < 0 || j < i) { print("README.md has no marks for the table"); return; }
-        var models = new System.Collections.Generic.HashSet<string>(System.IO.Directory.GetFiles(R("src/model"), "*.cs").SelectMany(f => System.Text.RegularExpressions.Regex.Matches(System.IO.File.ReadAllText(f), @"[A-Za-z_][A-Za-z_0-9]{3,}|\b10[0-9a-f]{6}\b").Select(x => x.Value)));
+        var models = new System.Collections.Generic.HashSet<string>(System.IO.Directory.GetFiles(rcpath.in_compiler("model"), "*.cs").SelectMany(f => System.Text.RegularExpressions.Regex.Matches(System.IO.File.ReadAllText(f), @"[A-Za-z_][A-Za-z_0-9]{3,}|\b10[0-9a-f]{6}\b").Select(x => x.Value)));
         bool built((string ch, string va, string name, long size, string st) x) { string w = x.name.Split("::")[^1].Split('<')[0]; return x.st == "proved" || models.Contains(x.va) || w.Length > 5 && models.Contains(w); }
         var o = new System.Text.StringBuilder(BEGIN + "\n| Module of the compiler | Read | Rebuilt |\n|---|---|---|\n");
         string share(System.Collections.Generic.IEnumerable<(string ch, string va, string name, long size, string st)> q) { var Q = q.ToList(); double b = Q.Sum(x => x.size); return b == 0 ? "- | -" : F("%.0f %% | %.0f %%", 100 * Q.Where(x => x.st is "proved" or "checked" or "read").Sum(x => x.size) / b, 100 * Q.Where(built).Sum(x => x.size) / b); }
         for (int k = 0; k < CH.Length; k++) o.Append($"| {CH[k].no} {SHORT[k]} | {share(T.Where(x => x.ch == CH[k].no))} |\n");
         o.Append($"| **02 to 21 together (code generation)** | {share(T.Where(x => x.ch != "01" && x.ch != "22"))} |\n| Front end (c1xx.dll) | 0 % | 0 % |\n");
-        string tests = R("docs/compiler/map/tests.tsv"); if (System.IO.File.Exists(tests)) {
+        string tests = rcpath.in_compiler("docs/map/tests.tsv"); if (System.IO.File.Exists(tests)) {
             o.Append("\n| Test of the forward model | Right | Of | Share | Date |\n|---|---|---|---|---|\n");
             foreach (string l in lines(tests)) { var c = l.Split('\t'); if (c.Length >= 4 && !l.StartsWith('#')) o.Append($"| {c[0]} | {F("%d", int64(c[1]))} | {F("%d", int64(c[2]))} | {F("%.1f %%", 100.0 * int64(c[1]) / int64(c[2]))} | {c[3]} |\n"); }
         }
@@ -56,8 +56,8 @@ public static class ccmap {
         var FN = new Dict<string, (string name, long size)>(Py.lines(R("local/c2decomp/functions.tsv")).Skip(1).Select(x => x.Split('\t')).Select(x => (x[0], (x[2], int64(x[1])))));
         var D = Json.obj(R("runs/low/passmap.json")); long n = (long)D["n"]; var at = D["at"].As<Obj>()!;
         var S = new Dict<string, (string st, string where, string rem)>();
-        if (System.IO.File.Exists(R("docs/compiler/map/status.tsv"))) foreach (string l in lines(R("docs/compiler/map/status.tsv"))) { var x = l.Split('\t'); if (x.Length > 1 && x[0].Length == 8) S[x[0]] = (x[1], x.Length > 2 ? x[2] : "", x.Length > 3 ? x[3] : ""); }
-        string notes = string.Join("\n", new[] { "rc_passes", "gopt", "lower", "regalloc_sched", "encode", "frontend", "pipeline" }.Where(x => x != "pipeline").Select(x => read(R($"docs/compiler/{x}.md"))));
+        if (System.IO.File.Exists(rcpath.in_compiler("docs/map/status.tsv"))) foreach (string l in lines(rcpath.in_compiler("docs/map/status.tsv"))) { var x = l.Split('\t'); if (x.Length > 1 && x[0].Length == 8) S[x[0]] = (x[1], x.Length > 2 ? x[2] : "", x.Length > 3 ? x[3] : ""); }
+        string notes = string.Join("\n", new[] { "rc_passes", "gopt", "lower", "regalloc_sched", "encode", "frontend", "pipeline" }.Where(x => x != "pipeline").Select(x => read(rcpath.in_compiler($"docs/{x}.md"))));
         var word = new Set<string>(re.compile(@"[A-Za-z_][A-Za-z_0-9]*").findall(notes).Select(x => (string)x));
         string nm(string v) => FN.TryGet(v, out var f) ? f.name : v;
         var byPass = new Dict<string, string>(); var byDriver = new Dict<string, string>();
@@ -77,12 +77,12 @@ public static class ccmap {
             L.Add((k.Item1, (long)r["first"], k.Item2, va, (long)r["n"], s.Item1, s.Item2, s.Item3));
         }
         var T = L.OrderBy(x => x.ch, StringComparer.Ordinal).ThenBy(x => x.first).ToLst();
-        System.IO.Directory.CreateDirectory(R("docs/compiler/map"));
-        using (var w = writer(R("docs/compiler/map/routines.tsv"), more: false, crlf: false)) {
+        System.IO.Directory.CreateDirectory(rcpath.in_compiler("docs/map"));
+        using (var w = writer(rcpath.in_compiler("docs/map/routines.tsv"), more: false, crlf: false)) {
             w.WriteLine("chapter\tpass\taddress\troutine\tbytes\tsources\tstatus\twhere\tremark");
             foreach (var x in T) w.WriteLine($"{x.ch}\t{x.pass}\t{x.va}\t{nm(x.va)}\t{FN[x.va].size}\t{100 * x.srcs / n}%\t{x.st}\t{x.where}\t{x.rem}");
         }
-        using (var w = writer(R("docs/compiler/map/README.md"), more: false, crlf: false)) {
+        using (var w = writer(rcpath.in_compiler("docs/map/README.md"), more: false, crlf: false)) {
             w.WriteLine("# The map of the compiler\n");
             w.WriteLine($"Every routine of the back end (c2.dll 17.00.61030) that runs when {n} known sources are compiled, in the compiler's own order. Written by `bin/rc ccmap` from the recording of `bin/rc passmap` (at the first call of a");
             w.WriteLine("routine the chain of its callers) and from `status.tsv`, which is kept by hand. A routine called from several passes stands where it is called first most often. `routines.tsv` has one line per routine.\n");

@@ -7,7 +7,7 @@ public static class passdiff {
     static readonly Lazy<Lst<(string name, long va)>> PASS = new(() => {
         var o = new Lst<(string, long)>(); var had = new Set<string>(); string? only = env("PD_PASS");
         var want = on(only) ? new Set<string>(only!.Split(',')) : null;
-        foreach (string l in lines(rcpath.in_project("docs/compiler/map/routines.tsv"))) {
+        foreach (string l in lines(rcpath.in_compiler("docs/map/routines.tsv"))) {
             var x = l.Split('\t'); if (x.Length < 7 || x[0] == "chapter") continue;
             if (want is not null ? want.Has(x[3]) && had.Add(x[2]) : string.CompareOrdinal(x[0], "03") >= 0 && string.CompareOrdinal(x[0], "20") <= 0 && x[1] == x[3] && !x[3].StartsWith("FUN_") && !x[3].StartsWith("switchD") && int64(x[4]) >= 60 && had.Add(x[2])) o.Add((x[3], int64(x[2], 16)));
         }

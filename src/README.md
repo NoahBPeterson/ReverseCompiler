@@ -4,10 +4,11 @@ One program, `bin/rc.exe`; `bin/rc NAME arguments` runs the module or script NAM
 
 | Folder | Content |
 |---|---|
-| `rc/` | the reader and the tools around it: one static class per module, `docs/MODULES.md` lists them. Big modules are split over several files of the same `partial` class (`rclow.cs`, `rclow.b.cs`, ..); `*.types.cs` hold classes that several modules share |
-| `scripts/` | measuring and looking, namespace `scripts`, one class per command |
 | `base/` | the library everything is written with (`Py`, `Lst`, `Dict`, `Set`, `Val`, `Obj`, `Rx`, `Bytes`, `Fmt`, `Json`, `Pool`, `capstone` ..) |
 | `test/` | comparison with the Python version in `rc/` and `scripts/` of the project folder |
+| `../compilers/msvc2012/model/` | forward model of `c2.dll 17.00.61030` |
+| `../compilers/msvc2012/rc/` | the MSVC 2012 reader and the tools around it: one static class per module, `docs/MODULES.md` lists them. Big modules are split over several files of the same `partial` class (`rclow.cs`, `rclow.b.cs`, ..); `*.types.cs` hold classes that several modules share |
+| `../compilers/msvc2012/scripts/` | measuring and looking for MSVC 2012, namespace `scripts`, one class per command |
 
     dotnet publish src          builds bin/rc.exe with native code (about 10 seconds)
     dotnet build src            only checks that everything compiles
@@ -21,7 +22,7 @@ processes of a heavy run (2 without it).
 - A command is a static class with `public static void main(Lst<string> argv)`; it is found by its name, nothing has to be registered. The `<summary>` of the class says what it does and which arguments it takes; `bin/rc modlist`
   makes `docs/MODULES.md` from the first sentence.
 - Work over several processes: `Pool.map("rcfoo.job", items, n)`. The job is a static method with one parameter of type `Val`; argument and result travel as JSON.
-- A rule of the reader names the compiler routine it inverts, with its address, in a remark above the code and in `docs/compiler/rc_passes.md` (`docs/METHOD.md`).
+- A rule of the reader names the compiler routine it inverts, with its address, in a remark above the code and in `compilers/msvc2012/docs/rc_passes.md` (`docs/METHOD.md`).
 - The remarks `// module.py:LINE` above functions name the place in the Python version the function was made from. New functions have none.
 
 ## Conventions

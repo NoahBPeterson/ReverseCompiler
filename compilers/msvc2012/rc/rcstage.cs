@@ -53,7 +53,7 @@ public static partial class rcstage {
 
         """;
     public static readonly string OUT = rcpath.in_project("runs");
-    public static string OPN = rcpath.in_project("data/opnames.json");
+    public static string OPN = rcpath.in_compiler("data/opnames.json");
     // pass boundaries in pipeline order (docs/compiler/rc_passes.md section 1); a boundary a function does not pass
     // (Schedule with exception handling, ...) is simply absent
     public static readonly Lst<string> POINTS = ["dop2_InitialOptsAndSetup:enter", "GlobalOptimize:enter", "GlobalOptimize:leave", "Lower:enter",

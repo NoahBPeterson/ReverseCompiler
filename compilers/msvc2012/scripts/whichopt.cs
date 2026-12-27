@@ -6,9 +6,9 @@ public static class whichopt {
     /// <summary>the names of the options, read from the source of the lifter and the modules that write its text</summary>
     public static Lst<string> options() {
         var O = new Set<string>();
-        foreach (var p in listdir(rcpath.in_project("src/rc")))
+        foreach (var p in listdir(rcpath.in_compiler("rc")))
             if (re.match(@"(rclow|rckeep|rcvar|rcszo|rcloop|rcobj|rcscope)\.(\w+\.)?cs$", p) is not null) {
-                string t = read(rcpath.in_project("src/rc/" + p));
+                string t = read(rcpath.in_compiler("rc/" + p));
                 foreach (var k in GET.findall(t).Concat(ON.findall(t))) O.Add(k);
             }
         O.Remove("types");

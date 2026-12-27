@@ -4,7 +4,7 @@ namespace scripts;
 /// but not defined, these are looked up only when the program runs (src and the copies in agents; after every merge)</summary>
 public static class names {
     public static void main(Lst<string> argv) {
-        var D = argv.Count > 0 ? argv : ["src", .. listdir(rcpath.in_project("agents")).Select(a => $"agents/{a}/src").Where(d => Directory.Exists(rcpath.in_project(d)))]; long n = 0;
+        var D = argv.Count > 0 ? argv : [rcpath.COMPILER, "src", .. listdir(rcpath.in_project("agents")).Select(a => $"agents/{a}/src").Where(d => Directory.Exists(rcpath.in_project(d)))]; long n = 0;
         foreach (var d in D) {
             var P = new Lst<string>(); string dir = rcpath.in_project(d);
             foreach (var sub in new[] { "", "/rc", "/scripts", "/test", "/base" }) if (Directory.Exists(dir + sub)) P.Extend(listdir(dir + sub).Where(f => f.EndsWith(".cs")).Select(f => $"{sub}/{f}".LStrip("/")));

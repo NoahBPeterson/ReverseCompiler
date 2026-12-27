@@ -11,7 +11,7 @@ public static class modlist {
         ("Older reader v14f and its analysis tools (still used by the tests, not developed further)", "rcdec rcemit rcsearch rcpairs rccat rcdefects rcstage rcwhy rcblock rcnum rcplace rcflip rcconst"),
     ];
     /// <summary>the names of the files of a folder below src/ without the parts of a module (rclow.b.cs) and its types</summary>
-    static Lst<string> files(string dir) => listdir($"{rcpath.ROOT}/src/{dir}").Where(p => p.EndsWith(".cs") && p.CountOf(".") == 1).Select(p => p.Cut(null, -3)).ToLst();
+    static Lst<string> files(string dir) => listdir(rcpath.in_compiler(dir)).Where(p => p.EndsWith(".cs") && p.CountOf(".") == 1).Select(p => p.Cut(null, -3)).ToLst();
 
     static string first(string k) {
         string s = " ".Join(Commands.Doc(k).SplitBy("\n\n")[0].Words());
@@ -29,7 +29,7 @@ public static class modlist {
             T.Add("");
         }
         if (have.Count > 0) T.Extend(["## Others", "", "| Module | Purpose |", "|---|---|", .. sorted(have).Select(row), ""]);
-        T.Extend(["## scripts", "", "Measuring and looking (src/scripts). They run from any folder: `bin/rc NAME ..`; results go to `runs/low/`.", "", "| Script | Use |", "|---|---|"]);
+        T.Extend(["## scripts", "", $"Measuring and looking ({rcpath.COMPILER}/scripts). They run from any folder: `bin/rc NAME ..`; results go to `runs/low/`.", "", "| Script | Use |", "|---|---|"]);
         T.Extend(files("scripts").Select(row));
         return T;
     }

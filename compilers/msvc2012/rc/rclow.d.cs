@@ -1471,7 +1471,7 @@ public static partial class rclow {
     // rclow.py:7298
     public static Dict<string, Lst<Obj>> vecops() {
         if (_VEC.Count == 0)
-            foreach (var (k, v) in Json.obj(rcpath.in_project("data/vecops.json")).Sub("one").Items) _VEC[k] = new(v.As<Lst<Val>>()!.Select(d => d.As<Obj>()!));
+            foreach (var (k, v) in Json.obj(rcpath.in_compiler("data/vecops.json")).Sub("one").Items) _VEC[k] = new(v.As<Lst<Val>>()!.Select(d => d.As<Obj>()!));
         return _VEC;
     }
 
@@ -1479,7 +1479,7 @@ public static partial class rclow {
     // rclow.py:7308
     public static Dict<string, long> intrinsics() {
         if (_INTR.Count == 0)
-            foreach (var (k, v) in Json.obj(rcpath.in_project("data/intrin.json")).Items)
+            foreach (var (k, v) in Json.obj(rcpath.in_compiler("data/intrin.json")).Items)
                 foreach (var d in v.As<Lst<Val>>()!) _INTR.SetDefault(d.As<Obj>()!.Str("name"), int64(k));
         return _INTR;
     }

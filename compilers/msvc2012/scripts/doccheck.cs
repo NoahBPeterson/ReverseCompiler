@@ -6,8 +6,8 @@ public static class doccheck {
     static bool exists(string q) => File.Exists(rcpath.ROOT + "/" + q) || Directory.Exists(rcpath.ROOT + "/" + q);
 
     public static void main(Lst<string> argv) {
-        var D = new Lst<string> { "README.md", "CLAUDE.md", "AGENTS.md", "data/README.md", "local/README.md", "agents/README.md", "agents/BRIEF.md" } + glob("docs") + glob("docs/compiler") +
-            flat(listdir(rcpath.ROOT + "/docs/compiler").Where(d => Directory.Exists($"{rcpath.ROOT}/docs/compiler/{d}")).Select(d => glob("docs/compiler/" + d))) + new Lst<string> { "docs/history/README.md" };
+        var D = new Lst<string> { "README.md", "CLAUDE.md", "AGENTS.md", "data/README.md", "local/README.md", "agents/README.md", "agents/BRIEF.md" } + glob("docs") + glob($"{rcpath.COMPILER}/docs") +
+            flat(listdir(rcpath.in_compiler("docs")).Where(d => Directory.Exists(rcpath.in_compiler($"docs/{d}"))).Select(d => glob($"{rcpath.COMPILER}/docs/{d}"))) + new Lst<string> { "docs/history/README.md" };
         if (exists("src/README.md")) D.Add("src/README.md");
         var bad = new Dict<string, Lst<string>>();
         foreach (var p in D) {
@@ -19,7 +19,7 @@ public static class doccheck {
             }
             foreach (var m in re.finditer(@"`(rc\w+|dop2|heavy|first|pdbfull|c2read|c2asm|devcalls|extbuild)\.(py|cs)`", s)) {
                 string q = $"{m.g(1)}.{m.g(2)}";
-                if (!(m.g(2) == "py" ? new[] { "rc", "scripts" } : ["src/rc", "src/scripts"]).Any(d => exists($"{d}/{q}"))) bad.SetDefault(q, () => []).Add(p);
+                if (!(m.g(2) == "py" ? new[] { "rc", "scripts" } : [$"{rcpath.COMPILER}/rc", $"{rcpath.COMPILER}/scripts"]).Any(d => exists($"{d}/{q}"))) bad.SetDefault(q, () => []).Add(p);
             }
             foreach (var m in re.finditer(@"\bbin/rc(?:\.exe)? ([a-z]\w+)", s))
                 if (m.g(1) is not ("help" or "worker") && Commands.Find(m.g(1)) is null) bad.SetDefault("bin/rc " + m.g(1), () => []).Add(p);

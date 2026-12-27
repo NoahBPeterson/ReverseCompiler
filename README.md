@@ -13,7 +13,7 @@ first text already, without any search. Details and next steps: `docs/STATUS.md`
 ## Progress by module
 
 The compiler is first rebuilt forwards, module by module, and compared with the real one; the way back is built on that. Shares are by code size and count only routines that run for 417 known functions.
-**Read** = every branch of the routine is written down. **Rebuilt** = the routine is part of the model in `src/model/`; this is an upper limit, single branches can still be missing. Modules 02 to 04 are now connected to the whole chain (`BytesFromStream`), from the front end's stream to finished bytes and unwind/exception tables.
+**Read** = every branch of the routine is written down. **Rebuilt** = the routine is part of the model in `compilers/msvc2012/model/`; this is an upper limit, single branches can still be missing. Modules 02 to 04 are now connected to the whole chain (`BytesFromStream`), from the front end's stream to finished bytes and unwind/exception tables.
 
 <!-- modules: written by `bin/rc ccmap`, do not edit -->
 | Module of the compiler | Read | Rebuilt |
@@ -79,7 +79,7 @@ The forward model targets everything in `c2.dll` that determines a function's ma
 | understand the reader | `docs/ARCHITECTURE.md`, `docs/MODULES.md` |
 | look up a command, a data structure or an opcode | `docs/REFERENCE.md` |
 | avoid what already went wrong | `docs/PITFALLS.md` |
-| know what the compiler does | `docs/compiler/README.md`, above all `docs/compiler/rc_passes.md` |
+| know what the compiler does | `compilers/msvc2012/docs/README.md`, above all `compilers/msvc2012/docs/rc_passes.md` |
 | take the method to another game | `docs/PORTING.md` |
 | see how it came about | `docs/history/README.md` |
 | set up the reminders of a longer session | `docs/REMINDERS.md` |
@@ -100,17 +100,18 @@ prints the C++ found for one function and the number of instructions that differ
 
 lifts 300 random functions without search and prints the share of exact ones by size (results in `runs/low/try1.json`).
 
-`bin/rc` alone lists all commands. A command is a module of `src/rc/` or a script of `src/scripts/` with the same name; the first lines of that file say what it does and which arguments it takes.
+`bin/rc` alone lists all commands. A command is a module of `compilers/msvc2012/rc/` or a script of `compilers/msvc2012/scripts/` with the same name; the first lines of that file say what it does and which arguments it takes.
 
 ## Folders
 
 | Folder | Content |
 |---|---|
-| `src/` | the program, C#: `rc/` the reader and all tools around it, one flat folder of modules (`rcpath` is the only place that knows where things lie), `scripts/` measuring and looking, `base/` the library both use, `test/` the comparison with the Python version |
+| `compilers/` | compiler-version-specific implementations; `compilers/msvc2012/` is the baseline (`cl 17.00.61030` x64): `model/` (forward model of `c2.dll`), `rc/` (reverse compiler and tools, with `rcpath` as the path hub), `scripts/` (analysis and verification scripts), `docs/` (pass docs and routine/test maps), `data/` (compiler tables) |
+| `src/` | shared C# entry point and runtime: `Main.cs`, `Commands.cs`, `rc.csproj`, `base/` (shared utilities), `test/` (comparison with the Python reference) |
 | `bin/` | the built program; not in the repository |
-| `rc/`, `scripts/` | the older version in Python, from which `src/` was made (2026-12-24). Frozen: it is the reference for `src/test/`, new rules go into `src/` only |
-| `docs/` | documentation; `docs/compiler/` what is known about the compiler, `docs/history/` logs and older notes |
-| `data/` | small tables the reader loads, and the samples (`data/README.md`) |
+| `rc/`, `scripts/` | the older version in Python, from which `src/` was made (2026-12-24). Frozen: it is the reference for `src/test/`, new rules go into `compilers/` only |
+| `docs/` | project-wide documentation (`STATUS.md`, `FORWARD.md`, `ARCHITECTURE.md`, `MODULES.md`, `history/`) |
+| `data/` | target-binary tables and samples (`data/README.md`) |
 | `agents/` | working copies for parallel work (`agents/README.md`) |
 | `runs/` | results; every run writes a new file here |
 | `local/` | private: compiler, decompiled compiler, game, debug files, known sources. Never publish |

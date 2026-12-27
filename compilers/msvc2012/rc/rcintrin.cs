@@ -16,7 +16,7 @@ public static partial class rcintrin {
         """;
     // rcintrin.py:14
     public static readonly string INCD = rcpath.in_project("local/vs2012/Program Files/Microsoft Visual Studio 11.0/VC/include");
-    public static string OUT = rcpath.in_project("data/intrin.json");
+    public static string OUT = rcpath.in_compiler("data/intrin.json");
     public const string HEAD = "#include <intrin.h>\n#include <math.h>\n#include <string.h>\n#include <stdlib.h>\n#include <wchar.h>\n";
     static readonly Lst<string> FLAGS = ["/O2", "/GS-", "/MD", "/EHsc", "/w"];
     /// <summary>prototypes from outside those headers: result, name, types of the arguments</summary>

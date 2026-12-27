@@ -17,6 +17,10 @@ public static class rcpath {
         string p = in_project("local/capstone/capstone.dll"); if (File.Exists(p)) return p;
         return env("RC_CAPSTONE") ?? throw new RuntimeError("capstone.dll: put it into local/capstone/ or name it in RC_CAPSTONE");
     }
+    /// <summary>baseline compiler folder relative to project root</summary>
+    public const string COMPILER = "compilers/msvc2012";
+    /// <summary>absolute path of a path relative to the active compiler folder, with forward slashes</summary>
+    public static string in_compiler(string rel = "") => in_project(rel == "" ? COMPILER : COMPILER + "/" + rel);
     /// <summary>absolute path of a path relative to the project, with forward slashes</summary>
     public static string in_project(string rel = "") => RUNS is not null && (rel == "runs" || rel.StartsWith("runs/", StringComparison.Ordinal)) ? RUNS + rel[4..] : ROOT + "/" + rel;
     /// <summary>another folder in place of runs/ (RC_RUNS), for trials that must not touch kept results; null: none</summary>

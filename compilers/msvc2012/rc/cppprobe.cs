@@ -9,7 +9,7 @@
 ///   rc cppprobe show TEXT                                           probes whose key contains TEXT: source and code
 ///   rc cppprobe lookup "cmp ecx, edx | cmovl edx, ecx | mov eax, edx | ret 0"</summary>
 public static partial class cppprobe {
-    public static readonly string PROBES = rcpath.in_project("data/probes.jsonl");                      // one line per probe: key, family, source, code
+    public static readonly string PROBES = rcpath.in_compiler("data/probes.jsonl");                      // one line per probe: key, family, source, code
     public static readonly string INDEX = rcpath.in_project("runs/probes_index.json");                  // code -> keys; made from PROBES when missing
     public static readonly Lst<string> FLAGS = ["/O2", "/GS-", "/MD", "/EHsc", "/GR"];
 

@@ -15,7 +15,7 @@ public static partial class rcvec {
 
         """;
     /// <summary>the table that `make` writes</summary>
-    public static string OUT = rcpath.in_project("data/vecops.json");
+    public static string OUT = rcpath.in_compiler("data/vecops.json");
     public static readonly Lst<string> VEC = ["__m128", "__m128d", "__m128i"];
     public static readonly Set<string> MOVES = ["movaps", "movapd", "movdqa", "movups", "movupd", "movdqu", "ret", "mov", "lea"];
     public static readonly Lst<string> FLAGS = ["/O2", "/GS-", "/MD", "/EHsc", "/GR"];
@@ -117,7 +117,7 @@ public static partial class rcvec {
 
     // rcvec.py:107
     public static void make() {
-        var D = Json.obj(rcpath.in_project("data/intrin.json"));
+        var D = Json.obj(rcpath.in_compiler("data/intrin.json"));
         Lst<(long, string)> L = []; Dict<long, Obj> by = new();
         foreach (var v in D.Values)
             foreach (var q in v.As<Lst<Val>>()!) {

@@ -46,12 +46,12 @@ public static class audit1 {
     public static void main(Lst<string> argv) {
         string R = rcpath.in_project("");
         var AG = listdir(R + "agents").Select(a => $"{R}agents/{a}/notes.md").Where(File.Exists);
-        string notes = read(R + "docs/compiler/rc_passes.md") + "".Join(AG.Select(read));
+        string notes = read(rcpath.in_compiler("docs/rc_passes.md")) + "".Join(AG.Select(read));
         var NAMES = set(lines(R + "local/c2decomp/functions.tsv").Where(l => l.CountOf("\t") > 3).Select(l => l.SplitBy("\t")[2]).Where(n => re.fullmatch("[A-Z][a-z]+[A-Za-z]*[A-Z][A-Za-z]*", n) is not null));
         var @out = new Dict<string, (Set<string> r, Set<string> at, string doc)>();
         foreach (var mod in "rclow rcvar rckeep rcloop rcobj rcscope rcdtor rcjoin rcsub rcfn rcread rcalt rcwhole rcframe".Words())
-            foreach (var f in listdir(R + "src/rc").Where(x => x == mod + ".cs" || x.StartsWith(mod + ".") && x.EndsWith(".cs") && !x.EndsWith(".types.cs"))) {
-                var L = read(R + "src/rc/" + f).SplitBy("\n"); var F_ = functions(L);
+            foreach (var f in listdir(rcpath.in_compiler("rc")).Where(x => x == mod + ".cs" || x.StartsWith(mod + ".") && x.EndsWith(".cs") && !x.EndsWith(".types.cs"))) {
+                var L = read(rcpath.in_compiler("rc/" + f)).SplitBy("\n"); var F_ = functions(L);
                 foreach (var (i, ln) in enumerate(L, 1))
                     foreach (var m in OPT.finditer(ln)) {
                         string k = next(m.groups().Where(x => on(x)).Select(x => x!));
