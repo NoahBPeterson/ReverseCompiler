@@ -1,15 +1,8 @@
-# set	right	all	date; the first lines: same bytes as the real compiler, from behind the inliner to the end (`bin/rc prove BytesFromFront ... deep=1`)
-Known functions, from behind the inliner to the bytes	417	417	2026-12-26
-Files with 1,428 more functions, same way	1428	1428	2026-12-26
-Randomly generated functions, same way	21129	21130	2026-12-26
-Module 02 alone, known functions	417	417	2026-12-26
-Module 02 alone, the files with 1,428 more functions	1428	1428	2026-12-26
-Functions of the test program, same way	2573	2573	2026-12-26
-Probe functions for single branches, same way	9119	9119	2026-12-26
-Module 02 alone, functions of the test program	2575	2575	2026-12-26
-From the front end's stream to the bytes, known functions	417	417	2026-12-27
-From the front end's stream to the bytes, ref_j2 (480 functions)	480	480	2026-12-27
-From the front end's stream to the bytes, files with 1,428 more functions	1428	1428	2026-12-27
-From the front end's stream to the bytes, exception, inline, intrinsic and reader probes	193	193	2026-12-27
-From the front end's stream to the bytes, functions of the test program (more1)	2574	2574	2026-12-27
-From the front end's stream to the bytes, randomly generated functions (t13)	21129	21130	2026-12-27
+# set	right	all	(current single-build verification results)
+From the front end's stream to the bytes, known functions (`t42c..f`)	417	417
+From the front end's stream to the bytes, `ref_j2` (`j1.lst`)	480	480
+From the front end's stream to the bytes, extra files (`j2.lst`)	1428	1428
+From the front end's stream to the bytes, exception/SEH/inline/intrinsic/reader probes	193	193
+From the front end's stream to the bytes, test program (`more1.lst`)	2574	2574
+From the front end's stream to the bytes, randomly generated (`t13.lst`)	21129	21130
+Single-branch probes, behind the inliner to the bytes (`BytesFromFront`)	9119	9119

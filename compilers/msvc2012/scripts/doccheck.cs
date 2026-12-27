@@ -6,8 +6,8 @@ public static class doccheck {
     static bool exists(string q) => File.Exists(rcpath.ROOT + "/" + q) || Directory.Exists(rcpath.ROOT + "/" + q);
 
     public static void main(Lst<string> argv) {
-        var D = new Lst<string> { "README.md", "CLAUDE.md", "AGENTS.md", "data/README.md", "local/README.md", "agents/README.md", "agents/BRIEF.md" } + glob("docs") + glob($"{rcpath.COMPILER}/docs") +
-            flat(listdir(rcpath.in_compiler("docs")).Where(d => Directory.Exists(rcpath.in_compiler($"docs/{d}"))).Select(d => glob($"{rcpath.COMPILER}/docs/{d}"))) + new Lst<string> { "docs/history/README.md" };
+        var D = new Lst<string> { "README.md", "CLAUDE.md", "AGENTS.md", "data/README.md", "local/README.md", "agents/README.md", "agents/BRIEF.md", $"{rcpath.COMPILER}/README.md" } + glob("docs") + glob($"{rcpath.COMPILER}/docs") +
+            flat(listdir(rcpath.in_compiler("docs")).Where(d => Directory.Exists(rcpath.in_compiler($"docs/{d}"))).Select(d => glob($"{rcpath.COMPILER}/docs/{d}")));
         if (exists("src/README.md")) D.Add("src/README.md");
         var bad = new Dict<string, Lst<string>>();
         foreach (var p in D) {

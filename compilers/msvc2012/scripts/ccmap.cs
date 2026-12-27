@@ -45,8 +45,8 @@ public static class ccmap {
         for (int k = 0; k < CH.Length; k++) o.Append($"| {CH[k].no} {SHORT[k]} | {share(T.Where(x => x.ch == CH[k].no))} |\n");
         o.Append($"| **02 to 21 together (code generation)** | {share(T.Where(x => x.ch != "01" && x.ch != "22"))} |\n| Front end (c1xx.dll) | 0 % | 0 % |\n");
         string tests = rcpath.in_compiler("docs/map/tests.tsv"); if (System.IO.File.Exists(tests)) {
-            o.Append("\n| Test of the forward model | Right | Of | Share | Date |\n|---|---|---|---|---|\n");
-            foreach (string l in lines(tests)) { var c = l.Split('\t'); if (c.Length >= 4 && !l.StartsWith('#')) o.Append($"| {c[0]} | {F("%d", int64(c[1]))} | {F("%d", int64(c[2]))} | {F("%.1f %%", 100.0 * int64(c[1]) / int64(c[2]))} | {c[3]} |\n"); }
+            o.Append("\n| Test of the forward model | Right | Of | Share |\n|---|---|---|---|\n");
+            foreach (string l in lines(tests)) { var c = l.Split('\t'); if (c.Length >= 3 && !l.StartsWith('#')) o.Append($"| {c[0]} | {F("%d", int64(c[1]))} | {F("%d", int64(c[2]))} | {F("%.1f %%", 100.0 * int64(c[1]) / int64(c[2]))} |\n"); }
         }
         System.IO.File.WriteAllText(file, text[..i] + o + text[j..]);
     }
