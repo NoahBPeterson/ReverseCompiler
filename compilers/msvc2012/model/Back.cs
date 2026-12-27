@@ -4,10 +4,127 @@ namespace model;
 /// First question for every pass: is its own output such a list? (`PV_TWICE=1 rc prove PASS ..`: the model of the pass runs twice.) These classes ask it for several passes at once</summary>
 /// <summary>behind the frame's code: flow, final lowering, late optimizer, flow again, clean-up and scheduler</summary>
 public static class TailBehindFrame { public const long at = 0x10091c10; public const string until = "dop2_EncodeAndRelated"; public const bool chain = true; public static void run(Mem m) => ToBytes.from(m, 4, 8); }
+/// <summary>TailBehindFrame with LoFinalRunAtEndBack + ScheduleBack + MscCleanBack applied to the output before re-running TailBehindFrame.</summary>
+public static class TailBehindFrameBack {
+    public const long at = 0x10091c10; public const string until = "dop2_EncodeAndRelated"; public const bool chain = true;
+    public static void run(Mem m) { ToBytes.from(m, 4, 8); LoFinalRunAtEndBack.back(m); ScheduleBack.back(m); MscCleanBack.back(m); ToBytes.from(m, 4, 8); }
+}
 /// <summary>the same without the first flow steps: from the final lowering on</summary>
 public static class TailFromFinish { public const long at = 0x10091c90; public const string until = "dop2_EncodeAndRelated"; public const bool chain = true; public static void run(Mem m) => ToBytes.from(m, 5, 8); }
 /// <summary>the last flow steps, clean-up and scheduler</summary>
 public static class TailFromFlow { public const long at = 0x100486d0; public const string until = "dop2_EncodeAndRelated"; public const bool chain = true; public static void run(Mem m) => ToBytes.from(m, 6, 8); }
+/// <summary>TailFromFlow with LoFinalRunAtEndBack + ScheduleBack + MscCleanBack applied before re-running passes 6..8.</summary>
+public static class TailFromFlowBack {
+    public const long at = 0x100486d0; public const string until = "dop2_EncodeAndRelated"; public const bool chain = true;
+    public static void run(Mem m) { ToBytes.from(m, 6, 8); LoFinalRunAtEndBack.back(m); ScheduleBack.back(m); MscCleanBack.back(m); ToBytes.from(m, 6, 8); }
+}
+/// <summary>dop2_PreEncode 10092050 backwards (MscClean + Schedule + LoFinalRunAtEnd).</summary>
+public static class PreEncodeBack {
+    public const long at = 0x10092050; public const string until = "dop2_EncodeAndRelated"; public const bool chain = true;
+    public static void run(Mem m) { dop2_PreEncode.run(m); LoFinalRunAtEndBack.back(m); ScheduleBack.back(m); MscCleanBack.back(m); dop2_PreEncode.run(m); }
+}
+
+/// <summary>MscClean 1013fa90 backwards: when MscClean would modify an instruction after ScheduleBack, reorder within the stretch (respecting DAG dependences) so MscClean leaves it alone and Schedule still produces the same result.</summary>
+public static class MscCleanBack {
+    static string sig(Tu t) => $"{t.op:x}:{t.type:x}:{string.Join(",", t.srcs().Select(o => $"{o.kind:x}:{(o.kind == 1 ? o.phys.p : o.kind == 7 ? o.val : o.kind == 6 ? o.disp : o.sym.p):x}"))}";
+    static HashSet<long> modified(Mem m) {
+        var before = new Dictionary<long, string>();
+        foreach (var t in m.list()) if (t.instr) before[t.p] = sig(t);
+        var keep = m.mark();
+        MscClean.run(m);
+        var after = new Dictionary<long, string>();
+        foreach (var t in m.list()) if (t.instr) after[t.p] = sig(t);
+        m.reset(keep);
+        var diff = new HashSet<long>();
+        foreach (var (p, s) in before) if (!after.TryGetValue(p, out var s2) || s2 != s) diff.Add(p);
+        return diff;
+    }
+    public static void back(Mem m) {
+        var dirty = modified(m);
+        if (dirty.Count == 0) return;
+        Schedule.initialize(m); var P = new Schedule.Edges(m);
+        var last = m.first; while (last.op != Schedule.PROLOGUE) last = last.next;
+        var x = last.next;
+        while (x.op != Schedule.END) {
+            var first = x; var tail = Schedule.end(first); x = tail.next;
+            if (Schedule.worth(first, tail)) {
+                var list = new List<Tu>(); for (var t = first; ; t = t.next) { list.Add(t); if (t == tail) break; }
+                if (list.Any(t => dirty.Contains(t.p))) tail = fixStretch(m, P, last, list, tail.next, dirty);
+            }
+            Schedule.tie(last, first = last.next); last = tail;
+        }
+        Schedule.tie(last, x); P.restore();
+    }
+    static Tu fixStretch(Mem m, Schedule.Edges P, Tu last, List<Tu> cur, Tu next, HashSet<long> dirty) {
+        void link(List<Tu> L) { var p = last; foreach (var t in L) { Schedule.tie(p, t); p = t; } Schedule.tie(p, next); }
+        List<Tu> forward(List<Tu> L) {
+            link(L); var keep = m.mark(); var got = new List<Tu>();
+            var z = new Stretch(m, new Dag(m, L[0], L[^1], true), P.saves).order(last);
+            for (var t = last.next; ; t = t.next) { got.Add(t); if (t == z || got.Count > L.Count) break; }
+            m.reset(keep); return got;
+        }
+        var want = forward(cur);
+        static int same(List<Tu> a, List<Tu> b) { int i = 0; while (i < a.Count && i < b.Count && a[i] == b[i]) i++; return i; }
+        int stretchDirty(List<Tu> L) {
+            link(L);
+            var keep = m.mark();
+            P.restore();
+            var d = modified(m);
+            m.reset(keep);
+            return L.Count(t => d.Contains(t.p));
+        }
+        var after = new Dictionary<Tu, HashSet<Tu>>();
+        { link(cur); var keep = m.mark(); var g = new Dag(m, cur[0], cur[^1], true); foreach (var n in g.nodes) if (!n.none) after[n.at] = n.outs.Where(e => !e.to.none).Select(e => e.to.at).ToHashSet(); m.reset(keep); }
+        bool may(Tu a, Tu b) => !(after.TryGetValue(a, out var S) && S.Contains(b));
+
+        int curDirty = cur.Count(t => dirty.Contains(t.p));
+        int curSame = same(forward(cur), want);
+        for (int round = 0; round < 6 && curDirty > 0; round++) {
+            link(cur);
+            var keepD = m.mark(); P.restore(); var dNow = modified(m); m.reset(keepD);
+            bool improved = false;
+            var bestL = cur; int bestDirty = curDirty; int bestSame = curSame;
+            var targets = new List<int>();
+            for (int i = 0; i < cur.Count; i++) if (dNow.Contains(cur[i].p)) targets.Add(i);
+            var candIdx = new HashSet<int>(targets);
+            foreach (int ti in targets) for (int j = 0; j < ti; j++) candIdx.Add(j);
+            foreach (int a in candIdx) {
+                foreach (int way in new[] { 1, -1 }) {
+                    var L = cur.ToList(); int c = a;
+                    while (c + way >= 0 && c + way < L.Count && Math.Abs(c - a) < 48 && (way < 0 ? may(L[c - 1], L[c]) : may(L[c], L[c + 1]))) {
+                        (L[c], L[c + way]) = (L[c + way], L[c]); c += way;
+                        int sd = stretchDirty(L);
+                        if (sd > bestDirty) continue;
+                        int sc = same(forward(L), want);
+                        if (sd < bestDirty || sc > bestSame) {
+                            bestL = L.ToList(); bestDirty = sd; bestSame = sc; improved = true;
+                            if (bestDirty == 0 && bestSame == want.Count) break;
+                        }
+                    }
+                    if (bestDirty == 0 && bestSame == want.Count) break;
+                }
+                if (bestDirty == 0 && bestSame == want.Count) break;
+            }
+            if (!improved) break;
+            cur = bestL; curDirty = bestDirty; curSame = bestSame;
+        }
+        // If clean but tie-break shifted, try restoring tie-break while staying clean
+        if (curDirty == 0 && curSame < want.Count) {
+            var A = cur.ToList(); var seen = new HashSet<string>();
+            for (int k = 0; k < 100; k++) {
+                if (!seen.Add(string.Join(",", A.Select(t => t.p)))) break;
+                var got = forward(A); int i = same(got, want);
+                if (i == want.Count) { cur = A; break; }
+                if (i >= got.Count) break;
+                int px = A.IndexOf(got[i]), py = A.IndexOf(want[i]); if (py < px) break;
+                var early = want.Take(i + 1).ToHashSet(); var move = A.Skip(px).Take(py - px + 1).Where(early.Contains).ToList();
+                var cand = A.Take(px).Concat(move).Concat(A.Skip(px).Where(t => !move.Contains(t))).ToList();
+                if (stretchDirty(cand) == 0) A = cand; else break;
+            }
+        }
+        link(cur); return cur[^1];
+    }
+}
 /// <summary>The register allocator on its own result with the registers taken away again: does the list behind it, every value a variable without a register, get the same registers once more? (dop2_GlobalRegAlloc 1016a620, NColor 10066390)</summary>
 public static class RegistersAgain {
     public const long at = 0x1016a620; public const string until = "dop2_GlobalRegAlloc:leave"; public const bool chain = true;
@@ -19,6 +136,85 @@ public static class RegistersAgain {
         dop2_GlobalRegAlloc.run(m);
     }
 }
+/// <summary>LoFinalRunAtEnd 100e0760 backwards: undo the peepholes of Last.cs so running LoFinalRunAtEnd forward reproduces the exact same list.</summary>
+public static class LoFinalRunAtEndBack {
+    public const long at = 0x100e0760; public const string until = "LoFinalRunAtEnd:leave";
+    public static void run(Mem m) { LoFinalRunAtEnd.run(m); back(m); LoFinalRunAtEnd.run(m); }
+    static bool equal(Sy a, Sy b) => a == b || a.@base == b.@base && a.size == b.size && a.off == b.off;
+    static bool asks(Mem m, Tu x, long r) => Free.touches(x.srcs(), m.sy(m.T(0x113f4) + 100 * r));
+    static bool sets(Mem m, Tu x, long r) => Free.touches(x.dsts(), m.sy(m.T(0x113f4) + 100 * r));
+    public static void back(Mem m) {
+        for (Tu t = m.first.next, next; t != m.last; t = next) {
+            next = t.next;
+            if (t.op == 0x597) {
+                // Undo TailCall (LoFinalTryCallRetToJmp 1016cba0): jmp target behind epilogue -> call before epilogue + ret
+                Tu e = t.next;
+                while (!e.no && e != m.last && e.kind != 0x1a && e.kind != 0xf && e.op != 0x597 && e.op is not (0x103 or 0x104)) e = e.next;
+                if (!e.no && e != m.last && (e.op == 0x104 || e.op == 0x103 && e.src.kind == 4 && m.u8(m.u32(e.src.p + 0x24) + 0x34) == 4)) {
+                    var c = m.make(0xe, 0x18, 0); c.bd = 1; c.line = e.line;
+                    var fl = m.reg(m.glob(0x103fa810), m.sy(m.T(0x113f4) + 100 * 0x161)); fl.phys = fl.sym;
+                    c.dst = fl;
+                    c.src = e.src; e.src = m.tu(0);
+                    m.w8(c.p + 0x38, m.u8(e.p + 0x38) & 1);
+                    if (c.srcs().Any(Mem.readsVolatile)) m.volatilize(c);
+                    c.before(t);
+                    var r = m.make(0xf, 0x212, 0); r.bd = 1; r.line = e.line;
+                    r.src = m.num(m.glob(0x103fa654), 0);
+                    r.before(e);
+                    if (next == e) next = r.next;
+                    e.remove();
+                }
+                continue;
+            }
+            if (!t.instr) continue;
+            switch (t.op) {
+                case 0x13b when t.size == 4 && t.dst.kind == 1 && t.src.kind == 1 && equal(t.dst.phys, t.src.phys):
+                    t.op = 0x161;
+                    break;
+                case 0x160 or 0x162 when t.type == m.glob(0x103fa654) && t.dst.kind == 1 && t.dst.size == 4 && t.dst.sym.size == 4 && t.src.kind == 1 && t.dst.phys.@base != t.src.phys.@base && (t.op == 0x162 && t.src.size == 2 || t.op == 0x160 && t.src.size == 1 && m.T(0xdd08) != 0):
+                    t.op = 0x13b;
+                    t.type = t.src.type;
+                    t.dst.type = t.src.type;
+                    t.dst.phys = Write.part(t.dst.phys, t.src.size << 3, 0);
+                    break;
+                case 0x213:
+                    t.op = 0x212;
+                    break;
+                case 0x1b:
+                    t.op = 0x15c;
+                    break;
+                case 0x71:
+                    t.op = 0x15d;
+                    break;
+                case 0x12 when t.src.kind == 1 && t.src.next is { no: false, kind: 7 } c && c.val is >= 0 and < 64: {
+                    var x = t.next;
+                    for (; !x.no && x.kind is not (0x19 or 0x1a); x = x.next) {
+                        if (!x.instr) continue;
+                        if (asks(m, x, 0x161)) break;
+                        if (sets(m, x, 0x16a)) { x = m.tu(0); break; }
+                    }
+                    if (!x.no && x.instr) {
+                        long cc = Peeps.asks(x);
+                        if (cc is 0xa or 7) {
+                            Peeps.change(x, cc == 0xa ? 1 : 2);
+                            t.replace(c, m.num(t.type, 1L << (int)c.val));
+                            t.op = 0x2a4;
+                        }
+                    }
+                    break;
+                }
+                case 0x13 or 0x14 or 0x15 when t.src.next is { no: false, kind: 7 } c && c.val is >= 7 and < 64: {
+                    long bit = 1L << (int)c.val;
+                    if (t.op == 0x14) { bit = ~bit; if (t.size == 4) bit &= 0xffffffffL; }
+                    t.replace(c, m.num(t.type, bit));
+                    t.op = t.op == 0x13 ? 0x2b5 : t.op == 0x14 ? 0x0a : 0x16d;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// <summary>Schedule 100bf7e0 backwards. The scheduler takes the ready instruction of the highest priority and, among equal ones, the one that stood first (SchAddToReadyList 100e5ea0); the priorities follow from the dependences alone. So every choice
 /// of the result says "this one stood in front of that one", and an order that fulfils all of it gives the same result again. What stays open: every other order that does. Found by trying: the first place where the result differs names the pair</summary>
 public static class ScheduleBack {
@@ -58,6 +254,101 @@ public static class ScheduleBack {
                 }
             A = best; reached = far;
         }
+        // Iteratively undo SchmdBreakDep (kinds 5/6, 1/3/b/c, 10/11/13/14/15/16) greedily as long as prefix match improves
+        static bool sameReg(Tu a, Tu b) => a.no == b.no && (a.no || a.kind == 1 && b.kind == 1 && !a.phys.no && !b.phys.no && a.phys == b.phys);
+        static Tu? memOf(Tu x) => x.srcs().Concat(x.dsts()).Where(o => o.kind == 6).Cast<Tu?>().FirstOrDefault();
+        static long wrap32(long v) => unchecked((int)v);
+        static bool const2(Tu x, out long v) { v = 0; var s = x.srcs().Skip(1).Cast<Tu?>().FirstOrDefault(); if (s is not { no: false, kind: 7 } c) return false; v = wrap32(c.val); return true; }
+        var keepAll = m.mark();
+        var cur = want.ToList();
+        int curScore = same(forward(cur));
+        for (int round = 0; round < 6; round++) {
+            bool improved = false;
+            for (int ip = 0; ip < cur.Count && !improved; ip++) {
+                Tu p = cur[ip];
+                if (!p.instr || p.dst.no || p.dst.kind != 1 || p.dst.phys.no) continue;
+                Sy pr = p.dst.phys;
+                // Kind 5/6: lea r, [ea] with earlier user [ea + d]
+                if (p.op == 0x114 && p.srcs().Where(o => o.kind == 5).Cast<Tu?>().FirstOrDefault() is { } l) {
+                    for (int iu = ip - 1; iu >= 0; iu--) {
+                        Tu u = cur[iu];
+                        if (!u.instr || memOf(u) is not { } a) continue;
+                        if (a.op != l.op || (a.fl & 0xf) != (l.fl & 0xf) || !sameReg(a.@base, l.@base) || !sameReg(a.index, l.index)) continue;
+                        long newDisp = wrap32(a.disp - l.disp);
+                        var keepU = m.mark();
+                        foreach (var o in new[] { a.@base, a.index }) if (!o.no) u.drop(o);
+                        a.@base = m.tu(0); a.index = m.tu(0);
+                        var nb = m.copy(p.dst); nb.fl |= 0x80; u.append(nb); nb.fl |= 0x40;
+                        a.@base = nb; a.op = 0x4fe; a.fl &= ~0xfL; a.disp = newDisp; m.w32(a.p + 0x2c, 0);
+                        var cand = cur.ToList();
+                        cand.RemoveAt(iu);
+                        cand.Insert(ip, u);
+                        int sc = same(forward(cand));
+                        if (sc == want.Count) { m.hit("order: found by unbreaking kind 5"); link(cand); return cand[^1]; }
+                        if (sc > curScore) { cur = cand; curScore = sc; improved = true; break; }
+                        m.reset(keepU);
+                    }
+                }
+                if (improved) break;
+                // Kinds 1/3/b/c and 10/11/13/14/15/16
+                long delta = 0; bool hasDelta = false;
+                if (p.op == 3 && const2(p, out long cAdd)) { delta = cAdd; hasDelta = true; }
+                else if (p.op == 0x29e && const2(p, out long cSub)) { delta = -cSub; hasDelta = true; }
+                else if (p.op == 0xf7) { delta = 1; hasDelta = true; }
+                else if (p.op == 0x75) { delta = -1; hasDelta = true; }
+                else if (p.op == 0x114 && p.srcs().Where(o => o.kind == 5).Cast<Tu?>().FirstOrDefault() is { } lea && lea.op == 0x4fe && !lea.@base.no && lea.@base.kind == 1 && lea.@base.phys == pr) { delta = lea.disp; hasDelta = true; }
+                if (hasDelta && delta != 0) {
+                    for (int iu = ip - 1; iu >= 0; iu--) {
+                        Tu u = cur[iu];
+                        if (!u.instr || memOf(u) is not { } a) continue;
+                        bool hb = !a.@base.no && a.@base.kind == 1 && a.@base.phys == pr;
+                        bool hi = !a.index.no && a.index.kind == 1 && a.index.phys == pr;
+                        if (!hb && !hi) continue;
+                        long shift = (hb ? delta : 0) + (hi ? delta << (int)(a.fl & 0xf) : 0);
+                        var keepU = m.mark();
+                        a.disp = wrap32(a.disp - shift);
+                        var cand = cur.ToList();
+                        cand.RemoveAt(iu);
+                        cand.Insert(ip, u);
+                        int sc = same(forward(cand));
+                        if (sc == want.Count) { m.hit("order: found by unbreaking kind 1/3/b/c"); link(cand); return cand[^1]; }
+                        if (sc > curScore) { cur = cand; curScore = sc; improved = true; break; }
+                        m.reset(keepU);
+                    }
+                    if (improved) break;
+                    for (int iu = ip + 1; iu < cur.Count; iu++) {
+                        Tu u = cur[iu];
+                        if (!u.instr || memOf(u) is not { } a) continue;
+                        bool hb = !a.@base.no && a.@base.kind == 1 && a.@base.phys == pr;
+                        bool hi = !a.index.no && a.index.kind == 1 && a.index.phys == pr;
+                        if (!hb && !hi) continue;
+                        long shift = (hb ? delta : 0) + (hi ? delta << (int)(a.fl & 0xf) : 0);
+                        var keepU = m.mark();
+                        a.disp = wrap32(a.disp + shift);
+                        var cand = cur.ToList();
+                        cand.RemoveAt(iu);
+                        cand.Insert(ip, u);
+                        int sc = same(forward(cand));
+                        if (sc == want.Count) { m.hit("order: found by unbreaking kind 10-16"); link(cand); return cand[^1]; }
+                        if (sc > curScore) { cur = cand; curScore = sc; improved = true; break; }
+                        m.reset(keepU);
+                    }
+                }
+            }
+            if (!improved) break;
+            // After a greedy unbreak improved the prefix, try fixing tie-breaks on the rest
+            var A2 = cur.ToList(); var seen2 = new HashSet<string>();
+            for (int k = 0; k < 200; k++) {
+                if (!seen2.Add(string.Join(",", A2.Select(t => t.p)))) break;
+                var got2 = forward(A2); int i2 = same(got2);
+                if (i2 == want.Count) { m.hit("order: found after greedy unbreak"); link(A2); return A2[^1]; }
+                if (i2 >= got2.Count) break;
+                int px = A2.IndexOf(got2[i2]), py = A2.IndexOf(want[i2]); if (py < px) break;
+                var early = want.Take(i2 + 1).ToHashSet(); var move = A2.Skip(px).Take(py - px + 1).Where(early.Contains).ToList();
+                A2 = [.. A2.Take(px), .. move, .. A2.Skip(px).Where(t => !move.Contains(t))];
+            }
+        }
+        m.reset(keepAll);
         m.hit("order: none found");
         link(want); return tail;
     }

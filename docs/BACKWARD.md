@@ -12,25 +12,27 @@ A pass `P` turns a list `A` into a list `B`. Its backward step takes `B`, produc
 2. **Exact inverse:** `P` emits a form nothing else produces (e.g., a tail-call jump, `bt` for `test`, `rep ret`), which maps directly back.
 3. **Open choices:** `P` made a decision from information no longer in `B` (variable numbers, operand order, coalesced copies). The backward step emits constraints that earlier passes must satisfy.
 
-## Current fixed-point baseline
+## Current backward progress
 
-Measured with `PV_TWICE=1 rc prove PASS SAMPLE` (running each pass's forward model on its own output; `t42c` = 147 functions, `t42d` = 137, `t42e` = 109, `t42f` = 24):
+Measured on `t42c..f` (417 functions: `t42c` = 147, `t42d` = 137, `t42e` = 109, `t42f` = 24), either with `PV_TWICE=1 rc prove PASS` (fixed-point baseline) or the corresponding `*Back` pass in `compilers/msvc2012/model/Back.cs` / `BackFrame.cs`:
 
-| Pass (last to first) | Unchanged on own output | What is missing |
+| Pass (last to first) | Result on `t42c..f` | Status / what is missing |
 |---|---|---|
 | Encoding (`1011b150`) | not tested | Decoding exists (`rcdis`); needs comparison against the compiler's final list |
-| `LoFinalRunAtEnd` (`100e0760`) | 403 / 421 calls (417 functions) | Exact reverse for tail-call jump, `bt` for `test`, `rep ret` (ch. 20.40–20.47) |
-| `Schedule` (`100bf7e0`) | 371 / 414 | For the 43 that move, find a pre-schedule order that produces the same result (`ScheduleBack` in `Back.cs` started) |
-| `MscClean` (`1013fa90`) | 417 / 417 | — |
-| `dop2_FinalFlowOpts` (`100486d0`) | 415 / 417 | — |
-| `LateGlobalOptimize` (`1007bac0`) | 391 / 417 (3 failed) | The 23 that move |
-| `LoFinalLower` (`100b00b0`) | 415 / 417 | — |
-| `dop2_PostCodegenFlowOpts` (`10091c10`) | 417 / 417 | — |
-| Tail chain behind frame (`TailBehindFrame`) | 102 / 147 (`t42c`) | Reverse of `LoFinalRunAtEnd` |
-| `dop2_CodegenUpdate` (`10092120`, frame/prologue/epilogue) | not a fixed point | Strip prologue/epilogue and map stack slots back to variables |
-| `dop2_GlobalRegAlloc` (`1016a620`, `RegistersAgain`) | 235 / 417 (134, 82, 19, 0) | Register choice order (coalesced copies), folded loads, duplicate stores |
-| `Peeps` | 379 / 417 | The 38 that move |
-| `dop2_PostLowerPreRegAllocGlobalOpts` (`10081d70`) | 139 / 147 (`t42c`) | — |
+| `LoFinalRunAtEnd` (`100e0760`) | **417 / 417 (100.0%)** (`LoFinalRunAtEndBack`) | Reverses tail-call `jmp`, `bt`/`btr`/`bts`/`btc`, `rep ret`, `cdqe`/`cwde`, `0x161`, and widened short `mov` (`0x160`/`0x162`) |
+| `Schedule` (`100bf7e0`) | **399 / 414 (96.4%)** (`ScheduleBack`) | 15 stretches remaining (iterative `SchmdBreakDep` unbreaking + tie-break search implemented) |
+| `MscClean` (`1013fa90`) | **417 / 417 (100.0%)** fixed point | `MscCleanBack` handles post-`Schedule` order interactions |
+| `dop2_PreEncode` (`MscClean` + `Schedule` + `LoFinalRunAtEnd`) | **393 / 417 (94.2%)** (`PreEncodeBack`) | 15 `ScheduleBack` stretches + 9 `MscClean` cross-stretch/tie-break cases |
+| `dop2_FinalFlowOpts` (`100486d0`) | **415 / 417 (99.5%)** fixed point | 2 label-coalescing cases |
+| `TailFromFlow` (steps 6–7) | **387 / 417 (92.8%)** (`TailFromFlowBack`) | `LoFinalRunAtEndBack` + `ScheduleBack` + `MscCleanBack` |
+| `LateGlobalOptimize` (`1007bac0`) | 391 / 417 (3 failed) fixed point | 23 that move + 3 failures |
+| `LoFinalLower` (`100b00b0`) | 415 / 417 fixed point | — |
+| `dop2_PostCodegenFlowOpts` (`10091c10`) | 417 / 417 fixed point | — |
+| Tail chain behind frame (`TailBehindFrame`, steps 4–7) | **341 / 417 (81.8%)** (`TailBehindFrameBack`) | Remaining diffs mainly `LateGlobalOptimize` and `MdmOptimizeProlog` |
+| `dop2_CodegenUpdate` (`10092120`, frame/prologue/epilogue) | **417 / 417 (100.0%)** (`FrameBack`, `FrameFromResult`) | Complete in `BackFrame.cs` |
+| `dop2_GlobalRegAlloc` (`1016a620`, `RegistersAgain`) | 235 / 417 (134, 82, 19, 0) | In progress: register choice order (coalesced copies), folded loads, duplicate stores |
+| `Peeps` | 379 / 417 fixed point | The 38 that move |
+| `dop2_PostLowerPreRegAllocGlobalOpts` (`10081d70`) | 139 / 147 (`t42c`) fixed point | — |
 | `dop2_Codegen` (`100971a0`, lowering) | not a fixed point | Machine ops back to IR ops, verified list-to-list |
 | `GlobalOptimize` (`1009c270`) | `t42c`: 31/147 exact (+91 differing only in var numbers/flags/order) | Address `p + c` allocates a new variable on a second run |
 | Inliner, set-up, reader (chapters 04, 03, 02) | forward model complete (`BytesFromStream`) | Backward steps from IR to C++ text (flat printer already right for 359 / 412 known functions) |
