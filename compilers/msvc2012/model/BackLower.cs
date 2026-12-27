@@ -1,0 +1,231 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace model;
+
+/// <summary>LoProcessFormalParams 100645c0 backwards: strip the entry 0x577 register-param mark and the prologue param-copy moves, free their temps, and clear datalloc bits.</summary>
+public static class FormalParamsBack {
+    public const long at = 0x100645c0;
+    public const string until = "LoProcessFormalParams:leave";
+    public static IEnumerable<string> check(Mem a, Mem b) => LoProcessFormalParams.check(a, b);
+    public static void run(Mem m) { LoProcessFormalParams.run(m); back(m); LoProcessFormalParams.run(m); }
+
+    public static void back(Mem m) {
+        long f = m.func, fe = m.u32(f);
+        var entry = m.list().First(x => x.kind == 0x17);
+        if ((m.u32(fe + 0x20) & 0x400) == 0) {
+            // Clear datalloc bit 0x800 on parameters
+            for (var p = m.tu(m.u32(entry.p + 0x2c)); !p.no; p = p.next) {
+                long s = m.u32(p.sym.@base.p + 4);
+                if (s != 0) m.w32(s + 0x20, m.u32(s + 0x20) & ~0x800L);
+            }
+            // Strip the 0x577 mark right after entry and the matching parameter-copy moves before 0x595/0x596
+            var named = entry.next;
+            if (!named.no && named.op == 0x577 && named.src.no) {
+                var temps = named.dsts().Select(o => o.sym).ToList();
+                var tempSet = temps.Select(s => s.p).ToHashSet();
+                named.remove();
+                var end = entry;
+                while (!end.no && end.op is not (0x595 or 0x596)) end = end.next;
+                for (var t = end.prev; !t.no && t != entry;) {
+                    var prev = t.prev;
+                    if (t.instr && !t.src.no && t.src.kind == 1 && tempSet.Contains(t.src.sym.p)) t.remove();
+                    t = prev;
+                }
+                for (int i = temps.Count - 1; i >= 0; i--) m.free(temps[i]);
+            }
+            m.w32(m.tls + 0xdd18, 0);
+            m.w32(m.tls + 0x116bc, 0);
+            m.w32(m.tls + 0x116c0, 0);
+            m.w32(m.tls + 0x116c4, 0);
+        }
+        // If hidden return-value parameter was prepended, pop it
+        if (m.u32(f + 4) != 0) {
+            var first = m.tu(m.u32(entry.p + 0x2c));
+            if (!first.no) m.w32(entry.p + 0x2c, first.next.p);
+        }
+    }
+}
+
+/// <summary>Lower 10144c70 backwards: lift machine instructions back to IR ops (COPY, ADD, SUB, MUL, SHL, SHR, AND, OR, XOR, NOT, NEG, CONVERT, COMPARE+BRANCH, GOTO, BT) and strip implicit FLAGS dsts, verified list-to-list against Lower.run.</summary>
+public static class LowerBack {
+    public const long at = 0x10144c70;
+    public const string until = "Lower:leave";
+    public static IEnumerable<string> check(Mem a, Mem b) => Lower.check(a, b);
+    public static void run(Mem m) { Lower.run(m); back(m); Lower.run(m); }
+
+    static bool number(long type) => (type >> 12 & 0x1f) is >= 1 and <= 4;
+    static bool real(long type) => (type >> 12 & 0x1f) == 5;
+    static bool hasTwoByteImm(Tu x) => x.srcs().Any(o => o.kind == 7 && o.size == 2);
+
+    public static void back(Mem m) {
+        var L = new Lowering(m);
+        long tlsP = m.glob(0x103fa7c0);
+        for (var x = m.first.next; !x.no && x != m.last; x = x.next) {
+            if (!x.instr) continue;
+
+            // Undo LowerSwitch.choose (0x550 jump table): strip MOV B <- image(), optional 0x160 byte table, 0x161 jump table, ADD t <- t, B
+            if (x.op == 0x550 && m.u32(x.p + 0x48) != 0) {
+                var add = x.prev;
+                var zxt = add.prev;
+                if (!add.no && !zxt.no && add.op is 3 or 0x52c && zxt.op is 0x161 or 0x514 && !zxt.src.no && zxt.src.kind == 6 && !zxt.src.index.no) {
+                    var origV = zxt.src.index;
+                    var tSym = zxt.dst.sym;
+                    Tu movB = zxt.prev;
+                    Tu? zxb = null;
+                    Sy? v1Sym = null;
+                    if (m.u32(x.p + 0x44) != 0 && !movB.no && movB.op is 0x160 or 0x514 && !movB.src.no && movB.src.kind == 6 && !movB.src.index.no) {
+                        zxb = movB;
+                        origV = zxb.src.index;
+                        v1Sym = zxb.dst.sym;
+                        movB = zxb.prev;
+                    }
+                    if (!movB.no && movB.op is 0x13b or 0x510 && !movB.src.no && movB.src.kind == 3) {
+                        var bSym = movB.dst.sym;
+                        var nv = m.copy(origV); nv.fl &= ~0xc0L;
+                        x.replace(x.src, nv);
+                        add.remove();
+                        zxt.remove();
+                        if (zxb is { } zb) zb.remove();
+                        movB.remove();
+                        m.w32(x.p + 0x44, 0);
+                        m.w32(x.p + 0x48, 0);
+                        m.free(tSym);
+                        if (v1Sym is { } vs) m.free(vs);
+                        m.free(bSym);
+                    }
+                }
+                continue;
+            }
+
+            if (x.op >= 0x4f5) continue;
+
+            // Undo Legal.cs:50 (thread-local variable address load): MOV (type=tlsP) t <- &tls_var; next uses t -> inline &tls_var back into next
+            if (x.op == 0x13b && x.type == tlsP && !x.dst.no && x.dst.kind == 1 && x.dst.phys.no && x.dst.sym.cls == 3 && !x.src.no && x.src.kind == 3) {
+                long f = m.u32(x.src.sym.p + 4);
+                if (f != 0 && m.u8(f + 0x34) == 1 && (m.u32(f + 0x20) & 0x1000) != 0 && !x.next.no && x.next.instr) {
+                    var u = x.next.srcs().FirstOrDefault(o => o.kind == 1 && o.sym == x.dst.sym);
+                    if (u is not null) {
+                        var sym = x.dst.sym;
+                        var addr = m.copy(x.src); addr.fl &= ~0xc0L;
+                        x.next.replace(u, addr);
+                        var prev = x.prev;
+                        x.remove();
+                        m.free(sym);
+                        x = prev;
+                        continue;
+                    }
+                }
+            }
+
+            // Strip implicit FLAGS dst (d.sym == d.phys, base id 0x161) added by L.flags(x)
+            foreach (var d in x.dsts().ToList()) {
+                if (d.kind == 1 && !d.phys.no && d.sym == d.phys && d.phys.@base.id == 0x161) x.dropDst(d);
+            }
+
+            // Skip ops with 2-byte immediates (SmdWidenImmediate would widen them on re-lowering)
+            if (hasTwoByteImm(x)) continue;
+
+            switch (x.op) {
+                case 0x103:
+                    x.op = 0x547;
+                    break;
+                case 0x12 when !x.dst.no && x.dst.kind == 1 && !x.dst.phys.no && x.dst.sym != x.dst.phys && x.dst.phys.@base.id == 0x161:
+                    x.dst.phys = m.sy(0);
+                    x.op = 0x53e;
+                    break;
+                case 0x16c:
+                    x.op = 0x515;
+                    break;
+                case 0x169 when !real(x.type) && x.cls < 0xc:
+                    x.op = 0x516;
+                    break;
+                case 3 when number(x.type) || x.cls is 6 or 7:
+                case 6 when real(x.type) && x.size == 8:
+                case 7 when real(x.type) && x.size == 4:
+                    if (!x.src.no && !x.src.next.no && x.src.next.next.no) x.op = 0x52c;
+                    break;
+                case 0x29e when number(x.type) || x.cls is 6 or 7:
+                case 0x2a1 when real(x.type) && x.size == 8:
+                case 0x2a2 when real(x.type) && x.size == 4:
+                    if (!x.src.no && !x.src.next.no && x.src.next.next.no) x.op = 0x52d;
+                    break;
+                case 0xf5 when (number(x.type) || x.cls is 6 or 7) && x.size != 1:
+                case 0xf4 when number(x.type) && x.size == 1:
+                case 0x166 when real(x.type) && x.size == 8:
+                case 0x167 when real(x.type) && x.size == 4:
+                    if (!x.src.no && !x.src.next.no && x.src.next.next.no) x.op = 0x52e;
+                    break;
+                case 0x288 when !x.src.no && !x.src.next.no && x.src.next.size == 1:
+                    x.op = 0x530;
+                    break;
+                case 0x21a when x.cls == 1 && !x.src.no && !x.src.next.no && x.src.next.size == 1:
+                case 0x28a when x.cls != 1 && !x.src.no && !x.src.next.no && x.src.next.size == 1:
+                    x.op = 0x537;
+                    break;
+                case 0xa when !x.src.no && !x.src.next.no: {
+                    var k = x.src.next;
+                    bool becomesMovzx = x.src.kind is 1 or 2 && k.kind == 7 && k.val is 0xff or 0xffff or 0xffffffff && m.T(0xdcf4) != 0 && x.src.size > (k.val == 0xff ? 1 : k.val == 0xffff ? 2 : 4);
+                    if (!becomesMovzx) x.op = 0x531;
+                    break;
+                }
+                case 0x16d:
+                    x.op = 0x532;
+                    break;
+                case 0x2b5:
+                    x.op = 0x533;
+                    break;
+                case 0x15b or 0x15d or 0x15c when !x.src.no && x.src.kind is not (7 or 8) && number(x.src.type) && number(x.type) && x.src.cls == 1 && x.src.size == (x.op == 0x15b ? 1 : x.op == 0x15d ? 2 : 4):
+                case 0x160 or 0x162 or 0x161 when !x.src.no && x.src.kind is not (7 or 8) && number(x.src.type) && number(x.type) && x.src.cls != 1 && x.src.size == (x.op == 0x160 ? 1 : x.op == 0x162 ? 2 : 4):
+                    x.op = 0x514;
+                    break;
+                case 0x65 when !x.src.no && real(x.src.type) && real(x.type) && x.src.size == 8 && x.src.next is { no: false, kind: 1 } c65 && !c65.phys.no && c65.phys.id == 0x160:
+                case 0x68 when !x.src.no && real(x.src.type) && real(x.type) && x.src.size == 4 && x.src.next is { no: false, kind: 1 } c68 && !c68.phys.no && c68.phys.id == 0x160:
+                case 0x66 when !x.src.no && number(x.src.type) && x.src.cls != 2 && real(x.type) && x.size == 8 && x.src.next is { no: false, kind: 1 } c66 && !c66.phys.no && c66.phys.id == 0x160:
+                case 0x67 when !x.src.no && number(x.src.type) && x.src.cls != 2 && real(x.type) && x.size == 4 && x.src.next is { no: false, kind: 1 } c67 && !c67.phys.no && c67.phys.id == 0x160:
+                    x.drop(x.src.next);
+                    x.op = 0x514;
+                    break;
+                case 0x6e when !x.src.no && real(x.src.type) && x.src.size == 8 && number(x.type) && x.cls == 1 && x.size >= 4:
+                case 0x6f when !x.src.no && real(x.src.type) && x.src.size == 4 && number(x.type) && x.cls == 1 && x.size >= 4:
+                    x.op = 0x514;
+                    break;
+                case 0x32 when !x.dst.no && x.dst.kind == 1 && !x.dst.phys.no && x.dst.sym != x.dst.phys && x.dst.phys.@base.id == 0x161 && !x.src.no && x.src.kind != 7 && !x.next.no && x.next.op == 0xff && !x.next.src.no && !x.next.src.next.no && x.next.src.next.kind == 1 && x.next.src.next.sym == x.dst.sym: {
+                    var j = x.next;
+                    x.op = 0x53d;
+                    x.dst.phys = m.sy(0);
+                    x.dst.sym.def = x;
+                    j.op = 0x546;
+                    j.src.next.phys = m.sy(0);
+                    break;
+                }
+                case 0x13b or 0x114 or 0x154 or 0x159 or 0x13c or 0x13d or 0x142 or 0x143 or 0x15e or 0x15f or 0x13e or 0x151 or 0x326 or 0x327 or 0x32a or 0x32b or 0x344 or 0x345: {
+                    if (x.dst.no || x.src.no || !x.src.next.no || !x.dst.next.no) break;
+                    if (x.dst.kind == 1 && !x.dst.phys.no && x.dst.sym == x.dst.phys) break;
+                    // Check if Lowering.assign would reproduce the exact same opcode
+                    long want = x.op;
+                    long op = L.move(x.src);
+                    if (!(x.dst.kind is 5 or 6 && x.src.kind is 5 or 6 && number(x.type)) && op != 0x114 && L.move(x.dst) != op) op = Lowering.by(x.type, false);
+                    if (op == want) x.op = 0x510;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// <summary>dop2_Codegen 100971a0 backwards: FormalParamsBack + remove 0x595/0x597 pragmas + LowerBack, verified against dop2_Codegen.run.</summary>
+public static class CodegenBack {
+    public const long at = 0x100971a0;
+    public const string until = "dop2_Codegen:leave";
+    public const bool chain = true;
+    public static IEnumerable<string> check(Mem a, Mem b) => dop2_Codegen.check(a, b);
+    public static void run(Mem m) { dop2_Codegen.run(m); back(m); dop2_Codegen.run(m); }
+
+    public static void back(Mem m) {
+        FormalParamsBack.back(m);
+        foreach (var x in m.list().Where(x => x.kind == 0x16 && x.op is 0x595 or 0x597).ToList()) x.remove();
+        LowerBack.back(m);
+    }
+}
