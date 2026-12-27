@@ -90,18 +90,58 @@ public static class BackChain {
                 }
             }
         }
-        // Ensure no non-prologue body instruction (e.g. test 0x2a4) was scheduled before the 0x595 prologue-end marker
+        // Undo MdmEarlyExits (Exits.cs): if a [test, jcc -> ret] pair was hoisted in front of the prologue (before 0x595),
+        // move [test, jcc] back right after 0x595 and retarget jcc to the label before the exit 0x597 marker.
         var prologMark = m.list().FirstOrDefault(t => t.kind == 0x16 && t.op == 0x595);
         if (prologMark is { no: false }) {
             var entry = m.list().First(t => t.kind == 0x17);
+            var firstInstr = entry.next;
+            while (!firstInstr.no && !firstInstr.instr && firstInstr != prologMark) firstInstr = firstInstr.next;
+            if (!firstInstr.no && firstInstr != prologMark && firstInstr.next is { no: false, kind: 0x11 } jcc &&
+                !FgDoEarlyLateFlowOptsOnce.always(jcc) && jcc != prologMark) {
+                var goal = jcc.label();
+                var exitMk = m.list().LastOrDefault(t => t.kind == 0x16 && t.op == 0x597);
+                if (!goal.no && exitMk is { no: false } && goal.next.op is 0x82 or 0x212) {
+                    var epLbl = exitMk.prev.kind == 0x1a ? exitMk.prev : m.label(exitMk.prev, new Bl(m, 0));
+                    FgDoEarlyLateFlowOptsOnce.move(jcc, epLbl);
+                    if (m.u32(goal.p + 0x30) == 0) goal.remove();
+                    firstInstr.cut();
+                    jcc.cut();
+                    jcc.after(prologMark);
+                    firstInstr.after(prologMark);
+                }
+            }
+            // Ensure no non-prologue body instruction was scheduled before the 0x595 prologue-end marker
             for (var t = entry.next; !t.no && t != prologMark; t = t.next) {
                 if (!t.instr) continue;
-                bool isPrologOp = t.op == m.vex(0x7e) || t.op == m.vex(0x141) || t.op is 0x81 or 0x1fd or 0x29e or 0x114 or 0x13b or 0x159 or 0x154 or 0x13d or 0x15f;
+                bool isPrologOp = t.op == m.vex(0x7e) || t.op == m.vex(0x141) || t.op is 0x81 or 0x1fd or 0x29e or 0x114 or 0x13b;
                 if (!isPrologOp) { prologMark.cut(); prologMark.before(t); break; }
             }
         }
-        // Rebuild basic blocks; if FgBuildFlowGraph created an empty block between 0x82 and exit (0x18),
-        // move its 0x19 marker back to the start of the epilogue (0x597 or 0x82) so FrameBack only strips the epilogue.
+        // Hoist any body instructions scheduled between the exit 0x597 marker and 0x82 (ret) back before 0x597,
+        // so FrameBack only strips true epilogue instructions (callee-save restores, stack release, pop, cookie, ret).
+        bool cookie = (m.u8(m.T(0x850) + 0x396) & 1) != 0 && m.u32(m.func + 0x68) != 0;
+        static bool isPhys(Tu o) => !o.no && o.kind == 1 && !o.phys.no && o.sym == o.phys;
+        bool isEpilogInstr(Tu t) {
+            if (t.op is 0x82 or 0x80 or 0x1d4) return true;
+            if (t.op is 3 or 0x114 or 0x13b && isPhys(t.dst) && t.dst.phys.id == 5) return true;
+            if ((t.op == m.vex(0x7e) || t.op == m.vex(0x141) || t.op == 0x13b) &&
+                isPhys(t.dst) && !t.src.no && t.src.kind == 6 && isPhys(t.src.@base) && t.src.@base.phys.id is 5 or 6) return true;
+            if (cookie && (t.op is 0x18 or 0x2b5 || t.op == 0x13b && isPhys(t.dst) && t.dst.phys.id == 2)) return true;
+            return false;
+        }
+        if (hasTailRet) {
+            var exitMk = m.list().LastOrDefault(t => t.kind == 0x16 && t.op == 0x597);
+            if (exitMk is { no: false }) {
+                var hoisted = new List<Tu>();
+                for (var t = exitMk.next; !t.no && t != exit; t = t.next) {
+                    if (t.instr && !isEpilogInstr(t)) hoisted.Add(t);
+                }
+                foreach (var h in hoisted) { h.cut(); h.before(exitMk); }
+            }
+        }
+        // Rebuild basic blocks; ensure the last block starts at the exit epilogue (0x597 or first epilogue instr before 0x82)
+        // so FrameBack only strips the epilogue and never walks into body instructions.
         FgBuildFlowGraph.run(m);
         var bls = m.blocks().ToList();
         if (bls.Count >= 2 && bls[^1].first == exit.prev && exit.prev.prev.op == 0x82) {
@@ -110,10 +150,31 @@ public static class BackChain {
             for (var t = epStart.prev; !t.no && t != bls[^2].first; t = t.prev) {
                 if (t.kind == 0x16 && t.op == 0x597) { epStart = t; break; }
                 if (t.kind is 0x19 or 0x1a) break;
+                if (t.instr && !isEpilogInstr(t)) break;
+                if (t.instr) epStart = t;
             }
             epBlockStart.cut();
             epBlockStart.before(epStart);
             m.w32(bls[^2].p + 0x20, epBlockStart.p);
+        } else if (bls.Count >= 1 && exit.prev.op == 0x82) {
+            var epStart = exit.prev;
+            for (var t = epStart.prev; !t.no && t != bls[^1].first; t = t.prev) {
+                if (t.kind == 0x16 && t.op == 0x597) { epStart = t; break; }
+                if (t.kind is 0x19 or 0x1a) break;
+                if (t.instr && !isEpilogInstr(t)) break;
+                if (t.instr) epStart = t;
+            }
+            if (epStart.prev != bls[^1].first && epStart.prev.instr) {
+                var k = m.make(0x19, 0x591, 0); k.before(epStart);
+                var n = new Bl(m, m.alloc(0xe0));
+                var lastBl = bls[^1];
+                m.w32(n.p, 0); m.w32(n.p + 4, lastBl.p); m.w32(lastBl.p, n.p);
+                m.w32(m.u32(m.func + 8) + 4, n.p);
+                m.w32(n.p + 0x1c, k.p); m.w32(n.p + 0x20, exit.p); m.w32(lastBl.p + 0x20, k.p);
+                m.w32(n.p + 0xb8, m.u32(lastBl.p + 0xb8) + 1);
+                m.w32(k.p + 0x28, n.p);
+                m.way(lastBl, n);
+            }
         }
     }
 
@@ -121,7 +182,29 @@ public static class BackChain {
     public static void undoFromFrame(Mem m) {
         undoTail(m);
         normalizeEpilogs(m);
+        // Record callee-saved registers that were saved in the prologue (not shrink-wrapped) before FrameBack strips them,
+        // and pin them in B[1] with a 0x577 mark right after 0x595 so ShrinkWrap does not shrink-wrap them on re-run
+        // (LateSsa removes this 0x577 automatically before MdmEarlyExits).
+        var prologSaved = new List<Sy>();
+        var prologMark = m.list().FirstOrDefault(t => t.kind == 0x16 && t.op == 0x595);
+        if (prologMark is { no: false }) {
+            for (var t = m.list().First(x => x.kind == 0x17).next; !t.no && t != prologMark; t = t.next) {
+                if (!t.instr) continue;
+                Sy? r = null;
+                if (t.op is 0x81 or 0x1fd && !t.src.no && t.src.kind == 1 && !t.src.phys.no && t.src.sym == t.src.phys) r = t.src.phys;
+                else if ((t.op == m.vex(0x7e) || t.op == m.vex(0x141) || t.op == 0x13b) &&
+                    !t.src.no && t.src.kind == 1 && !t.src.phys.no && t.src.sym == t.src.phys &&
+                    !t.dst.no && t.dst.kind == 6 && !t.dst.@base.no && t.dst.@base.kind == 1 && !t.dst.@base.phys.no && t.dst.@base.phys.id is 5 or 6) r = t.src.phys;
+                if (r is { no: false } && Saved.kept(m, Saved.full(r).id) && !prologSaved.Any(s => s.p == r.p)) prologSaved.Add(r);
+            }
+        }
         FrameBack.back(m);
+        if (prologSaved.Count > 0 && prologMark is { no: false }) {
+            var pin = m.make(0x14, 0x577, m.glob(0x103fa7b8));
+            pin.bd |= 1; pin.line = prologMark.line;
+            foreach (var r in prologSaved) pin.appendDst(Phys.leaf(m, r, r.type));
+            pin.after(prologMark);
+        }
     }
 
     /// <summary>Undo ToBytes steps 2..8 (back to pre-GlobalRegAlloc state).</summary>
