@@ -96,6 +96,84 @@ public static class GSShadowPtrParams {
                 return true;
             }
             long op = ins.op;
+            if (op == 0x50d) {
+                Tu u = ins.user(out Tu ul);
+                if (u.no || ul.no) return false;
+                if (u.kind == 0x12) {
+                    int id = (int)m.u16(u.p + 0x48);
+                    if (id is 0xa5 or 0xa7 or 0xdb or 0x34d or 0x34f) return true;
+                    if (id is 0xa4 or 0xa6 or 0xac or 0xad or 0x34c or 0x34e) {
+                        int idx = 1;
+                        for (Tu a = u.src; !a.no && a.p != ul.p; a = a.next) idx++;
+                        if (idx != 1) return true;
+                        if (id is 0xac or 0xad) {
+                            Tu a3 = u.src.no || u.src.next.no ? m.tu(0) : u.src.next.next;
+                            if (!a3.no && a3.kind is 1 or 2 && !a3.sym.def.no && tryConst(a3.sym.def.src, out long sz)) {
+                                off = (ulong)sz; scale = 1; return true;
+                            }
+                        }
+                        return false;
+                    }
+                    return false;
+                }
+                if (u.kind == 0xe) {
+                    if (m.glob(0x103e5f30) == 0 || m.T(0xdcf8) != 0) return false;
+                    long calleeFe = getCallFeSym(m, u);
+                    if (calleeFe == 0 || (m.u32(calleeFe + 0x3b) & 0x400) != 0 || (m.u32(calleeFe + 0x3b) & 0x8000) == 0) return false;
+                    long cg = m.u32(calleeFe + 0x58);
+                    if (cg == 0 || m.T(0xdd00) != 0) return false;
+                    long bui = cg + 0x50;
+                    // BottomUpInformation::CanReadRealValue (1010ae90)
+                    if (m.T(0x6ec) != 0) {
+                        long g = m.glob(0x103e81d0);
+                        if (m.u8(g + 8) == 0 || (m.u32(m.T(0xdd24) + 0x20) & 0x400000) == 0) {
+                            long bfe = m.u32(bui - 0x4c);
+                            long bkt = m.T(0x858 + (m.u32(bfe + 0x28) & 0x3ff) * 4);
+                            long e = bkt;
+                            while (e != 0 && m.u32(e + 4) != bfe) e = m.u32(e);
+                            if (e == 0 || (m.u8(e + 0xc) & 2) == 0) return false;
+                        }
+                    }
+                    long infoArr = m.u32(bui + 0x24);
+                    int cnt = (int)m.u8(bui + 0x38);
+                    if (infoArr == 0 || cnt == 0) return false;
+                    int argIdx = 1;
+                    for (Tu a = u.src; !a.no && a.p != ul.p; a = a.next) {
+                        if (a.kind is 1 or 2 && !a.sym.def.no && a.sym.def.op == 0x50d) argIdx++;
+                    }
+                    long entryP = 0;
+                    for (int i = 0; i < cnt; i++) {
+                        if ((m.u16(infoArr + i * 4) & 0x1f) == argIdx) { entryP = infoArr + i * 4; break; }
+                    }
+                    if (entryP == 0) return false;
+                    if (!u.dst.no) {
+                        long bv = m.u32(bui + 0x18);
+                        bool retParam = bv == 0;
+                        if (!retParam) {
+                            int bit = argIdx - 1;
+                            long baseW = bit & ~63;
+                            for (long nd = m.u32(bv); nd != 0; nd = m.u32(nd + 0xc)) {
+                                long nw = m.u32(nd);
+                                if (nw == baseW) { retParam = (m.i64(nd + 4) & (1L << (bit & 63))) != 0; break; }
+                                if (nw > baseW) break;
+                            }
+                        }
+                        if (retParam) return false;
+                    }
+                    long w0 = m.u16(entryP);
+                    long w1 = m.u16(entryP + 2);
+                    if ((w0 & 0x3e0) == 0) {
+                        unchecked {
+                            off += (ulong)w1;
+                            scale *= (ulong)(w0 >> 10);
+                            if (scale < 1UL) scale = 1UL;
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                return false;
+            }
             if (op == 0x528 || op == 0x53d) return true;
             if (op == 0x514 || op == 0x579) {
                 if (ins.dst.no) return true;
@@ -315,9 +393,30 @@ public static class GSShadowPtrParams {
             }
         }
 
+        // GSVisitAllAppearancesFwd (10051150): walk tuple list and recurse into 0x579 funclet lists and 0x555/0x58d sub-lists
+        void visitFwd(Tu start, Action<Tu> cb) {
+            for (var x = start; !x.no; x = x.next) {
+                if (x.kind == 0x17 || !x.instr) continue;
+                if (x.op == 0x579) {
+                    long d = m.u32(x.p + 0x3c);
+                    long sub = d != 0 ? m.u32(d + 4) : 0;
+                    long childFunc = sub != 0 ? m.u32(sub + 0x34) : 0;
+                    if (childFunc != 0) {
+                        long childFirst = m.u32(m.u32(m.u32(childFunc + 8)) + 0x1c);
+                        visitFwd(m.tu(childFirst), cb);
+                        cb(x);
+                        continue;
+                    }
+                }
+                if ((x.kind == 0x15 && x.op == 0x555) || x.op == 0x58d) {
+                    visitFwd(m.tu(m.u32(x.p + 0x3c)), cb);
+                }
+                cb(x);
+            }
+        }
+
         // GSVisitAllAppearancesFwd with GSMarkParamCands (100511e0)
-        for (var x = m.tu(firstP); !x.no; x = x.next) {
-            if (!x.instr) continue;
+        visitFwd(m.tu(firstP), x => {
             // Propagate reachability from srcs to non-reg dsts
             foreach (var d in x.dsts()) {
                 var ds = symOf(d);
@@ -359,7 +458,7 @@ public static class GSShadowPtrParams {
                     foreach (var a in x.srcs()) markPtrSym(a, vuln);
                 }
             }
-        }
+        });
 
         // GSPropagateVulnerable (10053200)
         var marked = new HashSet<long>();
@@ -442,8 +541,7 @@ public static class GSShadowPtrParams {
         if (!sharedKill.no) sharedKill.before(anchor);
 
         // GSReplaceVulnerableAppearances (10051840) starting at anchor
-        for (var x = anchor; !x.no; x = x.next) {
-            if (!x.instr) continue;
+        visitFwd(anchor, x => {
             foreach (var o in x.srcs().Concat(x.dsts())) {
                 var s = symOf(o);
                 if (s.no || s.@base.cls != 5) continue;
@@ -452,6 +550,6 @@ public static class GSShadowPtrParams {
                 if (o.kind < 4) o.sym = eq;
                 else m.w32(o.p + 0x2c, eq.p);
             }
-        }
+        });
     }
 }

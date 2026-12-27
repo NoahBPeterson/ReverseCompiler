@@ -93,17 +93,21 @@ texts confirm. "Named in the notes" is not "understood": of the 5,165 routines t
 State 23:58: the proof works. `src/model/` holds the frame (`Mem.cs`: the stopped compiler's memory, `Prove.cs`: `bin/rc prove PASS SAMPLE..`) and the first finished pass, `Mul2Shift.cs`: 188 of 188 functions whose list it changes and 229 of 229
 others, flags and marks included; its 44 routines are the first with the status "checked". Readers at work: chapters 05 (alias sets), 07 (optimizer, first part), 15 and 14 (register candidates). Then a second reader per chapter writes the models
 (`runs/low/read2/BRIEF_MODEL.md`). `bin/rc passdiff` says in how many of the 417 functions a pass changes the list (`runs/low/main/passdiff.log`): GrgIdentifyCandidates, Lower, NColor, Inline, HshBuildTable in nearly all, `Opeq` 179, `Mul2Shift` 188.
-## State 13:30 on 2026-12-27: full forward chain from the front end's stream to finished bytes
+## State 16:25 on 2026-12-27: full forward chain at 26,221 / 26,222 (99.996%, matching `BytesFromFront` 100%)
 
 Modules 02 (reader), 03 (function set-up, C++ EH, SEH, `/GS`, RVO, warnings), and 04 (inliner) are connected to `BytesFromFront` as one end-to-end chain (`BytesFromStream`, from `RdrGetTuples` `10129be0` to `SymbolEmission::CreateEHTables:leave`).
 
-Single-build `BytesFromStream deep=1` results across all six sets (**26,212 / 26,222 = 99.96%**):
+Single-build `BytesFromStream deep=1` results across all six sets (**26,221 / 26,222 = 99.996%**, 0 diffs anywhere, matching `BytesFromFront` on every suite):
 - Known functions (`t42c..f`): **417 / 417 (100.0%, 0 failed)**
 - `ref_j2` (`j1.lst`): **480 / 480 (100.0%, 0 failed)**
 - `j2.lst`: **1,428 / 1,428 (100.0%, 0 failed)**
 - Exception, SEH, inline, intrinsic, and reader probes (`eh/*`, `in/*`, `it/*`, `rd/*`): **193 / 193 (100.0%, 0 failed)**
-- Test program functions (`more1.lst`): **2,572 / 2,574 (99.9%, 0 failed; 2 diffs: `0x1414964a0`, `0x142386ad0`)**
-- Randomly generated functions (`t13.lst`, 512 files): **21,122 / 21,130 (99.96%, 1 pre-existing `BytesFromFront` failure on `z14_398_9`, 7 diffs)**
+- Test program functions (`more1.lst`): **2,574 / 2,574 (100.0%, 0 failed)**
+- Randomly generated functions (`t13.lst`, 512 files): **21,129 / 21,130 (99.995%, 0 diffs; only the 1 pre-existing `BytesFromFront` crash on `z14_398_9`)**
+
+Closed since 13:30:
+- `ReaderOps.cs:HoistCalls` (`RdrTopStackHoistCalls` `10176650` + `SduHoistTuple` `1015d730`): removed bogus `moveTree`, added `SymMakeEquiv` via `m.part`, handled standalone leaf uses and `e.last == x` (closed all 7 `t13` diffs -> 21,129/21,130).
+- `SetupGs.cs`: implemented `GSVisitAllAppearancesFwd` (`10051150`) recursion into `0x579` funclet lists and `0x555`/`0x58d` sub-lists (fixed `0x1414964a0`), and `GSOptCheckUseIsSafe` `0x50d` (`GSOptCheckIntrinUseIsSafe` `101aee60`, `GSOptCheckCallUseIsSafe` `1009a610`, `CanReadRealValue` `1010ae90`, `get_ipReturnedParamsBv` `1009b360`, `scale >= 1`) (fixed `0x142386ad0` -> `more1` 2,574/2,574).
 
 Also closed Section D of `docs/FORWARD.md` (54/54 deliberate mistakes detected across all 48 model files, `runs/low/codexQ/README.md`).
 

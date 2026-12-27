@@ -57,8 +57,8 @@ The compiler is first rebuilt forwards, module by module, and compared with the 
 | From the front end's stream to the bytes, ref_j2 (480 functions) | 480 | 480 | 100.0 % | 2026-12-27 |
 | From the front end's stream to the bytes, files with 1,428 more functions | 1428 | 1428 | 100.0 % | 2026-12-27 |
 | From the front end's stream to the bytes, exception, inline, intrinsic and reader probes | 193 | 193 | 100.0 % | 2026-12-27 |
-| From the front end's stream to the bytes, functions of the test program (more1) | 2572 | 2574 | 99.9 % | 2026-12-27 |
-| From the front end's stream to the bytes, randomly generated functions (t13) | 21122 | 21130 | 100.0 % | 2026-12-27 |
+| From the front end's stream to the bytes, functions of the test program (more1) | 2574 | 2574 | 100.0 % | 2026-12-27 |
+| From the front end's stream to the bytes, randomly generated functions (t13) | 21129 | 21130 | 100.0 % | 2026-12-27 |
 <!-- end of modules -->
 
 ### Why some modules are intentionally low

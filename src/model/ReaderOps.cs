@@ -273,7 +273,7 @@ public static class ReaderOps {
         }
     }
 
-    /// <summary>RdrTopStackHoistCalls 10176650: hoist call tuples inside an expression tree to comp vars at the head of the entry.</summary>
+    /// <summary>RdrTopStackHoistCalls 10176650 + SduHoistTuple 1015d730: hoist call tuples inside an expression tree to comp vars.</summary>
     static void HoistCalls(RdrCtx ctx, TupEntry e, Tu x) {
         if (x.no) return;
         if (x.leaf) {
@@ -282,26 +282,33 @@ public static class ReaderOps {
         }
         if (x.kind == 0xe) {
             var m = ctx.m;
-            if (!x.dst.no && x.dst.kind is 1 or 2 && !x.dst.sym.def.no) {
+            if (!x.dst.no) {
                 Tu oldDst = x.dst;
-                Tu useIns = x.user(out Tu useLeaf);
                 long cls = (x.type >> 12) & 0x1f;
                 Tu newDst;
                 if (cls is 6 or 7) {
                     var lv = ctx.MakeLocalVar(x.type, x.type & 0xfff);
                     newDst = ctx.SymLeaf(lv);
-                    x.replaceDst(oldDst, newDst);
-                    m.free(oldDst.sym.@base);
                 } else {
-                    m.free(oldDst.sym.@base);
-                    Sy s = m.temp(x.type);
+                    Sy s = m.temp(oldDst.type);
                     s.bb |= 4;
-                    newDst = m.make(2, 0x4fc, x.type);
+                    newDst = m.make(2, 0x4fc, oldDst.type);
                     newDst.sym = s;
-                    x.replaceDst(oldDst, newDst);
                 }
+                Tu useIns = x.user(out Tu useLeaf);
+                if (useLeaf.no) {
+                    var v = oldDst.sym;
+                    for (var t = x.next; !t.no; t = t.next) {
+                        if (t.leaf && t.kind is 1 or 2 && (t.sym == v || t.sym.@base == v.@base && t.sym.off < v.off + v.size && v.off < t.sym.off + t.sym.size)) {
+                            useLeaf = t;
+                            break;
+                        }
+                    }
+                }
+                x.replaceDst(oldDst, newDst);
+                Tu rep = m.use(newDst);
                 if (!useLeaf.no) {
-                    Tu rep = m.use(newDst);
+                    rep.sym = m.part(rep.sym, 0, useLeaf.type, useLeaf.size);
                     rep.type = useLeaf.type;
                     if (useIns.no) {
                         rep.before(useLeaf);
@@ -312,9 +319,12 @@ public static class ReaderOps {
                     }
                 }
             }
-            if (!e.Empty && e.head.next != x) {
-                m.moveTree(x, e.head.next);
-                var tail = e.head;
+            if (e.last == x && !x.dst.no) {
+                Tu leaf = m.use(x.dst);
+                leaf.after(x);
+                e.last = leaf;
+            } else {
+                var tail = x;
                 while (!tail.next.no) tail = tail.next;
                 e.last = tail;
             }
