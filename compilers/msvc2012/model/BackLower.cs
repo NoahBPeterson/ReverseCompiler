@@ -41,18 +41,22 @@ public static class FormalParamsBack {
                 var defined = new HashSet<long>();
                 foreach (var x in m.list()) if (x.instr) foreach (var d in x.dsts()) if (d.kind is 1 or 2) defined.Add(d.sym.@base.p);
                 var freed = new List<Sy>();
+                bool seenInstr = false;
                 for (var t = entry.next; !t.no;) {
                     var nx = t.next;
-                    if (t.kind is 0x19 or 0x1a or 0x16) { t = nx; continue; }
-                    if (!t.instr || t.dst.no || t.src.no || !t.src.next.no) break;
-                    bool paramSrc = t.src.kind == 1 && (t.src.sym.cls == 3 && !defined.Contains(t.src.sym.@base.p) || t.src.sym.cls == 0x10);
-                    if (paramSrc && t.dst.kind is 1 or 2 && t.dst.sym.@base.cls == 5) {
-                        if (t.src.sym.cls == 3) freed.Add(t.src.sym);
-                        t.remove();
-                        t = nx;
-                        continue;
+                    if (t.kind is 0x16 || (!seenInstr && t.kind is 0x19 or 0x1a)) { t = nx; continue; }
+                    if (t.kind is 0x19 or 0x1a or 0x11 or 0x13 or 0xe or 0xf or 0x18) break;
+                    if (t.instr) {
+                        seenInstr = true;
+                        if (!t.dst.no && !t.src.no && t.src.next.no) {
+                            bool paramSrc = t.src.kind == 1 && (t.src.sym.cls == 3 && !defined.Contains(t.src.sym.@base.p) || t.src.sym.cls == 1);
+                            if (paramSrc && t.dst.kind is 1 or 2 && t.dst.sym.@base.cls == 5) {
+                                if (t.src.sym.cls == 3) freed.Add(t.src.sym);
+                                t.remove();
+                            }
+                        }
                     }
-                    break;
+                    t = nx;
                 }
                 foreach (var s in freed) m.free(s);
             }

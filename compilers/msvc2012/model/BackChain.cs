@@ -158,6 +158,39 @@ public static class BackChain {
         }
         PeepsBack.back(m);
         CodegenBack.back(m);
+        // Undo MdmAdjustRegParams (Frame.cs:81) calling m.exposed(v) on register parameters:
+        // if no operand in the function takes &p (kind 3) or an LEA referencing p (kind 5), clear b9 & 2 so Globregs does not treat p as address-taken.
+        var addrTaken = new HashSet<long>();
+        foreach (var x in m.list()) if (x.instr) foreach (var o in x.srcs().Concat(x.dsts())) {
+            if (o.kind == 3 && !o.sym.no) addrTaken.Add(o.sym.@base.p);
+            else if (o.kind == 5 && !o.msym.no) addrTaken.Add(o.msym.@base.p);
+        }
+        var entry = m.list().First(t => t.kind == 0x17);
+        for (var p = m.tu(m.u32(entry.p + 0x2c)); !p.no; p = p.next) {
+            if (p.sym.no || p.sym.@base.cls != 5) continue;
+            var b = p.sym.@base;
+            if (!addrTaken.Contains(b.p)) {
+                for (var s = b; !s.no; s = s.part) s.b9 &= ~2L;
+            }
+        }
+        // If the function returns a value in a register (TLS+0x116b4 != 0) but NColor coalesced away all
+        // explicit `MOV physRetReg <- val` instructions, emit `RETURN (0x528) <- physRetReg` before exit
+        // so Lower.result restores TLS+0x116b4 and LateSsa/Globregs keep the return value live at exit.
+        long retIdx = m.T(0x116b4);
+        if (retIdx != 0 && !m.list().Any(t => t.instr && t.op == 0x528)) {
+            long fe = m.u32(m.func), rk = m.u8(fe + 0x3b) & 0x1f, rn = m.u16(fe + 0x44) & 0xfff;
+            if (rn > 0 && rk != 8 && !(rk is 6 or 7 && rn is not (1 or 2 or 4 or 8))) {
+                long retType = (rk << 12) | rn;
+                var exit = m.list().LastOrDefault(t => t.kind == 0x18);
+                if (exit is { no: false }) {
+                    var ret = m.make(0xf, 0x528, retType);
+                    ret.bd |= 1;
+                    ret.line = exit.line;
+                    ret.append(Phys.leaf(m, Saved.register(m, retIdx), retType));
+                    ret.before(exit);
+                }
+            }
+        }
     }
 }
 
