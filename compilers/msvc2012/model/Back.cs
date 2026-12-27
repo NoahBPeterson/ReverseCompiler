@@ -18,6 +18,64 @@ public static class TailFromFlowBack {
     public const long at = 0x100486d0; public const string until = "dop2_EncodeAndRelated"; public const bool chain = true;
     public static void run(Mem m) { ToBytes.from(m, 6, 8); LoFinalRunAtEndBack.back(m); ScheduleBack.back(m); MscCleanBack.back(m); ToBytes.from(m, 6, 8); }
 }
+/// <summary>dop2_EncodeAndRelated 1011b150 backwards: undo branch shortening, padding, condition-code encoding, hot-patch nop, int 3 padding, and symbol offset shifts.</summary>
+public static class EncodeBack {
+    public const long at = 0x1011b150; public const string until = "UWCreateUnwindInfo";
+    public static IEnumerable<string> check(Mem a, Mem b) => dop2_EncodeAndRelated.check(a, b);
+    public static void run(Mem m) { dop2_EncodeAndRelated.run(m); back(m); dop2_EncodeAndRelated.run(m); }
+    const long ENCODE = 0x10002668;
+    public static void back(Mem m) {
+        if ((m.u32(m.func + 0xe4) & 0x80000) != 0) return;
+        // Build inverse condition-code table (EncCondCodes 1011b890)
+        var inv = new long[32];
+        for (int i = 0; i < 32; i++) inv[i] = -1;
+        for (int c = 1; c < 32; c++) {
+            long e = m.u8(m.at(ENCODE + 4 * c));
+            if (e < 32 && inv[e] < 0) inv[e] = c;
+        }
+        long local = unchecked((sbyte)m.u8(m.func + 0x54)), parameter = unchecked((sbyte)m.u8(m.func + 0x55));
+        long padType = m.glob(0x103e7350), hotType = m.glob(0x103fa824), int3Type = m.glob(0x103fa814);
+        long was = m.T(0xdccc);
+        var all = Rgn.functions(m).ToList();
+        foreach (long f in all) {
+            m.w32(m.tls + 0xdccc, f);
+            m.on(f, () => {
+                foreach (var x in m.list().ToList()) {
+                    if (x.op == Emit.PAD && (x.type == padType || x.type == hotType)) { x.remove(); continue; }
+                    if (x.op == Emit.NOP && x.type == int3Type && !x.src.no && x.src.kind == 7 && x.src.val == 3) {
+                        var nx = x.next;
+                        bool endInt3 = !nx.no && nx.op == 0x54e;
+                        if (!endInt3) {
+                            bool tail = true;
+                            for (var t = nx; !t.no; t = t.next) if (t.instr && t.op is not (0x54e or 0x54d) && !(t.op == Emit.NOP && t.type == int3Type)) { tail = false; break; }
+                            endInt3 = tail;
+                        }
+                        if (endInt3) { x.remove(); continue; }
+                    }
+                    if (!x.instr) continue;
+                    if (x.kind == 0x11 && !x.label().no) {
+                        if (x.op == Emit.SHORT_JCC) x.op = Emit.JCC;
+                        else if (x.op == Emit.SHORT_JMP) x.op = Emit.JMP;
+                    }
+                    if (x.op != 0x54d && x.kind == 0x11 && (m.u32(x.p + 0x3c) != 0 || FlowGraph.on(x))) {
+                        long cc = m.u8(x.p + 0xf) & 0x1f;
+                        if (inv[cc] >= 0) m.w8(x.p + 0xf, (m.u8(x.p + 0xf) & 0xe0) | inv[cc]);
+                    }
+                }
+            });
+        }
+        m.w32(m.tls + 0xdccc, was);
+        // Undo SymSetOffsets (1011ab50)
+        foreach (var s in m.symbols().ToList()) {
+            if (s.@base != s || s.cls is not (3 or 4 or 5) || s.cls == 3 && (s.b9 & 0x20) == 0) continue;
+            long fe = m.u32(s.p + 4), d;
+            if (s.cls == 3) d = m.i32(s.p + 0x2c) + local;
+            else { d = m.i32(fe + 0x18); m.w32(fe + 0x18, d - (s.cls == 4 ? local : parameter)); }
+            for (var p = s; !p.no; p = p.part) p.off -= d;
+        }
+    }
+}
+
 /// <summary>dop2_PreEncode 10092050 backwards (MscClean + Schedule + LoFinalRunAtEnd).</summary>
 public static class PreEncodeBack {
     public const long at = 0x10092050; public const string until = "dop2_EncodeAndRelated"; public const bool chain = true;

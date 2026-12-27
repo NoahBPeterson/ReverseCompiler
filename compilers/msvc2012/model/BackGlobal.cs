@@ -46,7 +46,8 @@ public static class GlobalOptimizeBack {
         var removed = new HashSet<long>();
         for (var x = m.first.next; !x.no && x != m.last;) {
             var next = x.next;
-            if (removed.Contains(x.p) || !x.instr || !pureOp(x.op) || x.effect(false)) { x = next; continue; }
+            if (removed.Contains(x.p) || !x.instr || x.effect(false)) { x = next; continue; }
+            if (!(pureOp(x.op) || x.op == 0x510 && !x.src.no && x.src.kind is 1 or 2 or 3 or 5 or 6 or 7 && !x.src.isvolatile)) { x = next; continue; }
             var d = x.dst;
             if (d.no || !d.next.no || d.kind != 2 || d.sym.cls != 3 || !d.sym.def.no || d.sym != d.sym.@base) { x = next; continue; }
             long bp = d.sym.p;
@@ -70,7 +71,7 @@ public static class GlobalOptimizeBack {
                         if (s.sym.def.no || s.sym.cls != 3) return false;
                         var def = s.sym.def;
                         if (removed.Contains(def.p) || !def.instr || def.effect(false)) return false;
-                        if (!(pureOp(def.op) || def.op == 0x510 && !def.src.no && def.src.kind is 2 or 6 && !def.src.isvolatile)) return false;
+                        if (!(pureOp(def.op) || def.op == 0x510 && !def.src.no && def.src.kind is 1 or 2 or 3 or 5 or 6 or 7 && !def.src.isvolatile)) return false;
                         if (def.dst.no || !def.dst.next.no || def.dst.kind != 1 || def.dst.sym != s.sym) return false;
                         if (!treeSet.Add(def.p)) return false;
                         if (!collect(def)) return false;
@@ -167,6 +168,68 @@ public static class ChainToLowerBack {
             if (x.op == 0x510 && !x.dst.no && !x.src.no && x.src.isvolatile && !x.dst.isvolatile) {
                 x.op = 0x511;
             }
+        }
+        // Reverse signed Mul2Shift.divide:
+        //   v = COPY/CONVERT n; h = MULHI v, #M; [h = ADD/SUB h, v]; [h = SHR h, #s];
+        //   w = COPY h; sh = SHR w, #(bits-1); q = ADD/003 w, sh; dst = COPY q
+        // -> dst = DIV n, #d
+        for (var x = m.first.next; !x.no && x != m.last;) {
+            var next = x.next;
+            if (!x.instr || x.op != 0x52f || x.cls != 1 || x.size is not (4 or 8)) { x = next; continue; }
+            int bits = (int)x.size * 8;
+            var vOp = x.src;
+            var mOp = vOp.no ? m.tu(0) : vOp.next;
+            if (vOp.no || mOp.no || vOp.kind is not (1 or 2) || mOp.kind != 7) { x = next; continue; }
+            var vDef = x.prev;
+            if (vDef.no || !vDef.instr || vDef.op is not (0x510 or 0x514) || vDef.dst.no || vDef.dst.sym != vOp.sym) { x = next; continue; }
+            long M = mOp.val;
+            var cur = x;
+            var toRemove = new List<Tu> { vDef, x };
+            int addSub = 0; // +1 for ADD, -1 for SUB
+            if (!cur.next.no && cur.next.instr && cur.next.op is 0x52c or 0x52d or 0x003 && cur.next.src.sym == cur.dst.sym && !cur.next.src.next.no && cur.next.src.next.sym == vOp.sym) {
+                cur = cur.next;
+                addSub = cur.op == 0x52d ? -1 : 1;
+                toRemove.Add(cur);
+            }
+            long s = 0;
+            if (!cur.next.no && cur.next.instr && cur.next.op == 0x537 && cur.next.src.sym == cur.dst.sym && !cur.next.src.next.no && cur.next.src.next.kind == 7) {
+                cur = cur.next;
+                s = cur.src.next.val;
+                toRemove.Add(cur);
+            }
+            var wDef = cur.next;
+            if (wDef.no || !wDef.instr || wDef.op != 0x510 || wDef.src.sym != cur.dst.sym) { x = next; continue; }
+            var sh = wDef.next;
+            if (sh.no || !sh.instr || sh.op != 0x537 || sh.src.sym != wDef.dst.sym || sh.src.next.no || sh.src.next.kind != 7 || sh.src.next.val != bits - 1) { x = next; continue; }
+            var qAdd = sh.next;
+            if (qAdd.no || !qAdd.instr || qAdd.op is not (0x52c or 0x003) || qAdd.src.sym != wDef.dst.sym || qAdd.src.next.no || qAdd.src.next.sym != sh.dst.sym) { x = next; continue; }
+            var dstCopy = qAdd.next;
+            if (dstCopy.no || !dstCopy.instr || dstCopy.op != 0x510 || dstCopy.src.sym != qAdd.dst.sym) { x = next; continue; }
+            // Recover divisor d from (M, s, addSub, bits)
+            System.Numerics.BigInteger two = System.Numerics.BigInteger.One << (bits + (int)s);
+            System.Numerics.BigInteger mFull = M;
+            if (addSub > 0 && M < 0) mFull += System.Numerics.BigInteger.One << bits;
+            else if (addSub < 0 && M > 0) mFull -= System.Numerics.BigInteger.One << bits;
+            if (mFull == 0) { x = next; continue; }
+            long signD = mFull > 0 ? 1 : -1;
+            var absM = System.Numerics.BigInteger.Abs(mFull);
+            long dCand = (long)((two + absM - 1) / absM) * signD;
+            long dFound = 0;
+            for (long delta = -2; delta <= 2; delta++) {
+                long d = dCand + delta;
+                if (d is 0 or 1 or -1) continue;
+                var (mCheck, sCheck) = Mul2Shift.signed(d, bits);
+                if (mCheck == M && sCheck == s) { dFound = d; break; }
+            }
+            if (dFound == 0) { x = next; continue; }
+            // Replace sequence with DIV dst <- n, #dFound
+            toRemove.AddRange([wDef, sh, qAdd, dstCopy]);
+            var div = m.ins(0x534, x.type, m.copy(dstCopy.dst), vDef, m.copy(vDef.src), m.num(x.type, dFound));
+            div.line = dstCopy.line;
+            if (div.dst.kind is 1 or 2 && !div.dst.sym.def.no) div.dst.sym.def = div;
+            next = dstCopy.next;
+            for (int i = toRemove.Count - 1; i >= 0; i--) toRemove[i].remove();
+            x = next;
         }
     }
 }

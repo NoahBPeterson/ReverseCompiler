@@ -131,7 +131,7 @@ public static class Mul2Shift {
     }
 
     /// <summary>MsGetSignedMagic 10157580, MsGetSignedMagic64 101576c0. For 64 bits the compiler takes the sign from the low half</summary>
-    static (long M, long s) signed(long d, int W) {
+    internal static (long M, long s) signed(long d, int W) {
         BigInteger two = BigInteger.One << W - 1, ad = BigInteger.Abs(d), t = two + (d >> 31 & 1), anc = t - 1 - t % ad, q1 = two / anc, r1 = two - q1 * anc, q2 = two / ad, r2 = two - q2 * ad, delta; long s = -1;
         do {
             s++; q1 *= 2; r1 *= 2; if (r1 >= anc) { q1 += 1; r1 -= anc; }
