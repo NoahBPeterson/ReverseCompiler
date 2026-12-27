@@ -108,3 +108,9 @@ lifts 300 random functions without search and prints the share of exact ones by 
 | `runs/` | results; every run writes a new file here |
 | `local/` | private: compiler, decompiled compiler, game, debug files, known sources. Never publish |
 | `archive/` | finished one-off scripts and probes that the notes name (`archive/README.md`) |
+
+## License
+
+ReverseCompiler is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [LICENSE](LICENSE).
+
+Contributions require agreement to the [Contributor License Agreement](CLA.md) — see [CONTRIBUTING.md](CONTRIBUTING.md).
