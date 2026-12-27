@@ -4,10 +4,10 @@ namespace model;
 /// First question for every pass: is its own output such a list? (`PV_TWICE=1 rc prove PASS ..`: the model of the pass runs twice.) These classes ask it for several passes at once</summary>
 /// <summary>behind the frame's code: flow, final lowering, late optimizer, flow again, clean-up and scheduler</summary>
 public static class TailBehindFrame { public const long at = 0x10091c10; public const string until = "dop2_EncodeAndRelated"; public const bool chain = true; public static void run(Mem m) => ToBytes.from(m, 4, 8); }
-/// <summary>TailBehindFrame with LoFinalRunAtEndBack + ScheduleBack + MscCleanBack applied to the output before re-running TailBehindFrame.</summary>
+/// <summary>TailBehindFrame with backward steps applied before re-running passes 4..8.</summary>
 public static class TailBehindFrameBack {
     public const long at = 0x10091c10; public const string until = "dop2_EncodeAndRelated"; public const bool chain = true;
-    public static void run(Mem m) { ToBytes.from(m, 4, 8); LoFinalRunAtEndBack.back(m); ScheduleBack.back(m); MscCleanBack.back(m); ToBytes.from(m, 4, 8); }
+    public static void run(Mem m) { ToBytes.from(m, 4, 8); LoFinalRunAtEndBack.back(m); ScheduleBack.back(m); MscCleanBack.back(m); MdmOptimizePrologBack.back(m); LateGlobalOptimizeBack.back(m); ToBytes.from(m, 4, 8); }
 }
 /// <summary>the same without the first flow steps: from the final lowering on</summary>
 public static class TailFromFinish { public const long at = 0x10091c90; public const string until = "dop2_EncodeAndRelated"; public const bool chain = true; public static void run(Mem m) => ToBytes.from(m, 5, 8); }
@@ -22,6 +22,68 @@ public static class TailFromFlowBack {
 public static class PreEncodeBack {
     public const long at = 0x10092050; public const string until = "dop2_EncodeAndRelated"; public const bool chain = true;
     public static void run(Mem m) { dop2_PreEncode.run(m); LoFinalRunAtEndBack.back(m); ScheduleBack.back(m); MscCleanBack.back(m); dop2_PreEncode.run(m); }
+}
+
+/// <summary>MdmOptimizeProlog 100487a0 backwards: remove `mov rax/r11, rsp` and restore `[rax/r11 + disp]` back to `[rsp + disp + moved]`.</summary>
+public static class MdmOptimizePrologBack {
+    const int RSP = 5, RAX = 1, R11 = 0xc;
+    static bool push(Tu x) => x.op is 0x81 or 0x1fd or 0x1fe;
+    static bool sub(Tu x) => x.op == 0x29e && x.dst.kind == 1 && x.dst.phys is { no: false, cls: 1, id: RSP };
+    static bool isPhys(Tu o, long id) => !o.no && o.kind == 1 && o.phys is { no: false, cls: 1 } p && p.id == id && o.sym == o.phys;
+    public static void back(Mem m) {
+        long type = m.glob(0x103fa808);
+        Tu fixedreg(long n) { var r = m.sy(m.T(0x113f4) + 100 * n); var o = m.reg(type, r); o.phys = r; return o; }
+        Tu mov = m.tu(0); long reg = 0;
+        for (var x = m.first; !x.no; x = x.next) {
+            if (x.kind == 0xe || x.kind == 0x1a && (m.u32(x.p + 0x30) != 0 || FgDoEarlyLateFlowOptsOnce.shared(x))) break;
+            if (!x.instr) continue;
+            if (x.op == 0x13b && isPhys(x.src, RSP) && (isPhys(x.dst, RAX) || isPhys(x.dst, R11))) { mov = x; reg = x.dst.phys.id; break; }
+        }
+        if (mov.no) return;
+        var r = m.sy(m.T(0x113f4) + 100 * reg);
+        long moved = 0;
+        for (var x = mov.next; !x.no; x = x.next) {
+            if (x.kind == 0xe || x.kind == 0x1a && (m.u32(x.p + 0x30) != 0 || FgDoEarlyLateFlowOptsOnce.shared(x))) break;
+            if (!x.instr || x.op == 0x577) continue;
+            if (sub(x)) { var n = x.srcs().ElementAt(1); if (n.kind != 7) break; moved += n.val; continue; }
+            if (push(x)) { moved += 8; continue; }
+            foreach (bool source in new[] { true, false }) {
+                for (var o = source ? x.src : x.dst; !o.no;) {
+                    var next = o.next;
+                    if (o.kind is 5 or 6 && !o.@base.no && isPhys(o.@base, reg)) {
+                        var n = m.copy(o); var b = m.use(fixedreg(RSP)); b.fl |= 0x80; n.@base = b; n.disp = o.disp + moved;
+                        if (source) m.swapSrc(x, o, n); else m.swapDst(x, o, n);
+                        next = source ? x.src : x.dst;
+                    }
+                    o = next;
+                }
+            }
+            if (Free.touches(x.dsts(), r)) break;
+        }
+        mov.remove();
+    }
+}
+
+/// <summary>LateGlobalOptimize 1007bac0 backwards: undo LgoTrackZero.zeroed (inserted `xorps` + implicit full XMM second source on scalar conversions/roots).</summary>
+public static class LateGlobalOptimizeBack {
+    static bool isZeroConv(long op) => op is 0x65 or 0x66 or 0x67 or 0x68 or 0x296 or 0x297 or 0x414 or 0x415 or 0x416 or 0x417 or 0x41a or 0x41b;
+    public static void back(Mem m) {
+        for (var x = m.first.next; !x.no && x != m.last; x = x.next) {
+            if (!x.instr || !isZeroConv(x.op) || x.dst.no || !Phys.xmm(x.dst)) continue;
+            var s2 = x.src.no ? m.tu(0) : x.src.next;
+            if (s2.no || !Phys.xmm(s2) || s2.size != 16 || Pick.whole(s2.phys) != Pick.whole(x.dst.phys)) continue;
+            var whole = Pick.whole(x.dst.phys);
+            x.drop(s2);
+            for (var p = x.prev; !p.no && p.kind is not (0x19 or 0x1a or 0xe or 0x11); p = p.prev) {
+                if (!p.instr) continue;
+                if (p.op == 0x2b7 && !p.dst.no && Phys.xmm(p.dst) && Pick.whole(p.dst.phys) == whole && !p.src.no && !p.src.next.no && Phys.xmm(p.src) && Phys.xmm(p.src.next) && Pick.whole(p.src.phys) == whole && Pick.whole(p.src.next.phys) == whole) {
+                    p.remove();
+                    break;
+                }
+                if (p.srcs().Concat(p.dsts()).Any(o => Phys.xmm(o) && Pick.whole(o.phys) == whole)) break;
+            }
+        }
+    }
 }
 
 /// <summary>MscClean 1013fa90 backwards: when MscClean would modify an instruction after ScheduleBack, reorder within the stretch (respecting DAG dependences) so MscClean leaves it alone and Schedule still produces the same result.</summary>
@@ -268,25 +330,54 @@ public static class ScheduleBack {
                 Tu p = cur[ip];
                 if (!p.instr || p.dst.no || p.dst.kind != 1 || p.dst.phys.no) continue;
                 Sy pr = p.dst.phys;
-                // Kind 5/6: lea r, [ea] with earlier user [ea + d]
+                // Kind 5/6/7/8/9/10: lea r, [ea] with earlier user
                 if (p.op == 0x114 && p.srcs().Where(o => o.kind == 5).Cast<Tu?>().FirstOrDefault() is { } l) {
                     for (int iu = ip - 1; iu >= 0; iu--) {
                         Tu u = cur[iu];
                         if (!u.instr || memOf(u) is not { } a) continue;
-                        if (a.op != l.op || (a.fl & 0xf) != (l.fl & 0xf) || !sameReg(a.@base, l.@base) || !sameReg(a.index, l.index)) continue;
-                        long newDisp = wrap32(a.disp - l.disp);
-                        var keepU = m.mark();
-                        foreach (var o in new[] { a.@base, a.index }) if (!o.no) u.drop(o);
-                        a.@base = m.tu(0); a.index = m.tu(0);
-                        var nb = m.copy(p.dst); nb.fl |= 0x80; u.append(nb); nb.fl |= 0x40;
-                        a.@base = nb; a.op = 0x4fe; a.fl &= ~0xfL; a.disp = newDisp; m.w32(a.p + 0x2c, 0);
-                        var cand = cur.ToList();
-                        cand.RemoveAt(iu);
-                        cand.Insert(ip, u);
-                        int sc = same(forward(cand));
-                        if (sc == want.Count) { m.hit("order: found by unbreaking kind 5"); link(cand); return cand[^1]; }
-                        if (sc > curScore) { cur = cand; curScore = sc; improved = true; break; }
-                        m.reset(keepU);
+                        // Kind 5/6: exact same base/index/scale
+                        if (a.op == l.op && (a.fl & 0xf) == (l.fl & 0xf) && sameReg(a.@base, l.@base) && sameReg(a.index, l.index)) {
+                            long newDisp = wrap32(a.disp - l.disp);
+                            var keepU = m.mark();
+                            foreach (var o in new[] { a.@base, a.index }) if (!o.no) u.drop(o);
+                            a.@base = m.tu(0); a.index = m.tu(0);
+                            var nb = m.copy(p.dst); nb.fl |= 0x80; u.append(nb); nb.fl |= 0x40;
+                            a.@base = nb; a.op = 0x4fe; a.fl &= ~0xfL; a.disp = newDisp; m.w32(a.p + 0x2c, 0);
+                            var cand = cur.ToList();
+                            cand.RemoveAt(iu);
+                            cand.Insert(ip, u);
+                            int sc = same(forward(cand));
+                            if (sc == want.Count) { m.hit("order: found by unbreaking kind 5"); link(cand); return cand[^1]; }
+                            if (sc > curScore) { cur = cand; curScore = sc; improved = true; break; }
+                            m.reset(keepU);
+                        }
+                        // Kind 7/8: lea r, [lb + d] folded into a.@base (with a.index present)
+                        Tu lb = l.@base.no ? l.index : l.@base;
+                        if (!lb.no && (l.@base.no || l.index.no) && !a.@base.no && sameReg(a.@base, lb)) {
+                            var keepU = m.mark();
+                            m.w32(a.@base.p + 0x24, m.u32(p.dst.p + 0x24)); a.@base.phys = p.dst.phys;
+                            a.disp = wrap32(a.disp - l.disp);
+                            var cand = cur.ToList();
+                            cand.RemoveAt(iu);
+                            cand.Insert(ip, u);
+                            int sc = same(forward(cand));
+                            if (sc == want.Count) { m.hit("order: found by unbreaking kind 7/8"); link(cand); return cand[^1]; }
+                            if (sc > curScore) { cur = cand; curScore = sc; improved = true; break; }
+                            m.reset(keepU);
+                        }
+                        // Kind 9/10: lea r, [lb + d] folded into a.index
+                        if (!lb.no && (l.@base.no || l.index.no) && !a.index.no && sameReg(a.index, lb)) {
+                            var keepU = m.mark();
+                            m.w32(a.index.p + 0x24, m.u32(p.dst.p + 0x24)); a.index.phys = p.dst.phys;
+                            a.disp = wrap32(a.disp - (l.disp << (int)(a.fl & 0xf)));
+                            var cand = cur.ToList();
+                            cand.RemoveAt(iu);
+                            cand.Insert(ip, u);
+                            int sc = same(forward(cand));
+                            if (sc == want.Count) { m.hit("order: found by unbreaking kind 9/10"); link(cand); return cand[^1]; }
+                            if (sc > curScore) { cur = cand; curScore = sc; improved = true; break; }
+                            m.reset(keepU);
+                        }
                     }
                 }
                 if (improved) break;

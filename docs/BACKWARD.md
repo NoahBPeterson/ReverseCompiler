@@ -28,11 +28,11 @@ Measured on `t42c..f` (417 functions: `t42c` = 147, `t42d` = 137, `t42e` = 109, 
 | `LateGlobalOptimize` (`1007bac0`) | 391 / 417 (3 failed) fixed point | 23 that move + 3 failures |
 | `LoFinalLower` (`100b00b0`) | 415 / 417 fixed point | — |
 | `dop2_PostCodegenFlowOpts` (`10091c10`) | 417 / 417 fixed point | — |
-| Tail chain behind frame (`TailBehindFrame`, steps 4–7) | **341 / 417 (81.8%)** (`TailBehindFrameBack`) | Remaining diffs mainly `LateGlobalOptimize` and `MdmOptimizeProlog` |
+| Tail chain behind frame (`TailBehindFrame`, steps 4–7) | **357 / 417 (85.6%)** (`TailBehindFrameBack`) | Adds `MdmOptimizePrologBack` + `LateGlobalOptimizeBack` (`LgoTrackZero.zeroed`); 32 non-`TailFromFlow` diffs left |
 | `dop2_CodegenUpdate` (`10092120`, frame/prologue/epilogue) | **417 / 417 (100.0%)** (`FrameBack`, `FrameFromResult`) | Complete in `BackFrame.cs` |
 | `dop2_GlobalRegAlloc` (`1016a620`, `RegistersAgain`) | 235 / 417 (134, 82, 19, 0) | In progress: register choice order (coalesced copies), folded loads, duplicate stores |
-| `Peeps` | 379 / 417 fixed point | The 38 that move |
-| `dop2_PostLowerPreRegAllocGlobalOpts` (`10081d70`) | 139 / 147 (`t42c`) fixed point | — |
+| `Peeps` (`100805c0`) | **417 / 417 (100.0%)** (`PeepsBack`) | Complete in `BackPeeps.cs` (`Peeps.compare` `TEST`+`MOV`, dead `MOV`, `Peeps.stores` `PpLocalCSE`) |
+| `dop2_PostLowerPreRegAllocGlobalOpts` (`10081d70`) | **416 / 417 (99.8%)** (`PostLowerBack`) | 1 diff (`0x141d70df0`: removed acyclic `0x577` scope-entry kill) |
 | `dop2_Codegen` (`100971a0`, lowering) | not a fixed point | Machine ops back to IR ops, verified list-to-list |
 | `GlobalOptimize` (`1009c270`) | `t42c`: 31/147 exact (+91 differing only in var numbers/flags/order) | Address `p + c` allocates a new variable on a second run |
 | Inliner, set-up, reader (chapters 04, 03, 02) | forward model complete (`BytesFromStream`) | Backward steps from IR to C++ text (flat printer already right for 359 / 412 known functions) |
