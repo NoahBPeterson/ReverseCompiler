@@ -3640,7 +3640,8 @@ one of the two gained functions comes from 66.6, none lost. On lists lifted from
 - A struct parameter of an expanded function comes back with a second copy (0x525 of 0x525) or as a variable that is copied once more (3 of 24 probe functions).
 
 ### Not verified in the code
-- `RdrBinaryOp`: the special case that turns an operation 0xba5 into 0xba6 was not followed. Which option puts locals of the source on the unsafe side in `MscUnsafeQuestionArmLeaf` is not known.
+- `RdrBinaryOp`: the special case that turns 0xba5 into 0xba6 is about managed code, by the names of the intrinsics: 0xba5 is `CORFIELDREF`, 0xba6 `CORFIELDADDR`. `RdrOpField` makes the first; when something is added to its result, the reader wants the address of the field and not its value. (Read in MSVC-2012-Decomp, not probed.)
+- `MscUnsafeQuestionArmLeaf` puts locals and parameters of the source on the unsafe side under `/RTCu` (TLS 0xdce0, set from the function's pragma state). cl refuses `/RTC` together with `/O1` or `/O2`, so optimized code never takes that branch. A second one is for managed code. (Read in MSVC-2012-Decomp, not probed.)
 - `RdrFunction` was read only where it hoists; its order of arguments, the post lists of arguments and the hidden address of a struct result rest on the first author's reading, and so do `RdrOpEqs`, `RdrReturn`, `RdrArgument`,
   `RdrOpField`, `RdrSetUnionAccess` and `RdrBitAssign`.
 - That the scale constant comes first for a constant subscript rests on the printed lists, the routine of the front end that builds the product was not read for it.
