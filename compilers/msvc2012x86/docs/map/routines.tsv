@@ -1,0 +1,9 @@
+chapter	pass	address	routine	bytes	sources	status	where	remark
+16	NColor	50e56830	NColor	725	-	named	rc_passes.md 1	the driver; order of the steps not read
+16	NColor	50eebe40	NColPrioritizeCandidates	755	-	named	rc_passes.md 1	priority formula (1.2) compared with the traced value of 21,463 values
+16	NColor	50e58bb0	NColMdGetPrefRegOrder	524	-	named	rc_passes.md 1	order of the integer registers (1.3), incl. the "already used" step that looks at eax, ecx and edx only
+16	NColor	50e58a00	NColMdGetRegOrder	224	-	named	rc_passes.md 1	fixed tables for byte and float registers (1.3)
+16	NColor	50deb0a0	NColDeterminePhysregUseable	1029	-	named	rc_passes.md 1	which registers a value may use; seen from its results only
+16	NColor	50e57de0	NColDeterminePhysregAvail	-	-	named	rc_passes.md 1	the walk and its two fallbacks (1.3), 17,799 integer and 4,263 xmm choices replayed
+16	NColor	50dc9230	NColBestCoverage	4562	-	named	rc_passes.md 1	called when no register is free over the whole life (1.4); its score is not read
+16	NColor	50eb3c60	MeasureBytePressure	313	-	named	rc_passes.md 1	not in the x64 back end; what it does is not known yet
