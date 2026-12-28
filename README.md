@@ -78,7 +78,8 @@ Pass-by-pass backward steps verified directly against the forward model on `t42c
 | `ChainToLower` (`ChainToLowerBack`, pre-lower opts) | 386 | 417 | 92.6 % |
 | `GlobalOptimize` (`GlobalOptimizeBack`) | 255 | 417 | 61.2 % |
 | Recovered IR → C++ (`BackToC` + `rcil2c`) | 408 | 417 | 97.8 % |
-| End-to-end post-Encode → C++ (`FullBackToC`, all 11 backward passes + `rcil2c`) | 417 | 417 | 100.0 % |
+| End-to-end post-Encode → C++ (`FullBackToC`, all 11 backward passes + `rcil2c`) | 403 | 417 | 96.6 % |
+| End-to-end raw x86-64 bytes → C++ (`BytesToCBack`, `DecodeBack` + full backward chain + `rcil2c`) | 396 | 417 | 95.0 % |
 
 ### Reverse reader by byte band (Fallout 4, `g41a–e`, with search)
 

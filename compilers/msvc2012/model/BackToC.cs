@@ -146,7 +146,8 @@ public static class BackToC {
                 r.src = readLeaves(t.src);
                 r.dst = readLeaves(t.dst);
             } else if (t.kind == 0x1a) {
-                r.label = m.u32(p + 0x28);
+                long rl = m.u32(p + 0x28);
+                r.label = rl != 0 ? rl : labels.TryGet(p, out long ln) ? ln : 0;
                 long lrec = m.u32(p + 0x2c);
                 if (lrec != 0) r.lrec = readHex(m, lrec, 0x60);
             }
@@ -275,14 +276,24 @@ public static class FullBackToC {
         _ => 2
     };
 
-    static void normalizeForC(Mem m) {
-        // Strip dead/placeholder 0x577 marks, NOPs (0x16a, 0x16b), prefetches (0x1d7..0x1dc), and fences (0x116, 0x135, 0x1a8, 0x286)
-        foreach (var x in m.list().Where(t => t.instr && (t.op is 0x577 or 0x16a or 0x16b or 0x116 or 0x135 or 0x1a8 or >= 0x1d7 and <= 0x1dc || t.op == 0x286 && t.src.no)).ToList()) x.remove();
+    internal static void normalizeForC(Mem m) {
+        // Strip dead/placeholder 0x577 marks, NOPs (0x16a, 0x16b), prefetches (0x1d7..0x1dc), fences (0x116, 0x135, 0x1a8, 0x286), int3 (0x0fa), and stray push/pop (0x081, 0x1fd, 0x1d4)
+        foreach (var x in m.list().Where(t => t.instr && (t.op is 0x577 or 0x16a or 0x16b or 0x116 or 0x135 or 0x1a8 or 0x0fa or 0x081 or 0x1fd or 0x1d4 or >= 0x1d7 and <= 0x1dc || t.op == 0x286 && t.src.no)).ToList()) x.remove();
 
         static void toIntrin(Mem m, Tu x, int id, int nArgs) {
             while (!x.dst.no && !x.dst.next.no) x.dropDst(x.dst.next);
             var tops = x.srcs().Where(s => (s.fl & 0x80) == 0).ToList();
+            if (tops.Count == nArgs - 1 && !x.dst.no && nArgs >= 2) {
+                var c = m.copy(x.dst); c.fl &= ~0xc0L;
+                x.append(c);
+                tops = x.srcs().Where(s => (s.fl & 0x80) == 0).ToList();
+            }
             foreach (var s in tops.Skip(nArgs)) x.drop(s);
+            if (id >= 0x1b0 && id != 0x33f) {
+                foreach (var s in x.srcs().Where(s => (s.fl & 0x80) == 0)) {
+                    if (s.kind != 7 && (s.cls == 5 || s.cls is 1 or 2)) s.type = 0xc010;
+                }
+            }
             x.op = 0x553;
             x.kind = 0x12;
             m.w16(x.p + 0x48, id);
@@ -317,7 +328,7 @@ public static class FullBackToC {
                 case 0x114 when !x.src.no && x.src.kind == 5:
                     x.op = 0x510;
                     break;
-                case 0x032 or 0x057 or 0x058 or 0x2a5 or 0x2a6:
+                case 0x032 or 0x057 or 0x058 or 0x2a5 or 0x2a6 or 0x012:
                     x.op = 0x53d;
                     break;
                 case 0x2a4 when !x.src.no && !x.src.next.no: {
@@ -341,9 +352,9 @@ public static class FullBackToC {
                         x.src.next.type = 0x9000;
                     }
                     break;
-                case 0x103 or 0x107:
-                    if (!x.src.no && x.src.kind == 4 && x.src.op != 0x506) {
-                        // Tail call: lift to 0x545 (CALL) after dropping non-attached rsp/set/scratch operands
+                case 0x103 or 0x104 or 0x107:
+                    if (!x.src.no && (x.src.kind != 4 || x.src.op != 0x506)) {
+                        // Tail call (direct or indirect `rex jmp [mem]`): lift to 0x545 (CALL)
                         foreach (var d in x.dsts().ToList()) {
                             if ((d.fl & 0x80) == 0 && (d.kind == 0xa || d.kind == 0xb || d.kind == 1 && !d.phys.no && d.sym == d.phys && d.phys.id is 0x80 or 0x161)) x.dropDst(d);
                         }
@@ -387,7 +398,33 @@ public static class FullBackToC {
                 case 0x1fa: toIntrin(m, x, 0x307, 2); break; // punpckldq -> _mm_unpacklo_epi32
                 case 0x1fb: toIntrin(m, x, 0x308, 2); break; // punpcklqdq -> _mm_unpacklo_epi64
                 case 0x1fc: toIntrin(m, x, 0x306, 2); break; // punpcklwd -> _mm_unpacklo_epi16
+                case 0x1f8: toIntrin(m, x, 0x302, 2); break; // punpckhwd -> _mm_unpackhi_epi16
+                case 0x1f9: toIntrin(m, x, 0x305, 2); break; // punpcklbw -> _mm_unpacklo_epi8
+                case 0x062: toIntrin(m, x, 0x291, 1); break; // cvtps2pd -> _mm_cvtps_pd
+                case 0x1de: toIntrin(m, x, 0x2fe, 2); break; // pshufd -> _mm_shuffle_epi32
+                case 0x144 or 0x147: toIntrin(m, x, 0x214, 2); break; // movhlps/movlhps -> _mm_movelh_ps
+                case 0x14b: toIntrin(m, x, 0x1f1, 1); break; // movmskps -> _mm_movemask_ps
+                case 0x201: toIntrin(m, x, 0x1c1, 1); break; // rcpps -> _mm_rcp_ps
+                case 0x218: toIntrin(m, x, 0x1c3, 1); break; // rsqrtps -> _mm_rsqrt_ps
+                case 0x038: toIntrin(m, x, 0x1d1, 2); break; // cmpleps -> _mm_cmple_ps
+                case 0x03c: toIntrin(m, x, 0x1cf, 2); break; // cmpltps -> _mm_cmplt_ps
+                case 0x1c8: toIntrin(m, x, 0x2fc, 3); break; // pinsrw -> _mm_insert_epi16
+                case 0x1e2: toIntrin(m, x, 0x2de, 2); break; // pslld -> _mm_slli_epi32
+                case 0x1e8: toIntrin(m, x, 0x2e9, 2); break; // psrld -> _mm_srli_epi32
+                case 0x132: toIntrin(m, x, 0x1c7, 2); break; // maxps -> _mm_max_ps
+                case 0x134: toIntrin(m, x, 0x1c6, 2); break; // maxss -> _mm_max_ss
+                case 0x137: toIntrin(m, x, 0x1c5, 2); break; // minps -> _mm_min_ps
+                case 0x138 or 0x139: toIntrin(m, x, 0x1c4, 2); break; // minss -> _mm_min_ss
+                case 0x0ef: toIntrin(m, x, 0x5d3, 2); break; // haddps -> _mm_hadd_ps
                 case 0x207: toIntrin(m, x, 0x33f, 0); break; // rdtsc -> __rdtsc
+                case 0x2b3:
+                    while (!x.dst.no && !x.dst.next.no) x.dropDst(x.dst.next);
+                    { var tops = x.srcs().Where(s => (s.fl & 0x80) == 0).ToList(); foreach (var s in tops.Skip(1)) x.drop(s); }
+                    x.op = 0x510;
+                    break;
+                case 0x215:
+                    x.op = 0x530;
+                    break;
                 case 0x079 or 0x07a:
                     x.op = 0x534;
                     break;
@@ -571,12 +608,49 @@ public static class FullBackToC {
             if (x.dst.no || x.dst.kind != 1 || x.dst.sym.no || !usedFlags.Contains(x.dst.sym.p)) x.remove();
         }
 
-        // Ensure 0x52e (MUL) always has exactly 2 top-level sources (e.g. 1-op imul or 3-op imul)
-        foreach (var x in m.list()) if (x.instr && x.op == 0x52e) {
-            while (!x.dst.no && !x.dst.next.no) x.dropDst(x.dst.next);
-            var tops = x.srcs().Where(s => (s.fl & 0x80) == 0).ToList();
-            if (tops.Count == 1 && !x.dst.no) { var c = m.copy(x.dst); c.fl &= ~0xc0L; x.append(c); }
-            else foreach (var s in tops.Skip(2)) x.drop(s);
+        // Ensure 0x53e (BT) -> 0x531 (AND), unary IR ops have dst + 1 top-level src, and binary IR ops have dst + 2 top-level srcs
+        foreach (var x in m.list().ToList()) if (x.instr) {
+            if (x.op == 0x53e) x.op = 0x531;
+            if (x.op is 0x510 or 0x514 or 0x515 or 0x516) {
+                while (!x.dst.no && !x.dst.next.no) x.dropDst(x.dst.next);
+                var tops = x.srcs().Where(s => (s.fl & 0x80) == 0).ToList();
+                foreach (var s in tops.Skip(1)) x.drop(s);
+                if (x.dst.no || tops.Count == 0) x.remove();
+            } else if (x.op is 0x52c or 0x52d or 0x52e or 0x530 or 0x531 or 0x532 or 0x533 or 0x534 or 0x537) {
+                while (!x.dst.no && !x.dst.next.no) x.dropDst(x.dst.next);
+                var tops = x.srcs().Where(s => (s.fl & 0x80) == 0).ToList();
+                if (x.dst.no && tops.Count >= 1) {
+                    var d = m.copy(tops[0]); d.fl &= ~0xc0L;
+                    x.dst = d;
+                }
+                if (tops.Count == 1 && !x.dst.no) {
+                    var c = m.copy(x.dst); c.fl &= ~0xc0L;
+                    x.append(c);
+                } else foreach (var s in tops.Skip(2)) x.drop(s);
+                if (x.dst.no || x.srcs().Count(s => (s.fl & 0x80) == 0) != 2) x.remove();
+            }
+        }
+
+        // Ensure every memory operand's base/index leaves are attached in x.srcs() (fl |= 0x80) so rcil2c finds every address part
+        foreach (var x in m.list()) if (x.instr) {
+            var existing = x.srcs().Select(s => s.p).ToHashSet();
+            foreach (var ea in x.srcs().Concat(x.dsts()).ToList()) {
+                if (ea.kind is not (5 or 6)) continue;
+                if (!ea.@base.no && !existing.Contains(ea.@base.p)) {
+                    var nb = m.copy(ea.@base);
+                    nb.fl |= 0x80;
+                    x.append(nb);
+                    ea.@base = nb;
+                    existing.Add(nb.p);
+                }
+                if (!ea.index.no && !existing.Contains(ea.index.p)) {
+                    var ni = m.copy(ea.index);
+                    ni.fl |= 0x80;
+                    x.append(ni);
+                    ea.index = ni;
+                    existing.Add(ni.p);
+                }
+            }
         }
 
         // Rebuild def/use counts so only true single-def, single-use cls==3 temps stay kind==1 (REG);
@@ -606,6 +680,10 @@ public static class FullBackToC {
                 }
             }
         }
+        // Final cleanup: remove any 0x53d whose dst was demoted to kind != 1 (not consumed by a 0x546/0x552)
+        foreach (var x in m.list().Where(t => t.instr && t.op == 0x53d).ToList()) {
+            if (x.dst.no || x.dst.kind != 1) x.remove();
+        }
     }
 
     public static void run(Mem m) {
@@ -617,6 +695,197 @@ public static class FullBackToC {
             ChainToLowerBack.back(m);
             GlobalOptimizeBack.back(m);
             normalizeForC(m);
+            lastCpp = BackToC.emit(m);
+        } catch (Exception ex) {
+            lastErr = $"{ex.GetType().Name}: {ex.Message}";
+        }
+    }
+}
+
+/// <summary>Raw x86-64 bytes -> C++ end-to-end pipeline (no source IR kept):
+///   EncodeFunction.bytes -> DecodeBack.fromBytes -> EncodeBack -> LoFinalRunAtEndBack -> LateGlobalOptimizeBack
+///   -> raw prologue/epilogue strip -> PeepsBack -> CodegenBack -> ChainToLowerBack -> GlobalOptimizeBack
+///   -> FullBackToC.normalizeForC -> BackToC.emit.</summary>
+public static class BytesToCBack {
+    public const long at = DecodeBack.at;
+    public const bool only = true;
+    [ThreadStatic] static string? lastCpp;
+    [ThreadStatic] static string? lastErr;
+
+    public static IEnumerable<string> check(Mem a, Mem b) {
+        if (lastErr is { } err) yield return err;
+        else if (string.IsNullOrEmpty(lastCpp)) yield return "empty C++ output";
+    }
+
+    static bool isPhysReg(Tu o, long baseId) => !o.no && o.kind == 1 && !o.phys.no && o.phys.@base.id == baseId;
+
+    static void stripRawFrame(Mem m) {
+        var entry = m.list().First(t => t.kind == 0x17);
+        var exit = m.list().Last(t => t.kind == 0x18);
+        // Strip prologue stack-frame setup at entry (push callee, mov [rsp+off], callee, sub rsp, #N)
+        for (var t = entry.next; !t.no && t != exit;) {
+            var nx = t.next;
+            if (!t.instr) { t = nx; continue; }
+            bool isPush = t.op is 0x1fd or 0x81;
+            bool isSubRsp = t.op is 0x29e or 3 && (isPhysReg(t.dst, 5) || t.dst.no && isPhysReg(t.src, 5));
+            bool isSaveCallee = t.op is 0x13b or 0x7e or 0x141 && !t.dst.no && t.dst.kind == 6 &&
+                !t.dst.@base.no && isPhysReg(t.dst.@base, 5) && !t.src.no && t.src.kind == 1 && !t.src.phys.no &&
+                Saved.kept(m, Saved.full(t.src.phys).id);
+            if (isPush || isSubRsp || isSaveCallee) { t.remove(); t = nx; continue; }
+            break;
+        }
+        // Strip epilogue sequences before any RET (0x212 / 0x213 / 0x82) and remove RET itself
+        foreach (var ret in m.list().Where(t => t.instr && t.op is 0x212 or 0x213 or 0x82).ToList()) {
+            for (var p = ret.prev; !p.no && p.kind is not (0x17 or 0x19 or 0x1a);) {
+                var pp = p.prev;
+                if (!p.instr) { p = pp; continue; }
+                bool isPop = p.op is 0x1d4 or 0x80;
+                bool isAddRsp = p.op is 3 or 0x114 or 0x13b && (isPhysReg(p.dst, 5) || p.dst.no && isPhysReg(p.src, 5));
+                bool isRestCallee = p.op is 0x13b or 0x7e or 0x141 && !p.dst.no && p.dst.kind == 1 && !p.dst.phys.no &&
+                    Saved.kept(m, Saved.full(p.dst.phys).id) && !p.src.no && p.src.kind == 6 &&
+                    !p.src.@base.no && isPhysReg(p.src.@base, 5);
+                if (isPop || isAddRsp || isRestCallee) { p.remove(); p = pp; continue; }
+                break;
+            }
+            ret.remove();
+        }
+    }
+
+    static void hydrateDecodedOps(Mem m) {
+        // 1. Strip any remaining stack-pointer arithmetic (sub/add rsp, #N)
+        foreach (var x in m.list().Where(t => t.instr && t.op is 0x29e or 3 && (isPhysReg(t.dst, 5) || t.dst.no && isPhysReg(t.src, 5))).ToList()) x.remove();
+
+        // 2. For 1-op/2-op destructive ALU/CMOV instructions decoded with hasDst == false (op0 in x.src, x.dst empty),
+        //    set x.dst = copy(x.src) so LowerBack / normalizeForC / rcil2c see a valid destination.
+        foreach (var x in m.list()) {
+            if (!x.instr || !x.dst.no || x.src.no) continue;
+            if (x.op is >= 0x022 and <= 0x031 && !x.src.next.no) {
+                var d = m.copy(x.src); d.fl &= ~0xc0L;
+                x.dst = d;
+                x.drop(x.src);
+                continue;
+            }
+            if (x.op is 0x003 or 0x004 or 0x005 or 0x006 or 0x007 or 0x00a or 0x00d or 0x00e or 0x00f or 0x010
+                or 0x038 or 0x03c or 0x075 or 0x076 or 0x077 or 0x078 or 0x079 or 0x07a or 0x0f3 or 0x0f4 or 0x0f5 or 0x0f6 or 0x0f7 or 0x0f8
+                or 0x120 or 0x123 or 0x124 or 0x125 or 0x126 or 0x127 or 0x132 or 0x134 or 0x137 or 0x138 or 0x139
+                or 0x144 or 0x147 or 0x163 or 0x164 or 0x165 or 0x166 or 0x167 or 0x169 or 0x16c or 0x16d or 0x16e or 0x16f
+                or 0x1c8 or 0x1e2 or 0x1e8 or 0x1f8 or 0x1f9 or 0x1fa or 0x1fb or 0x1fc or 0x215 or 0x21a or 0x288 or 0x28a
+                or 0x28c or 0x28d or 0x29e or 0x29f or 0x2a0 or 0x2a1 or 0x2a2
+                or 0x2a8 or 0x2a9 or 0x2aa or 0x2ab or 0x2b3 or 0x2b5 or 0x2b6 or 0x2b7 or 0x2b8 or 0x2b9) {
+                var d = m.copy(x.src); d.fl &= ~0xc0L;
+                x.dst = d;
+            }
+        }
+
+        // 3. Hook internal branch targets to their 0x1a labels (so FgBuildFlowGraph keeps every label),
+        //    and mark external tail-call jump targets (not matching any 0x1a label) as op 0x505 so normalizeForC lifts them to CALL.
+        var labelByTarget = new Dictionary<long, Tu>();
+        long lblNum = 1;
+        foreach (var t in m.list()) if (t.kind == 0x1a) {
+            if (m.u32(t.p + 0x28) == 0) m.w32(t.p + 0x28, lblNum++);
+            labelByTarget[t.p] = t;
+            long lrec = m.u32(t.p + 0x2c);
+            if (lrec != 0) labelByTarget[lrec] = t;
+        }
+        var exit = m.list().Last(t => t.kind == 0x18);
+        Tu? exitLabel = null;
+        Tu getExitLabel() {
+            if (exitLabel is not null) return exitLabel;
+            exitLabel = m.label(new Bl(m, 0));
+            exitLabel.before(exit);
+            m.w32(exitLabel.p + 0x28, lblNum++);
+            return exitLabel;
+        }
+        foreach (var x in m.list()) if (x.instr) {
+            if (x.op is 0x0ff or 0x100 or 0x103 or 0x107 && !x.src.no && x.src.kind == 4) {
+                long tgt = m.u32(x.src.p + 0x24);
+                if (labelByTarget.TryGetValue(tgt, out var lbl)) {
+                    Flow.hook(x, lbl);
+                } else if (x.op is 0x103 or 0x107) {
+                    x.src.op = 0x505;
+                } else {
+                    var el = getExitLabel();
+                    m.w32(x.src.p + 0x24, m.u32(el.p + 0x2c));
+                    Flow.hook(x, el);
+                }
+            }
+        }
+
+        // 4. Add missing flags dst on CMP/TEST/COMISS/UCOMISS and wire into JCC/CMOVcc/SETcc
+        Tu lastFlags = m.tu(0);
+        foreach (var x in m.list().ToList()) {
+            if (x.kind is 0x19 or 0x1a) { lastFlags = m.tu(0); continue; }
+            if (!x.instr) continue;
+            if (x.op is 0x032 or 0x2a4 or 0x057 or 0x058 or 0x2a5 or 0x2a6 or 0x012) {
+                if (x.dst.no) {
+                    var nf = m.temp(0x9000);
+                    var nr = m.reg(0x9000, nf);
+                    m.w32(nr.p + 0x28, nf.p);
+                    x.dst = nr;
+                    nf.def = x;
+                }
+                lastFlags = x.dst;
+            } else if (x.op is 0x0ff or 0x100) {
+                if (!x.src.no && x.src.next.no) {
+                    if (lastFlags.no) {
+                        var nf = m.temp(0x9000);
+                        var nr = m.reg(0x9000, nf);
+                        m.w32(nr.p + 0x28, nf.p);
+                        var cmp = m.ins(0x53d, 0x2008, nr, x, m.num(0x2008, 0), m.num(0x2008, 0));
+                        cmp.line = x.line;
+                        nf.def = cmp;
+                        lastFlags = cmp.dst;
+                    }
+                    x.append(m.use(lastFlags));
+                }
+            } else if (x.op is >= 0x278 and <= 0x285 && x.src.no) {
+                if (lastFlags.no) {
+                    var nf = m.temp(0x9000);
+                    var nr = m.reg(0x9000, nf);
+                    m.w32(nr.p + 0x28, nf.p);
+                    var cmp = m.ins(0x53d, 0x2008, nr, x, m.num(0x2008, 0), m.num(0x2008, 0));
+                    cmp.line = x.line;
+                    nf.def = cmp;
+                    lastFlags = cmp.dst;
+                }
+                x.append(m.use(lastFlags));
+            } else if (x.op is >= 0x022 and <= 0x031 && !x.dst.no && !x.src.no && x.src.next.no) {
+                // CMOVcc dst <- src1 => dst <- src1, flags, dst
+                if (lastFlags.no) {
+                    var nf = m.temp(0x9000);
+                    var nr = m.reg(0x9000, nf);
+                    m.w32(nr.p + 0x28, nf.p);
+                    var cmp = m.ins(0x53d, 0x2008, nr, x, m.num(0x2008, 0), m.num(0x2008, 0));
+                    cmp.line = x.line;
+                    nf.def = cmp;
+                    lastFlags = cmp.dst;
+                }
+                x.append(m.use(lastFlags));
+                var dcopy = m.copy(x.dst); dcopy.fl &= ~0xc0L;
+                x.append(dcopy);
+            }
+        }
+    }
+
+    public static void run(Mem m) {
+        lastCpp = null;
+        lastErr = null;
+        try {
+            var orig = EncodeFunction.bytes(m);
+            var raw = new byte[orig.Count];
+            for (int i = 0; i < orig.Count; i++) raw[i] = orig[i] < 0 ? (byte)0 : (byte)orig[i];
+            DecodeBack.fromBytes(m, raw);
+            EncodeBack.back(m);
+            LoFinalRunAtEndBack.back(m);
+            LateGlobalOptimizeBack.back(m);
+            stripRawFrame(m);
+            hydrateDecodedOps(m);
+            FgBuildFlowGraph.run(m);
+            PeepsBack.back(m);
+            CodegenBack.back(m);
+            ChainToLowerBack.back(m);
+            GlobalOptimizeBack.back(m);
+            FullBackToC.normalizeForC(m);
             lastCpp = BackToC.emit(m);
         } catch (Exception ex) {
             lastErr = $"{ex.GetType().Name}: {ex.Message}";
