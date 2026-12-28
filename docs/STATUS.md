@@ -56,29 +56,79 @@ Current performance of the C# reverse compiler (`compilers/msvc2012/rc/`):
 
 | Measure | Result |
 |---|---|
-| Whole reader with search (12 s/function, `g41a-e`, 360 functions) | **89.6%** of functions (±2.2%), **51.3%** of code bytes (±3.8%); 313 / 360 exact |
-| Whole reader by size (< 32, 32–60, 60–120, 120–300, 300–900 B) | 79/80, 80/80, 78/80, 50/60, 26/60 |
+| Whole reader with search (12 s/function, `g41a–e` 360 functions, `g41f–j` 84 functions above 900 B, 28 December) | **89.4%** of functions (±2.1%), **52.9%** of code bytes (±4.0%); 314 of 360 and 3 of 84 exact |
+| Whole reader by size (< 32, 32–60, 60–120, 120–300, 300–900 B) | 79/80, 80/80, 78/80, 51/60, 26/60 |
 | First text, no search (8,000 random 24–900 B functions, seed 31) | **71.7%** exact |
 | Validation samples (`v42c`, `v42d`, `v42e`; counts only) | 59/60, 48/60, 19/60 |
 | Functions with exception tables (first text, seed 7) | 262 / 400 functions; 224 / 300 cleanup/catch pieces |
 | External projects (11 open-source projects, 3,504 functions, first text) | 47.9% exact |
 
-By powers-of-two byte band (`g41a–e`, with search; `rc rcbench table --pow2`; bands >= 1K not yet sampled):
+By powers-of-two byte band (`g41a–j`; `rc rcbench table --pow2`; above 4 KB (¹) first text only, at most 400 s, no search):
 
 | Size band | Game functions (share) | Share of code bytes | Exact / tried (95% Wilson CI) | Median / Q1 instr agreement | Stop: no text / no compile / differs |
 |---|---:|---:|---|---|---|
 | `< 32 B` | 72,710 (26.6%) | 2.4% | 79 / 80 (98.8%, 93–100%) | 100.0% / 100.0% | 0 / 0 / 1 |
 | `32–64 B` | 57,706 (21.1%) | 6.9% | 88 / 88 (100.0%, 96–100%) | 100.0% / 100.0% | 0 / 0 / 0 |
 | `64–128 B` | 72,000 (26.4%) | 16.6% | 75 / 77 (97.4%, 91–99%) | 100.0% / 100.0% | 0 / 0 / 2 |
-| `128–256 B` | 38,664 (14.2%) | 17.2% | 45 / 54 (83.3%, 71–91%) | 100.0% / 100.0% | 0 / 0 / 9 |
+| `128–256 B` | 38,664 (14.2%) | 17.2% | 46 / 54 (85.2%, 73–92%) | 100.0% / 100.0% | 0 / 0 / 8 |
 | `256–512 B` | 19,199 (7.0%) | 17.1% | 23 / 42 (54.8%, 40–69%) | 100.0% / 88.3% | 1 / 0 / 18 |
-| `512–1K` | 8,469 (3.1%) | 15.1% | 3 / 19 (15.8%, 6–38%) | 90.3% / 78.4% | 0 / 0 / 16 |
-| `1K–2K` | 2,954 (1.1%) | 10.3% | not tried | — | — |
-| `2K–4K` | 1,015 (0.4%) | 7.0% | not tried | — | — |
-| `4K–8K` | 279 (0.1%) | 3.8% | not tried | — | — |
-| `8K–16K` | 112 (0.0%) | 3.0% | not tried | — | — |
-| `16K–32K` | 8 (0.0%) | 0.4% | not tried | — | — |
-| `> 32K` | 2 (0.0%) | 0.2% | not tried | — | — |
+| `512–1K` | 8,469 (3.1%) | 15.1% | 3 / 29 (10.3%, 4–26%) | 80.6% / 54.0% | 0 / 0 / 26 |
+| `1K–2K` | 2,954 (1.1%) | 10.3% | 1 / 21 (4.8%, 1–23%) | 83.4% / 61.1% | 0 / 1 / 19 |
+| `2K–4K` | 1,015 (0.4%) | 7.0% | 0 / 18 (0.0%, 0–18%) | 56.1% / 20.0% | 0 / 0 / 18 |
+| `4K–8K` ¹ | 279 (0.1%) | 3.8% | 0 / 14 (0.0%, 0–22%) | 12.7% / 0.0% | 2 / 1 / 11 |
+| `8K–16K` ¹ | 112 (0.0%) | 3.0% | 2 / 11 (18.2%, 5–48%) | 0.0% / 0.0% | 4 / 0 / 5 |
+| `16K–32K` ¹ | 8 (0.0%) | 0.4% | 0 / 8 (0.0%, 0–32%) | 78.1% / 77.9% (2 functions) | 6 / 0 / 2 |
+| `> 32K` ¹ | 2 (0.0%) | 0.2% | 0 / 2 (0.0%, 0–66%) | — | 2 / 0 / 0 |
+
+## Plan: which gaps first (28 December 2026, evening)
+
+Every number below was measured on 28 December. "Known functions" are the 414 with source, "programs" are 1,500 random functions each (Ogre and Bullet 1,000) of 24 to 900 bytes, first text without search.
+
+First texts exact: Fallout 4 70.8 %, Boost 50.2 %, Ogre 48.6 %, libfbxsdk 46.7 %, Bullet 45.0 %, opengl32sw 40.6 %. The programs have fewer tiny functions; with the game's mix of sizes libfbxsdk is at 59.4 %, opengl32sw 48.2 %, Bullet 47.5 %, Ogre 42.9 %.
+
+Open functions of 900 to 2,048 bytes still have about 13 separate wrong places after the search (10 per KB). If places were independent, a function of 1.4 KB is exact half the time only at about 0.5 per KB. No single gap makes large functions exact; each step lowers the number of places. Progress is therefore counted in **wrong places per KB** beside the exact functions, always on the game and on the programs.
+
+**Corrected at 21:00, after the full test.** The first ranking put the last passes first for all sizes. That holds only up to 500 bytes. In 38 known functions of 500 to 1,200 bytes, switching off PreEncode takes away 2 % of the wrong rows, FinalFlowOpts 4 % more, LateGlobalOptimize 2 % more (2,991 → 2,926; 2,802 → 2,680; 1,612 → 1,580; each pair on the same functions), and no text becomes exact. More time does not help either: open functions of 500 bytes and more accept a median of 1 step out of about 6,900 tried texts, and 60 seconds instead of 12 take the rows from 652 to 635. What is missing there are forms of the source.
+
+| Order | Gap | What was measured | Routines |
+|---|---|---|---|
+| 1 | Forms of the source in front of the optimizer: a variable of its own or the expression written again, addresses with a variable of their own, inlined helpers | of 249 needed changes in known functions: expression written again 117, address with its own variable 59, variable kept 29, the same variable used again 28; 72 % of the failures contain inlined code, and the share grows with size | GoptLocalCopyPropagation 100623b0, OptFuncExpr 100a74b0, the inliner (chapter 04), the loop counters (chapter 11) |
+| 2 | Branches and blocks | 28 % of the wrong places at 900 to 2,048 B, 32 % at 2 to 4 KB; `?:` against `if` 23 of the 249 changes | FgTryHeadMerge 100b4540, FgTryTailMerge 100b6d60, FgCompareMerge 100b4910, FgEarlyTailDup 1016b3f0 |
+| 3 | Undo the last pass groups on the raw bytes | up to 500 B only: without these passes 42 % of the wrong rows are gone and 15 of 42 functions become exact (upper bound) | dop2_PreEncode 10092050, dop2_FinalFlowOpts 100486d0, LateGlobalOptimize 1007bac0 |
+| 4 | Stack frame, values kept in memory | 15 % and 18 % of the places | dop2_CodegenUpdate 10092120 |
+| 5 | Objects with destructors, `try` in other programs | the main causes were fixed addresses of the game (see below); left: body and copy of the destructor, value set in an expanded body, object without a name | RgnMdPadStateChange 10118d70, RdrFunction 1014a5a0 |
+
+**Other programs: three causes found and removed (28 December, evening).** The reader knew `throw`, the security cookie with its test, and the stack probe only by their addresses in the game. They are now found in every program (`rc_passes.md` section 78). First texts, the same functions before and after, pieces of exception functions left out:
+
+| Program | Functions | Exact before | Exact now | Lost |
+|---|---:|---:|---:|---:|
+| Boost | 1,372 | 54.8 % | 57.4 % | 0 |
+| Ogre | 913 | 53.2 % | 57.7 % | 0 |
+| libfbxsdk | 1,474 | 47.2 % | 47.9 % | 0 |
+| Bullet | 957 | 46.6 % | 47.8 % | 0 |
+| opengl32sw | 1,489 | 40.9 % | 42.3 % | 0 |
+| Fallout 4 | 1,500 | 70.8 % | 70.8 % | 0 |
+
+Part of the gain (34 functions) is the first rule of the kind below: two shifts that did not become one (`rc_passes.md` 78.5).
+
+**Where the open large functions go wrong.** In 52 known functions of 400 bytes and more that stay open after the search, 215 of 332 wrong places hold other instructions, 90 only other registers, 17 the stack frame, 10 the order. What is missing is mostly visible in the bytes, so it can be ranked by frequency on every program without known sources. Seen so far: `abs` on 8 bytes, `switch` as a bit test, conditional moves written as `if`, 64-bit work written as 32-bit, stores into objects whose extent is too small, constants in a register against immediates. Each gets a probe, the routine that decides, and a rule in the lifter.
+
+Not measured: how many wrong places are only consequences of an earlier one.
+
+## Large functions (28 December, being worked on)
+
+110 known functions of 300 bytes and more, whole reader with 12 seconds of search (`rc oneall`):
+
+| Size | Exact / tried | First text exact |
+|---|---:|---:|
+| 300–500 B | 24 / 43 | 3 |
+| 500–900 B | 14 / 46 | 1 |
+| above 900 B | 0 / 21 | 0 |
+| together | 38 / 110 | 4 |
+
+- **The late passes asked backwards** (`rc_passes.md` section 77): from the bytes and our own text's list in front of the register allocator, the scheduler can be undone in 159 of 202 stretches of code without a jump, and 15 of 59 functions become exact from facts about registers alone. The search over texts solves 51 of the same 60, so these answers are not used by the reader yet.
+- **A search steered by the true list** (`rc oracle`, a test only: it needs the known source) reaches the true list in 1 of 44 large functions, so kinds of steps are missing. New steps for copies and addresses (`rcvars`) bring the list closer in 27 functions, 8 get worse; exact 2 instead of 1.
+- **The same steps in the real reader** (`RC_VARS=1`): 46 open functions, exact 1 before and after, rows 1,022 before, 1,027 after. No gain, so they are off. The same goes for a cost that also counts widths and decisions (`RC_WIDTH`, `RC_DECIDE`).
 
 ## Repository layout
 

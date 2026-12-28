@@ -1070,13 +1070,18 @@ public static partial class rcread {
         return hit;
     }
 
+    /// <summary>the width of an operation comes from the types of the source (CgiConvert and the lowering of the operation, chapter 13), not from the register allocator: a register keeps its width when its name is left out (RC_WIDTH=0: it does not)</summary>
+    public static readonly bool WIDTH = env("RC_WIDTH", "0") != "0";
+    static string wide(string r) => r[0] == 'x' ? "X" : r[0] == 'r' ? r.Length > 2 && char.IsDigit(r[1]) || r.Length == 3 && char.IsDigit(r[1]) ? r[^1] switch { 'd' => "R4", 'w' => "R2", 'b' => "R1", _ => "R8" } : "R8" : r[0] == 'e' ? "R4" : r[^1] is 'l' or 'h' ? "R1" : "R2";
+    static string nameless(string ops) => WIDTH ? REG.sub(m => wide(m.g()), ops) : REG.sub("R", ops);
+
     /// <summary>rows that differ when the names of the registers are left out</summary>
     // rcread.py:1072
     public static long shape(rccmp.Res r) {
         long n = 0;
         foreach (var (tag, g, o) in r.diff) {
             if (tag == "target") { n++; continue; }
-            var (a, b) = (g.Select(x => x.mn + " " + REG.sub("R", x.ops)).ToLst(), o.Select(x => x.mn + " " + REG.sub("R", x.ops)).ToLst());
+            var (a, b) = (g.Select(x => x.mn + " " + nameless(x.ops)).ToLst(), o.Select(x => x.mn + " " + nameless(x.ops)).ToLst());
             n += a.Count == b.Count ? zip(a, b).Count(q => q.a != q.b) : max(a.Count, b.Count) - common(a, b);
         }
         return n;
@@ -1089,10 +1094,31 @@ public static partial class rcread {
     // rcread.py:1099
     public static long skeleton(rccmp.Res r) {
         long n = 0;
-        string norm(rccmp.GI x) => x.mn + " " + REG.sub("R", FRAME.sub("[F]", x.ops));
+        string norm(rccmp.GI x) => x.mn + " " + nameless(FRAME.sub("[F]", x.ops));
         foreach (var (tag, g, o) in r.diff) n += tag == "target" ? 1 : max(g.Count, o.Count) - common(g.Select(norm), o.Select(norm));
         return n;
     }
+
+    /// <summary>decisions that differ, not rows: a value that got another register (NColor 10066390 gives it once, every reader shows it again), a run in another order (Schedule 100bf7e0), a place in the frame (dop2_CodegenUpdate 10092120). Other operations are what skeleton
+    /// counts. One wrong decision can change forty rows and another one a single row, so the rows say little about how many decisions are left</summary>
+    public static long decisions(rccmp.Res r) {
+        long n = 0; var cells = new HashSet<(string, string)>(); static string norm(rccmp.GI x) => x.mn + " " + nameless(FRAME.sub("[F]", x.ops));
+        foreach (var (tag, g, o) in r.diff) {
+            if (tag == "target") continue; var (a, b) = (g.Select(norm).ToList(), o.Select(norm).ToList());
+            if (a.Count == b.Count && !a.SequenceEqual(b) && a.Order(StringComparer.Ordinal).SequenceEqual(b.Order(StringComparer.Ordinal))) { n++; continue; }
+            if (a.Count != b.Count) continue;
+            for (int i = 0; i < a.Count; i++) if (a[i] == b[i]) {
+                string x = g[i].ops, y = o[i].ops; var (fx, fy) = (System.Text.RegularExpressions.Regex.Match(x, FRAMED).Value, System.Text.RegularExpressions.Regex.Match(y, FRAMED).Value); if (fx != fy) cells.Add((fx, fy));
+                if (g[i].mn is "cmp" or "test" or "push" or "call" or "comiss" or "ucomiss" or "comisd" or "ucomisd" || x.StartsWith("[") || x.Contains("ptr") && x.IndexOf("ptr") < (x.IndexOf(',') is var c && c >= 0 ? c : x.Length)) continue;
+                if (x.Split(',')[0] != y.Split(',')[0]) n++;
+            }
+        }
+        return n + cells.Count;
+    }
+    const string FRAMED = @"\[rsp(?: \+ (?:0x[0-9a-f]+|\d+))?\]|\[rbp - (?:0x[0-9a-f]+|\d+)\]";
+    /// <summary>RC_DECIDE=1: the second phase of the search counts decisions, the rows break a tie</summary>
+    public static readonly bool DECIDE = env("RC_DECIDE", "0") != "0";
+    static long middle(rccmp.Res r) => DECIDE ? decisions(r) : shape(r);
 
     public static readonly Cost FAIL = (1 << 20, 1 << 20, 1 << 20);
     /// <summary>kinds whose effect may show only together with another one</summary>
@@ -1191,7 +1217,7 @@ public static partial class rcread {
     // rcread.py:1215
     public static (long, Src, long) search(Src s, long va, long size, Lst<string> flags, long cap = 200, long rounds = 6, double secs = 12.0, Lst<(long, long, Lst<string>)>? log = null, long width = 3,
         long? first = 3, bool deep = false, long texts = 0) {
-        cap *= WIDER; rounds *= WIDER;
+        cap *= WIDER; rounds *= WIDER; if (rcoracle.on) (cap, first) = (4000, null);
         double t0 = time();
         var cost = new Dict<string, Cost?>(); var text = new Dict<string, Src>();
         long tried = 0;
@@ -1213,14 +1239,14 @@ public static partial class rcread {
             tried += todo.Count;
             foreach (var (t, r) in rcbatch.timed("run", () => rcbatch.run(todo, flags)).Items) {
                 long d = dist(r);
-                cost[(string)t] = d < 1 << 20 ? rcbatch.timed("score", () => (d, shape(r), skeleton(r))) : FAIL;
+                cost[(string)t] = d < 1 << 20 ? rcbatch.timed("score", () => (d, rcoracle.on ? rcoracle.dist((string)t) : middle(r), skeleton(r))) : FAIL;
                 if (NEAR > 0 && d < 1 << 20) sig[(string)t] = code(r);
             }
             return new(T.Select(t => cost[t] ?? FAIL));
         }
         List<rccmp.Res?> bunch(List<Src> L) {                     // texts that hold several changes at once
             var T = L.Select(c => c.text()).ToList(); var todo = new Lst<(Val, string, long, long)>(T.Distinct().Select(t => ((Val)t, t, va, size))); tried += todo.Count; var R = rcbatch.run(todo, flags);
-            foreach (var (c, t) in L.Zip(T)) if (!cost.Has(t) && R.Get(t) is { } q) { long d = dist(q); cost[t] = d < 1 << 20 ? (d, shape(q), skeleton(q)) : FAIL; text[t] = c; }
+            foreach (var (c, t) in L.Zip(T)) if (!cost.Has(t) && R.Get(t) is { } q) { long d = dist(q); cost[t] = d < 1 << 20 ? (d, rcoracle.on ? rcoracle.dist(t) : middle(q), skeleton(q)) : FAIL; text[t] = c; }
             return T.Select(t => R.Get(t)).ToList();
         }
         if (GROUP && rounds == 6) rounds = 30;                    // the clock or two rounds without a gain end the search
@@ -1236,7 +1262,7 @@ public static partial class rcread {
         top = (sc0, s);
         foreach (bool early in phases) {
             double lim = early ? 0.6 : 1;
-            Cost key(Cost c) => early ? (c.skel, c.rows, c.shape) : SKELETON == 0 ? c : (c.rows + SKELETON * c.skel, c.shape, c.skel);
+            Cost key(Cost c) => rcoracle.on ? (c.shape + (rcoracle.bridge && c.rows != 0 ? 1 << 15 : 0), c.rows, c.skel) : early ? (c.skel, c.rows, c.shape) : c.rows == 0 ? c : DECIDE ? (c.shape + max(SKELETON, 1) * c.skel, c.rows, c.skel) : SKELETON == 0 ? c : (c.rows + SKELETON * c.skel, c.shape, c.skel);
             Lst<(Cost c, Src s)> beam;
             if (!early && phases.Length > 1) {                // go on from the best of both orders
                 var P = sorted(known().Select(q => (q.c, s: text[q.t])), x => (x.c, (long)x.s.log.Count));
@@ -1247,7 +1273,7 @@ public static partial class rcread {
             else beam = [top];
             long stale = 0;
             foreach (long rd in range(rounds)) {
-                if (top.c.rows == 0 || over(lim)) break; long G0 = 0;
+                if (top.c.rows == 0 && !rcoracle.bridge || rcoracle.on && top.c.shape == 0 || over(lim)) break; long G0 = 0;
                 var @new = new Dict<string, (Cost r, Src o, Lst<string> nm)>();
                 foreach (var (k, (sc, st)) in enumerate(beam)) {
                     string stt = st.text();
@@ -1259,7 +1285,7 @@ public static partial class rcread {
                     var r9 = LAST.Pop(stt, null!);
                     Lst<(string, string, Alt)> X = [];
                     if (r9 is not null && SCHED && !early) X = rcsched.alternatives(st, r9);
-                    foreach (var (kind, nam, f) in X + rcbatch.timed("alternatives", () => alternatives(st)) + (!early && top.c.rows <= MUT ? rcmut.alternatives(st) : [])) {
+                    foreach (var (kind, nam, f) in X + rcbatch.timed("alternatives", () => alternatives(st)) + (rcvars.ON ? rcvars.alternatives(st) : []) + (!early && (top.c.rows <= MUT || rcoracle.on) ? rcmut.alternatives(st) : [])) {
                         if (early && kind == "order") continue;
                         var o = rcbatch.timed("apply", () => f(st));
                         if (o is not null && (!cost.Has(o.text()) || !early && phases.Length > 1))
@@ -1356,12 +1382,12 @@ public static partial class rcread {
                 }
                 if (beam.Count == 0) break;
             }
-            if (top.c.rows == 0) break;
+            if (top.c.rows == 0 && !rcoracle.bridge) break;
         }
         var A = known().Select(q => (q.c, n: (long)text[q.t].log.Count, q.t)).ToLst();
         if (A.Count > 0) {
             var (c, _, t) = min(A);
-            if (c.rows < top.c.rows) top = (c, text[t]);
+            if (c.rows < top.c.rows && !rcoracle.on) top = (c, text[t]);
         }
 
         // time is left and no single step helps: steps that only exist behind another one, then pairs near the rows
@@ -1773,12 +1799,14 @@ public static partial class rcread {
     /// <summary>the reader on the samples of rcbench, result files in the format of its table</summary>
     // rcread.py:1706
     public static void bench(Lst<string> names, string tag, long procs, Obj o) {
+        // from=FILE.jsonl: results of rcread.job made elsewhere (one process with a time limit per function); a function without a line had none in time
+        string? from = o.Has("from") ? (string)o.Pop("from", "") : null; var ready = from is null ? new() : lines(from).Select(l => Json.loads(l).As<Obj>()!).ToDict(r => r.Str("addr").ToLowerInvariant(), r => r);
         foreach (string nm in names) {
             string p = path(rcbench.OUT, $"rcbench_{nm}_v14f.jsonl");
             var old = File.Exists(p) ? lines(p).Select(l => Json.loads(l).As<Obj>()!).ToDict(r => r.Str("addr"), r => r) : new();
             double t0 = time(); var c = new Dict<string, long>(); long both = 0;
             using (var f = writer(path(rcbench.OUT, $"rcbench_{nm}_{tag}.jsonl"), crlf: false))
-                foreach (var x in Pool.map("rcread.job", rcbench.sample(nm).Select(a => (object?)new Tup(a, Val.Of(o))), procs)) {
+                foreach (var x in from is null ? Pool.map("rcread.job", rcbench.sample(nm).Select(a => (object?)new Tup(a, Val.Of(o))), procs) : rcbench.sample(nm).Select(a => ready.Get(a.ToLowerInvariant()) is { } y ? Val.Of(y) : Val.Of(new Obj([("addr", a), ("bug", "no result within the time limit")])))) {
                     var r = x.As<Obj>()!; string a = r.Str("addr"); var v = old.Get(a) ?? new();
                     long z = on(r.Get("size")) ? r.Long("size") : on(v.Get("size")) ? v.Long("size") : rctruth.size_of(a) ?? 0;
                     string st = v.Get("status") == "thunk" ? "thunk" : r.Has("unsup") || r.Has("bug") ? "unsupported" : r.Has("err") ? "nobuild" : "ok";

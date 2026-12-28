@@ -32,7 +32,41 @@ public static partial class rcfn {
     public static readonly Dict<string, string> NEG = new([("o", "no"), ("no", "o"), ("b", "ae"), ("ae", "b"), ("e", "ne"), ("ne", "e"), ("be", "a"), ("a", "be"), ("s", "ns"), ("ns", "s"),
         ("p", "np"), ("np", "p"), ("l", "ge"), ("ge", "l"), ("le", "g"), ("g", "le")]);
 
-    public static long COOKIE = 0x1438cc190, CHECK = 0x1429377c0;     // /GS: the security cookie and the function that tests it
+    /// <summary>/GS: the security cookie and the function that tests it</summary>
+    public static long COOKIE => rcpe.guard().cookie;
+    public static long CHECK => rcpe.guard().check;
+
+    /// <summary>the runtime functions the headers of Visual C++ 2012 declare `__declspec(noreturn)`</summary>
+    static readonly Rx GONE = re.compile(@"^(?:_CxxThrowException|_?exit|abort|longjmp|_invoke_watson|_invalid_parameter_noinfo_noreturn|_com_(?:issue|raise)_error|\?(?:terminate|unexpected|_X(?:bad_alloc|bad_function_call|invalid_argument|length_error|out_of_range|overflow_error|regex_error|runtime_error)|_Rethrow_future_exception|_Rng_abort|_Throw_future_error|_com_(?:issue|raise)_error)@.*)$");
+    static (object im, Dict<long, bool> D)? _NEVER;
+    /// <summary>does the function at va never come back?  No `ret` of it can be reached: every way ends in a call that does not come back itself (`throw`, a runtime function declared so), or a loop.
+    /// The compiler knows it from the declaration (symbol +0x20 bit 7) or from the body it has compiled before (BottomUpInformation::get_ipIsNoReturn), and RdrFunction 1014a5a0 puts the jump 0x54e behind
+    /// such a call: what follows is dead, also the destructors of the objects alive.  That a function never comes back does not say that the caller knew it: ask for a trace of it in the caller</summary>
+    public static bool never(long va, long depth = 0) {
+        var im = rcpe.image(); if (_NEVER is not { } t || !ReferenceEquals(t.im, im)) _NEVER = t = (im, new());
+        if (t.D.TryGet(va, out bool known)) return known;
+        if (rcpe.throwers().Has(va) || rcpe.imports().TryGet(va, out string? name) && GONE.match(name) is not null || rcpe.EXT is { } x && x.stubs.TryGet(va, out string? stub) && GONE.match(stub) is not null) return t.D[va] = true;
+        if (depth > 5) return false;
+        t.D[va] = false;                                      // a function that calls itself: no answer from there
+        try {
+            long rva = va - im.@base, i = im.rf_begin.IndexOf(rva);
+            if (i < 0) {                                          // a jump to an import
+                long o = im.off(rva);
+                return t.D[va] = im.b.U8(o) == 0xff && im.b.U8(o + 1) == 0x25 && never(va + 6 + unchecked((int)im.b.U32(o + 2)), depth + 1);
+            }
+            var f = new Fn(va, im.rf[(int)i].Item2 - rva); var by = f.all_blocks.ToDict(b => b.idx, b => b);
+            var seen = new Set<long> { 0 }; var work = new Lst<long> { 0 };
+            long goal(Ins y) => y.ops.Count > 0 ? y.ops[0].k == "i" ? y.ops[0].val : y.ops[0].target ?? 0 : 0;
+            while (on(work)) {
+                var b = by[work.Pop()];
+                if (range(b.start, b.end).Any(k => f.ins[k].mn == "call" && goal(f.ins[k]) is long g && g != 0 && never(g, depth + 1))) continue;
+                if (b.term == "ret" || b.term == "tail" && !(goal(f.ins[b.end - 1]) is long h && h != 0 && never(h, depth + 1))) return false;
+                foreach (var s in b.succ) if (!seen.Has(s)) { seen.Add(s); work.Add(s); }
+            }
+            return t.D[va] = true;
+        }
+        catch (Exception e) when (e is Unsupported or ValueError or StructError or KeyError) { return false; }
+    }
 
     // rcfn.py:49
     public partial class Unsupported(string m = "") : PyError(m) { }

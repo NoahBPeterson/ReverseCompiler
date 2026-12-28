@@ -4192,3 +4192,79 @@ Each was found by hand on a game function whose text was 1 to 8 rows off, and is
 
 Seen, no rule made (3 of 600 functions): a difference of two addresses (`a2 - a0`) in a loop that `LoptCombineInductionVariablesCommonBase` 10159ab0 made of `a0 + i * k` and `a2 + i * k`, where the
 second address was calculated inside a condition (`new (&a[i]) T(b[i])`, 0x141a61860). The rule for joined counters in `rcloop.b.cs` only takes the ones outside.
+
+## 77. The late passes asked backwards (2026-12-28)
+(Section 76 is kept free for the corrections of 26 December.)
+
+A late pass takes a list and facts about it and makes the next list. Backwards the result is known (the bytes) and the list is known up to the facts that left no instruction of their own. So the question to every pass is: **which fact in front of it has to be
+different so that it gives what the bytes show?** The forward model of the pass is the judge: a fact is changed inside the model, the pass and all behind it run (about 10 ms), and the outcome is compared with the bytes. No known source is needed. The answer goes
+into the text, and the real compiler has the last word.
+
+**77.1 The scheduler** (`model/ScheduleWhy.cs`; `Schedule` 100bf7e0, `DagBuildGraph` 100e29e0, `SchSelectInstrs` 100e5600, `SchAddToReadyList` 100e5ea0, end of a stretch `SchmdTupEndsSchBlock` 101889a0). At the first instruction that is not the wanted one, the rules
+of the choice say why it was passed over, and that names the fact:
+
+| the bytes show | fact in front of the pass | in the source |
+|---|---|---|
+| an access could not pass another one though both use one pointer at different distances | the two places may touch: the access has a base number of its own (`GetShapeAndOffset` 10055b00 stops at a named variable) | the address had a pointer variable of its own |
+| of two independent instructions with one weight the other one came first | their order in the list | the order of the statements |
+| a stretch ends where the list has no end | a mark between the two (0x577 and others) | an object's end of life, a barrier |
+
+Measured on first texts of random functions that have the game's instructions in another order: 159 of 202 stretches explained, 108 of 218 functions exact after the change went into the text. Open: 43 stretches, and 26 functions where instructions moved from one block to another
+(not the scheduler).
+
+**77.2 The register allocator** (`model/ColorWhy.cs`; `NColor` 10066390, `NColPrioritizeCandidates` 10184d70, `NColDeterminePhysregAvail` 10069570). It takes the lives in one fixed order, and each takes the first register that is free for it. So the first life with a wrong register
+names the decision: its place in the order, a register somebody else held, or a wish from a copy. The order depends on lengths and appearances, and those count every instruction of the list, also a copy that is joined afterwards.
+Measured on the 384 of 8,000 random functions whose first text differs only in registers: another place in the order explains 122.
+
+**77.3 Facts in front of the allocator that left no instruction** (`model/ListFacts.cs`; `NColFoldTooCheap` 16.26 and `NColProcessCandidateRegion` 16.35 of the reading notes). An address or a value whose uses can all take it is folded back and a copy is joined, but only after they
+were counted. Kinds that are tried, each also the other way round: an address in a variable, a copy, a value that goes through a variable into an argument or an operation, one constant for several places, a load written again or kept, the order of the statements.
+Measured on 59 functions of the same kind: 15 explained, each by one fact. The search over texts makes 51 of 60 of the same functions exact, so what the solver lacks are kinds of facts:
+conversions that leave no instruction (probe: a 4-byte variable given to an 8-byte parameter changes the register of the load in front), results and parameter types of callees, struct copies, one variable used for two values.
+**Not verified in the code yet:** which routine keeps the conversion's operand apart.
+
+**77.4 Steps of the search for copies and addresses** (`rc/rcvars.cs`, off; `RC_VARS=1` switches them on). A source step for each fact of 77.3 that leaves no instruction: a use of an address as a variable of its own (`part`), a copy of a variable for one part of its uses (`copy`), a value written directly into its use
+(`direct`), one constant for several places (`one`), an expression worked out once (`expr`), a result that goes through a second variable (`split`) or not (`join`). They change what `NColFoldTooCheap` 10066040 and the joining of copies find, and so the order in `NColPrioritizeCandidates` 10184d70.
+Steered by the true list (`rc oracle`, needs the known source, a test only) `part`, `copy`, `direct` and `one` bring the list closer in 27 of 44 large functions and farther away in 8. In the real reader (46 open functions of 300 bytes and more): exact 1 before and after, differing rows 1,022 before and 1,027 after.
+`expr`, `split` and `join` are not measured. Five times the search time makes 1 of 32 open functions exact: time is not what is missing.
+
+**77.5 One routine switched off** (`scripts/ablate.cs`). For a known function the true source is compiled with one routine of the compiler switched off, the reader reads that machine code, and its text goes through the unchanged compiler. When the text is exact only without the routine, the reader has no way back
+through that routine for this function. This ranks routines; it is never where a rule comes from. Of 414 known functions 225 are exact from the real bytes. Without one late pass: `Schedule` 100bf7e0 13 lost and 3 gained, `FgCodeMotion` 10048d90 12 and 1, `Peeps` 100805c0 10 and 0 (133 functions),
+`LateGlobalOptimize` 1007bac0 3 and 0 (133 functions). So the reader's rules for these passes work, and what is lost is lost further up.
+
+The 189 functions that are not exact, against 324 routines of chapters 05 to 20 (188 never change the code of these functions, 38 always stop the compiler). First text, no search. "Exact" = the text is exact only without the routine, "closer" = at least 30 % fewer differing rows:
+
+| Routine | Changes the code of | Exact without it | Closer |
+|---|---:|---:|---:|
+| `FgDoLateFlowOpts` 100b3550 (equal block ends and beginnings are joined after register allocation) | 99 | 10 | 7 |
+| `Vectorize_Finish` 1009b380 (contains `OptFuncExpr` 100a74b0: 4 and 6) | 147 | 6 | 6 |
+| `ItfRemoveScopes` 100cc6d0 | 173 | 4 | 15 |
+| `dop2_PreEncode` 10092050 (contains `Schedule` 100bf7e0: 3 and 13) | 181 | 4 | 16 |
+| `LateGlobalOptimize` 1007bac0 (contains `SsaPeepIterations` 10076bf0: 3 and 8) | 164 | 3 | 13 |
+| `AddrModes` 10062620 | 166 | 3 | 12 |
+| `GrgIdentifyCandidates` 100de7e0 | 162 | 3 | 10 |
+| `CmdIdentifyImmedCandidates` 10067bc0 | 160 | 3 | 9 |
+| `GoptDeadStores` 1009cb80 | 131 | 3 | 5 |
+
+36 of the 189 have at least one routine that is the answer alone. For the other 153 it takes more than one. Below `FgDoLateFlowOpts` (12 functions tested) `FgTryHeadMerge` 100b4540 is the answer for 2, `FgTryTailMerge` 100b6d60 and `FgCompareMerge` 100b4910 for 1 each.
+
+## 78. What a program brings along itself (28 December 2026)
+
+The reader was made on one program, and four things it needs were written down as addresses of that program. In every other program they were not found, so whole classes of functions could not become exact. They are now read from the program (`rc/rcpe.cs`).
+
+**78.1 `throw`** (`rcpe.throwers`). `_CxxThrowException` is found by its symbol, by the import and the jumps to it, or, with the runtime library linked in, as the function that calls RaiseException with a copy of the record that holds the numbers 0xe06d7363 and 0x19930520. The pieces of a function with exception handling (cleanup and catch code) come from the program's own exception tables (`rceh.pieces`).
+
+**78.2 Calls that never come back** (`rcfn.never`, `rcobj.dead`). RdrFunction 1014a5a0 puts the jump 0x54e (control cannot get here) behind a call when the function called is declared `__declspec(noreturn)` (symbol +0x20 bit 7), or when its body was compiled before and never returns (BottomUpInformation::get_ipIsNoReturn 101094d0; MscCheckNoReturn 10084fd0 sets it). Everything behind the call up to the next label is dead, also the destructors of the objects alive.
+Backwards: the destructor of an object alive is missing behind a call, and no `ret` of the function called can be reached (its ways end in `throw`, in a runtime function the headers declare so, in another such function, or in a loop). Then the function is declared `__declspec(noreturn)` and the missing destructor is accepted. Both signs are needed: that a function never returns does not say that the compiler knew it at this call. Known from the routine read and from the bytes of functions with source (Boost: `boost::throw_exception`); 11 functions of Boost became exact, none was lost. Not read yet: whether the second way (body compiled before) also leaves the return value of the caller out.
+
+**78.3 `/GS`** (`rcpe.guard`). The load configuration of a program names its security cookie; the function that starts with the compare against it is `__security_check_cookie`. A function that mixes the stack pointer into a value is compiled with `/GS`. 14 functions became exact (libfbxsdk 11, opengl32sw 3); the others with the check still have other differences.
+
+**78.4 Names the compiler uses by itself** (`rcpe.runtime`). `__security_cookie`, `__security_check_cookie`, `__chkstk` (by its bytes) and the functions behind import jumps get their names for the comparison. Not covered: `memcpy`, `memset` and the like in a program with the runtime library linked in and no symbols.
+
+**78.5 Two shifts that did not become one** (`rc/rclow.c.cs`, `shifted`). GoptSingleUseCopyProp 1010c770 moves a value with exactly one reader into
+that reader, and there OptFoldShifts 1016f3a0 (from OptPeeps 100aca70) turns two shifts by constants into one operation and a mask: `(x >> 3) * 8` is
+`x & -8`. It folds a left shift of a right shift for all counts, a multiplication of a right shift by k when 2^k divides the constant, and a right shift
+of a left shift for unsigned values only (read in the routine; probe with nine forms). When the bytes still hold both shifts, the
+inner value had several readers when the optimizer ran. The source wrote the outer shift again at each use (`n * 8` for the copy and for the end
+pointer), and the common subexpressions made one value of them later. The lifter therefore puts the outer value back to all its readers when it has two or
+more. One reader: left as it was. First texts of 1,500 functions per program (same functions before and after): opengl32sw +18, Ogre +8, Bullet +5,
+Boost +3, FBX 0, Fallout 4 0; none lost.

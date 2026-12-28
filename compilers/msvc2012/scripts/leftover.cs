@@ -1,35 +1,46 @@
-using System; using System.Linq; using System.Collections.Generic;
 namespace scripts;
-/// <summary>leftover FILE.jsonl [MAXROWS]: the texts of a reader run that are not exact, by what still differs in the whole function:
-/// order (the same instructions, registers included, in another order), reg (the same sequence but for register names), reg+order,
-/// frame (stack places too), other (instructions that only one side has, with their number)</summary>
+using System.Text.RegularExpressions;
+
+/// <summary>leftover FILE.jsonl [min=SIZE] [max=SIZE] [out=NAME]: what is left of a function after the search, sorted by the pass that decides it. The rows that differ are put together into places (three equal instructions between two places); a place is
+/// "registers" (the same instructions, other registers: NColor 10066390), "frame" (other stack distances: dop2_CodegenUpdate 10092120), "order" (the same instructions in another order: Schedule 100bf7e0 or the list in front of it) or "operations" (other instructions:
+/// everything in front of it, or the source)</summary>
 public static class leftover {
-    static string line(rccmp.GI g) => g.mn + " " + g.ops;
-    static string noreg(string t) => rcdefects._blank(t, "reg");
-    static string noframe(string t) => rcdefects._blank(t, "frame");
-    public static Obj f(Val x) {
-        var r = x.As<Obj>()!; rccmp.Res res;
-        try { res = rccmp.compile_and_compare(r.Str("text"), r.List("flags").Select(z => z.ToString()).ToLst(), Convert.ToInt64(r.Str("addr"), 16), r.Long("size"), "rt_fn"); } catch (Exception e) { return new Obj([("a", r.Str("addr")), ("k", "error " + e.Message.Cut(0, 60)), ("n", 0L), ("size", r.Long("size"))]); }
-        if (res.ok != true) return new Obj([("a", r.Str("addr")), ("k", "nobuild"), ("n", 0L), ("size", r.Long("size"))]);
-        var G = res.diff.SelectMany(d => d.Item2).Select(line).ToList(); var O = res.diff.SelectMany(d => d.Item3).Select(line).ToList();
-        static int apart(IEnumerable<string> a, IEnumerable<string> b) { var C = new Dictionary<string, int>(); foreach (var z in a) C[z] = C.GetValueOrDefault(z) + 1; foreach (var z in b) C[z] = C.GetValueOrDefault(z) - 1; return C.Values.Sum(Math.Abs); }
-        string k; int n = apart(G.Select(z => noframe(noreg(z))), O.Select(z => noframe(noreg(z))));
-        if (G.Count == 0 && O.Count == 0) k = "exact";
-        else if (apart(G, O) == 0) k = "order";
-        else if (G.Select(noreg).SequenceEqual(O.Select(noreg))) k = "reg";
-        else if (apart(G.Select(noreg), O.Select(noreg)) == 0) k = "reg+order";
-        else if (n == 0) k = "frame";
-        else k = "other";
-        static string only(IEnumerable<string> a, IEnumerable<string> b) { var L = b.ToList(); var W = new List<string>(); foreach (var z in a) if (!L.Remove(z)) W.Add(z); return string.Join("; ", W); }
-        string bare(string z) => noframe(noreg(z)); string w = "- " + only(G.Select(bare), O.Select(bare)) + "  + " + only(O.Select(bare), G.Select(bare));
-        return new Obj([("w", w), ("a", r.Str("addr")), ("k", k), ("n", (long)n), ("size", r.Long("size"))]);
+    static readonly Regex REG = new(@"\b(r(1[0-5]|[89])[dwb]?|[re]?(ax|bx|cx|dx|si|di|bp)|[abcd]l|[abcd]h|(si|di|bp)l|[xy]mm\d+)\b", RegexOptions.Compiled), FRAME = new(@"\[r[sb]p( [+-] (0x)?[0-9a-f]+)?\]", RegexOptions.Compiled);
+    public static string shape(rccmp.GI i) => i.mn[0] == 'j' ? i.mn : i.mn + " " + REG.Replace(FRAME.Replace(i.ops.ToString()!, "[frame]"), m => m.Value.Contains("mm") ? "x" : "r");
+    static string framed(rccmp.GI i) => i.mn[0] == 'j' ? i.mn : i.mn + " " + REG.Replace(i.ops.ToString()!, m => m.Value.Contains("mm") ? "x" : "r");
+    static bool bag(IEnumerable<string> a, IEnumerable<string> b) => a.Order(StringComparer.Ordinal).SequenceEqual(b.Order(StringComparer.Ordinal));
+    public static object? f(Val H) {
+        var r = H.As<Obj>()!; var res = new Obj([("addr", r["addr"]), ("size", r["size"]), ("rows", r["rows"])]);
+        try {
+            long va = int64(r.Str("addr"), 16), size = r.Long("size"); var fl = r["flags"].IsStr ? r.Str("flags").Words() : r.List("flags").Select(x => (string)x).ToLst();
+            var q = rcbatch.run([(1, r.Str("text"), va, size)], fl)[1]; if (q.ok != true) { res["err"] = "text"; return res; }
+            var P = new List<(List<rccmp.GI> G, List<rccmp.GI> O)>(); (List<rccmp.GI> G, List<rccmp.GI> O)? now = null; var AG = q.G!.ToList(); var AO = q.O!.ToList(); int endG = 0, endO = 0;
+            foreach (var (tag, G, O) in q.diff) {                    // only the rows that differ are listed: the place in the function says how many equal ones stand between
+                int g = G.Count > 0 ? AG.IndexOf(G[0]) : -1, o = O.Count > 0 ? AO.IndexOf(O[0]) : -1; int gap = g >= 0 ? g - endG : o - endO; if (g < 0) g = endG + gap; if (o < 0) o = endO + gap;
+                if (now is { } n && gap >= 3) { P.Add(n); now = null; }
+                if (now is null) now = ([], []); else { now.Value.G.AddRange(AG.GetRange(endG, Math.Max(0, g - endG))); now.Value.O.AddRange(AO.GetRange(endO, Math.Max(0, o - endO))); }
+                now.Value.G.AddRange(G); now.Value.O.AddRange(O); endG = g + (int)G.Count; endO = o + (int)O.Count;
+            }
+            if (now is { } last) P.Add(last); var K = new Lst<Val>();
+            foreach (var (G, O) in P) {
+                string kind = G.Select(shape).SequenceEqual(O.Select(shape)) ? G.Select(framed).SequenceEqual(O.Select(framed)) ? "registers" : "frame" : bag(G.Select(shape), O.Select(shape)) ? "order" : "operations";
+                K.Add(Val.Of(new Obj([("kind", kind), ("g", Val.Of(new Lst<object?>(G.Select(i => (object?)(i.mn + " " + i.ops))))), ("o", Val.Of(new Lst<object?>(O.Select(i => (object?)(i.mn + " " + i.ops)))))])));
+            }
+            res["places"] = Val.Of(K);
+        } catch (Exception e) { res["err"] = errname(e) + ": " + e.Message.Cut(0, 160); }
+        return res;
     }
     public static void main(Lst<string> argv) {
-        long most = argv.Count > 1 && long.TryParse(argv[1], out long q0) ? q0 : 1 << 20; var J = new Lst<object?>();
-        foreach (string l in System.IO.File.ReadLines(argv[0])) { var o = Json.loads(l).As<Obj>()!; long rows = o.Long("rows", 1 << 19); if (rows != 0 && o.Get("text").As<string>() is not null && rows <= most) J.Add(o); }
-        var C = new Dictionary<string, List<(string a, long n, long size)>>(); var W = new List<Obj>();
-        foreach (var z in Pool.map("scripts.leftover.f", J, 2)) { var t = z.As<Obj>()!; W.Add(t); string k = t.Str("k"); if (!C.TryGetValue(k, out var L)) C[k] = L = []; L.Add((t.Str("a"), t.Long("n"), t.Long("size"))); }
-        if (argv.Contains("show")) { foreach (var o in W.Where(o => o.Str("k") == "other").OrderBy(o => o.Long("n"))) print($"{o.Str("a")} {o.Long("size")} {o.Long("n")}: {o.Str("w").Cut(0, 170)}"); return; }
-        foreach (var (k, L) in C.OrderByDescending(z => z.Value.Count)) print($"{L.Count,5} {k}  sizes {string.Join(" ", L.Select(z => z.size).Order())}\n      {string.Join(" ", L.OrderBy(z => z.n).Take(40).Select(z => z.a + (z.n > 0 ? ":" + z.n : "")))}");
+        long arg(string n, long d) => argv.FirstOrDefault(x => x.StartsWith(n + "=")) is { } a ? long.Parse(a[(n.Length + 1)..]) : d; long lo = arg("min", 0), hi = arg("max", 1L << 40);
+        var J = System.IO.File.ReadLines(argv[0]).Select(l => Json.loads(l).As<Obj>()!).Where(r => on(r.Get("text")) && r.Get("rows") is { } n && !(n == 0) && r.Long("size") >= lo && r.Long("size") < hi).ToList(); var all = new List<Obj>();
+        foreach (var z in Pool.map("scripts.leftover.f", J.Select(r => (object?)r), game.procs)) if (z.As<Obj>() is { } o) all.Add(o);
+        var T = new Dictionary<string, (int n, HashSet<string> f)>(); int only = 0;
+        foreach (var o in all) {
+            if (!o.Has("places")) { print(o.Str("addr"), o.Get("err")); continue; } var K = o.List("places").Select(p => p.As<Obj>()!.Str("kind")).ToList();
+            foreach (var g in K.GroupBy(k => k)) { var (n, s) = T.GetValueOrDefault(g.Key, (0, [])); s.Add(o.Str("addr")); T[g.Key] = (n + g.Count(), s); } if (!K.Contains("operations")) only++;
+            print($"{o.Str("addr")} {o.Long("size"),5} rows {o.Long("rows"),4}: {string.Join(", ", K.GroupBy(k => k).OrderByDescending(g => g.Count()).Select(g => $"{g.Count()} {g.Key}"))}");
+        }
+        foreach (var (k, (n, s)) in T.OrderByDescending(x => x.Value.n)) print($"{n,5} places {k,-11} in {s.Count,4} of {all.Count} functions"); print($"{only} functions without another operation");
+        if (argv.FirstOrDefault(x => x.StartsWith("out=")) is { } name) System.IO.File.WriteAllText(rcpath.in_project($"runs/low/{name[4..]}.json"), Json.dumps(new Lst<Val>(all.Select(o => Val.Of(o)))));
     }
 }

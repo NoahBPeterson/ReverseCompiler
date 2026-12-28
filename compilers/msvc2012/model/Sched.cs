@@ -82,6 +82,8 @@ public static class Schedule {
 sealed class Stretch(Mem m, Dag g, List<Tu> saves) {
     const long FLAGS = 0x161, RSP = 5; readonly List<DagNode> N = g.nodes, ready = []; DagNode? latest; long cycle, issued, special, since; readonly long[] busy = new long[5]; static readonly int[] LIMIT = [10, 4, 5, 5, 5];
 
+    /// <summary>for the way back (ScheduleWhy): asked with every instruction that is taken and the wait of its unit; what is ready, the cycle</summary>
+    internal Action<DagNode, long>? look; internal IEnumerable<DagNode> waiting => ready; internal long now => cycle;
     static DagEdge? find(DagNode a, DagNode b) => b.ins.FirstOrDefault(e => e.from == a);
     static DagEdge make(DagNode a, DagNode b, long kind) { var e = new DagEdge { from = a, to = b, kind = kind }; a.outs.Add(e); b.ins.Add(e); a.go++; b.need++; return e; }
     static void dep(DagNode a, DagNode b, long kind) { if (find(a, b) is { } e) e.kind |= kind; else make(a, b, kind); }
@@ -182,7 +184,7 @@ sealed class Stretch(Mem m, Dag g, List<Tu> saves) {
             if (x == exit) return null; if (busy[x.unit] >= LIMIT[x.unit] || rare(x) && special != 0 && (issued - special + place) % 4 != 2 && cycle - since < 100 || fuses(x)) continue;                                             // SchmdGetK8FuncUnit 100e5950
             if (x.ins.Any(e => e.breaks >= 0x10 && !e.from.issued && e.from.need == e.from.loose && e.from.early <= cycle + 1)) continue; wait = Math.Max(0, busy[x.unit]); if (x.early <= cycle + wait) { n = x; break; }
         }
-        if (n is null) return null; if (rare(n)) { since = cycle; special = issued + 1 + place; } ready.Remove(n); n.issued = true;
+        if (n is null) return null; look?.Invoke(n, wait); if (rare(n)) { since = cycle; special = issued + 1 + place; } ready.Remove(n); n.issued = true;
         if (n.need != 0) { foreach (var e in n.ins.ToList()) if (!e.from.issued) { split(e); if (n.need == 0) break; } }
         else if (latest is { } l && l.at.op == 0x114 && l.outs.FirstOrDefault(e => e.to == n && e.breaks is 6 or 8 or 10 && e.to == n) is { } f) { l.go++; n.need++; n.loose++; split(f); m.hit("schedule: an address goes into its user"); }
         foreach (var e in n.outs) { var t = e.to; t.early = Math.Max(t.early, cycle + wait + e.late); bool was = t.need == t.loose; if (e.breaks != 0) t.loose--; t.need--; if (!was && t.need == t.loose) add(t); }

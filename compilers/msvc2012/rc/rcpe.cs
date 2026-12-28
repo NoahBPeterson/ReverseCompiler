@@ -123,13 +123,79 @@ public static partial class rcpe {
         return _CXX;
     }
 
+    static (object im, long cookie, long check)? _GUARD;
+    /// <summary>/GS: where this program has __security_cookie (its load configuration names it) and __security_check_cookie (the function that starts with the compare against it); (0, 0): it has none</summary>
+    public static (long cookie, long check) guard() {
+        var im = image(); if (_GUARD is { } g && ReferenceEquals(g.im, im)) return (g.cookie, g.check);
+        var b = im.b; long dir = b.U32(b.U32(0x3c) + 24 + 112 + 10 * 8), cookie = dir != 0 ? (long)b.U64(im.off(dir) + 0x58) : 0, check = 0;
+        if (cookie != 0)
+            foreach (var (_, rva, vsz, raw, rsz) in im.secs.Where(q => q.Item1.StartsWith(".text")))
+                for (long i = 0; check == 0 && i + 8 <= Math.Min(vsz, rsz); i++)
+                    if (b.U8(raw + i) == 0x48 && b.U8(raw + i + 1) == 0x3b && b.U8(raw + i + 2) == 0x0d && b.U8(raw + i + 7) == 0x75 && im.@base + rva + i + 7 + unchecked((int)b.U32(raw + i + 3)) == cookie) check = im.@base + rva + i;
+        _GUARD = (im, cookie, check); return (cookie, check);
+    }
+
+    static readonly byte[] PROBE = [0x48, 0x83, 0xec, 0x10, 0x4c, 0x89, 0x14, 0x24, 0x4c, 0x89, 0x5c, 0x24, 0x08, 0x4d, 0x33, 0xdb, 0x4c, 0x8d, 0x54, 0x24, 0x18, 0x4c, 0x2b, 0xd0];
+    /// <summary>the functions and variables of the runtime library the compiler refers to by itself, found without a symbol table: name -> address (the cookie and its test, the stack probe, the functions behind import jumps)</summary>
+    public static Dict<string, long> runtime() {
+        var D = new Dict<string, long>(); var im = image(); var b = im.b; var (cookie, check) = guard();
+        if (cookie != 0) D["__security_cookie"] = cookie;
+        if (check != 0) D["__security_check_cookie"] = check;
+        var I = imports();
+        foreach (var (a, n) in I.Items) D["__imp_" + n] = a;
+        foreach (var (_, rva, vsz, raw, rsz) in im.secs.Where(q => q.Item1.StartsWith(".text"))) {
+            var T = b.b.AsSpan((int)raw, (int)Math.Min(vsz, rsz));
+            int p = T.IndexOf(PROBE); if (p >= 0) D["__chkstk"] = im.@base + rva + p;
+            for (int i = 0; i + 6 <= T.Length; i++) if (T[i] == 0xff && T[i + 1] == 0x25 && I.TryGet(im.@base + rva + i + 6 + BitConverter.ToInt32(T.Slice(i + 2, 4)), out string? n) && !D.Has(n)) D[n] = im.@base + rva + i;
+        }
+        return D;
+    }
+
+    static (object im, Dict<long, string> D)? _IMPORTS;
+    /// <summary>the program's import table: address of the slot -> name</summary>
+    public static Dict<long, string> imports() {
+        var im = image(); if (_IMPORTS is { } t && ReferenceEquals(t.im, im)) return t.D;
+        var D = new Dict<long, string>(); var b = im.b; long dir = b.U32(b.U32(0x3c) + 24 + 112 + 8);
+        string text(long rva) { long o = im.off(rva), n = o; while (b.U8(n) != 0) n++; return b.Cut(o, n).Latin1(); }
+        for (long e = dir != 0 ? im.off(dir) : 0; e != 0 && b.U32(e + 12) != 0; e += 20)
+            for (long k = 0, names = b.U32(e) != 0 ? b.U32(e) : b.U32(e + 16); ; k++) {
+                ulong v = (ulong)b.U64(im.off(names + 8 * k)); if (v == 0) break;
+                if (v >> 63 == 0) D[im.@base + b.U32(e + 16) + 8 * k] = text((long)v + 2);
+            }
+        _IMPORTS = (im, D); return D;
+    }
+
+    static (object im, Set<long> S)? _THROW;
+    /// <summary>where this program has _CxxThrowException: by its symbol, by the import and the jumps through it, or, in a program that holds the runtime library itself, the function that calls
+    /// RaiseException with a copy of the record that holds the exception number 0xe06d7363 and the magic number 0x19930520</summary>
+    public static Set<long> throwers() {
+        var im = image(); if (_THROW is { } t && ReferenceEquals(t.im, im)) return t.S;
+        var S = new Set<long>(); var b = im.b; const string NAME = "_CxxThrowException";
+        if (EXT is not null) { foreach (var (a, n) in EXT.stubs.Items) if (n == NAME) S.Add(a); if (EXT.symbols.TryGet(NAME, out long y)) S.Add(y); }
+        long thrown = 0, raise = 0;
+        foreach (var (a, n) in imports().Items) if (n == NAME) thrown = a - im.@base; else if (n == "RaiseException") raise = a - im.@base;
+        if (S.Count == 0 && thrown != 0) {
+            S.Add(im.@base + thrown);
+            foreach (var (_, rva, vsz, raw, rsz) in im.secs.Where(q => q.Item1.StartsWith(".text")))
+                for (long i = 0; i + 6 <= Math.Min(vsz, rsz); i++) if (b.U8(raw + i) == 0xff && b.U8(raw + i + 1) == 0x25 && rva + i + 6 + unchecked((int)b.U32(raw + i + 2)) == thrown) S.Add(im.@base + rva + i);
+        }
+        bool template(long rva) { try { long o = im.off(rva); return b.U32(o) == 0xe06d7363 && b.U32(o + 0x20) == 0x19930520; } catch (Exception e) when (e is ValueError or StructError) { return false; } }
+        if (S.Count == 0 && raise != 0)
+            foreach (var (at, end, _) in im.rf) {
+                if (at == 0 || end - at > 400) continue; long o = im.off(at); bool magic = false, call = false;
+                for (long i = 0; i + 4 <= end - at; i++) { magic |= i + 7 <= end - at && b.U8(o + i) == 0x48 && b.U8(o + i + 1) == 0x8b && b.U8(o + i + 2) == 5 && template(at + i + 7 + unchecked((int)b.U32(o + i + 3))); call |= i + 6 <= end - at && b.U8(o + i) == 0xff && b.U8(o + i + 1) == 0x15 && at + i + 6 + unchecked((int)b.U32(o + i + 2)) == raise; }
+                if (magic && call) S.Add(im.@base + at);
+            }
+        _THROW = (im, S); return S;
+    }
+
     // rcpe.py:135
     public static bool has_cxx_eh(long va) => image().unwind(va) is Unwind u && u.handler_rva is long h && cxx_handlers().Has(h);
 
     // rcpe.py:145
     public static void main(Lst<string> argv) {
         var im = image();
-        print("image", rcpath.IMAGE, F("base %x", im.@base), "runtime functions", im.rf.Count, "C++ EH handlers", new Lst<string>(cxx_handlers().Select(h => x(h))));
+        print("image", rcpath.IMAGE, F("base %x", im.@base), "runtime functions", im.rf.Count, "C++ EH handlers", new Lst<string>(cxx_handlers().Select(h => x(h))), "throw", new Lst<string>(throwers().Select(h => x(h))));
         foreach (var a in argv) {
             long va = int64(a, 16);
             print(a, im.unwind(va), "C++ EH:", has_cxx_eh(va));

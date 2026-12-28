@@ -734,7 +734,7 @@ public static partial class rcobj {
             var body = leave(r.L, r.k, dt);
             var after = L.Cut(i + 1);
             if (after.Count > 0 && after[0].line && dt.Is(after[0].h)) after = after.Cut(1);
-            else if (after.Count > 0 || falls(body)) throw new Fail("end of an object");
+            else if ((after.Count > 0 || falls(body)) && !dead(body)) throw new Fail("end of an object");
             string t = type[v];
             n += 1;
             // the constructor: the call in front, or the stores into the object there
@@ -794,11 +794,40 @@ public static partial class rcobj {
             return @out;
         }
 
+        /// <summary>functions the compiler knew never to come back</summary>
+        public Set<string> gone = [];
+        static readonly Rx LASTCALL = re.compile(@"^(?:(?:return |[av]\d+(?:\.\w+)* = ))?(?:\([\w ]+\*?\))*((?:x\d+_)?FUN_([0-9a-f]+))\(");
+        static string? called(string h) => LASTCALL.match(h) is { } m ? m.g(1) : null;
+        /// <summary>does every way that falls out of L end in a call that never comes back?  Their names go to N</summary>
+        static bool lost(Lst<Nd> L, Set<string> N) {
+            long k = L.Count - 1; while (k >= 0 && L[k].line && L[k].h.StartsWith("__assume(1)")) k--;
+            if (k < 0) return false;
+            var n = L[k];
+            if (n.line) {
+                if (n.h.StartsWith("return", "goto ", "break;", "continue;") && LASTCALL.match(n.h) is null) return true;
+                if (LASTCALL.match(n.h) is not { } m || !rcfn.never(int64(m.g(2), 16))) return false;
+                N.Add(m.g(1)); return true;
+            }
+            if (n is Region r) return lost(r.L, N);
+            return n is not (Out or Flag) && n.e is not null && lost(n.b!, N) && lost(n.e, N);
+        }
+        /// <summary>the destructor of an object alive is missing behind L: the call in front never comes back, and the compiler knew it (RdrFunction 1014a5a0: jump 0x54e behind the call, the rest is dead).
+        /// The functions are declared so</summary>
+        public bool dead(Lst<Nd> L) {
+            var N = new Set<string>(); if (!lost(L, N) || N.Count == 0) return false;
+            foreach (string f in N) {
+                gone.Add(f);
+                for (long i = 0; i < head.Count; i++) if (head[i].StartsWith("extern \"C\" ") && !head[i].Contains("noreturn") && head[i].Contains(f + "(")) head[i] = "extern \"C\" __declspec(noreturn) " + head[i].Cut(11);
+            }
+            return true;
+        }
+
         // rcobj.py:700
         public bool falls(Lst<Nd> L) {
             if (L.Count == 0) return true;
             var n = L[-1];
-            if (n.line) return !n.h.StartsWith("return", "goto ", "break;", "continue;");
+            if (n.line && n.h.StartsWith("__assume(1)") && gone.Count > 0) return falls(L.Cut(null, -1));
+            if (n.line) return !n.h.StartsWith("return", "goto ", "break;", "continue;") && !(gone.Count > 0 && called(n.h) is { } f && gone.Has(f));
             if (n is Region r) return falls(r.L);
             if (n is Out or Flag) return true;
             return n.e is null || falls(n.b!) || falls(n.e);

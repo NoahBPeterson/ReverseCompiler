@@ -7,7 +7,7 @@ routines. What the bytes leave open is tried out with the real compiler, which a
 
 Test material is Fallout 4 (1.10.163) and eleven open-source projects built with the same compiler.
 
-Current reverse-reader performance: 89.6 % of the game's functions and 51.3 % of its code bytes come back exact (estimate from random samples, with search); 71.7 % of 8,000 random functions up to 900 bytes with the
+Current reverse-reader performance: 89.4 % of the game's functions and 52.9 % of its code bytes come back exact (estimate from random samples, with search); 71.7 % of 8,000 random functions up to 900 bytes with the
 first text already, without any search. Details and next steps: `docs/STATUS.md`.
 
 ## Progress by module
@@ -81,24 +81,24 @@ Pass-by-pass backward steps verified directly against the forward model on `t42c
 | Post-Encode → C++ compiled byte-exact (`FullBackToC` + `cl`; 403/417 print text) | 6 | 423 | 1.4 % |
 | Raw x86-64 bytes → C++ compiled byte-exact (`BytesToCBack` + `cl`; 396/417 print text) | 0 | 423 | 0.0 % |
 
-### Reverse reader by byte band (Fallout 4, `g41a–e`, with search)
+### Reverse reader by byte band (Fallout 4, `g41a–j`)
 
-Powers-of-two size bands up to `> 32K` bytes (`rc rcbench table --pow2`). Bands above 1 KB have not been sampled yet and are shown as `not tried` rather than counted as failed (`g41a–e` stop at 900 B; the 1K–32K+ bands are 1.6% of functions and 24.7% of code bytes).
+Powers-of-two size bands up to `> 32K` bytes (`rc rcbench table --pow2`), measured on 28 December 2026 on random functions: `g41a–e` up to 900 bytes, `g41f–j` above (84 functions, among them all 10 above 16 KB). Up to 4 KB the reader searches 12 seconds per starting text, at most 5 minutes per function (for six functions of 2–4 KB only the first text was finished). ¹ Above 4 KB only the first text is made, without search, at most 400 seconds; "no text" includes the functions that were not finished by then.
 
 | Size band | Game functions (share) | Share of code bytes | Exact / tried (95% Wilson CI) | Median / Q1 instr agreement | Stop: no text / no compile / differs |
 |---|---:|---:|---|---|---|
 | `< 32 B` | 72,710 (26.6%) | 2.4% | 79 / 80 (98.8%, 93–100%) | 100.0% / 100.0% | 0 / 0 / 1 |
 | `32–64 B` | 57,706 (21.1%) | 6.9% | 88 / 88 (100.0%, 96–100%) | 100.0% / 100.0% | 0 / 0 / 0 |
 | `64–128 B` | 72,000 (26.4%) | 16.6% | 75 / 77 (97.4%, 91–99%) | 100.0% / 100.0% | 0 / 0 / 2 |
-| `128–256 B` | 38,664 (14.2%) | 17.2% | 45 / 54 (83.3%, 71–91%) | 100.0% / 100.0% | 0 / 0 / 9 |
+| `128–256 B` | 38,664 (14.2%) | 17.2% | 46 / 54 (85.2%, 73–92%) | 100.0% / 100.0% | 0 / 0 / 8 |
 | `256–512 B` | 19,199 (7.0%) | 17.1% | 23 / 42 (54.8%, 40–69%) | 100.0% / 88.3% | 1 / 0 / 18 |
-| `512–1K` | 8,469 (3.1%) | 15.1% | 3 / 19 (15.8%, 6–38%) | 90.3% / 78.4% | 0 / 0 / 16 |
-| `1K–2K` | 2,954 (1.1%) | 10.3% | not tried | — | — |
-| `2K–4K` | 1,015 (0.4%) | 7.0% | not tried | — | — |
-| `4K–8K` | 279 (0.1%) | 3.8% | not tried | — | — |
-| `8K–16K` | 112 (0.0%) | 3.0% | not tried | — | — |
-| `16K–32K` | 8 (0.0%) | 0.4% | not tried | — | — |
-| `> 32K` | 2 (0.0%) | 0.2% | not tried | — | — |
+| `512–1K` | 8,469 (3.1%) | 15.1% | 3 / 29 (10.3%, 4–26%) | 80.6% / 54.0% | 0 / 0 / 26 |
+| `1K–2K` | 2,954 (1.1%) | 10.3% | 1 / 21 (4.8%, 1–23%) | 83.4% / 61.1% | 0 / 1 / 19 |
+| `2K–4K` | 1,015 (0.4%) | 7.0% | 0 / 18 (0.0%, 0–18%) | 56.1% / 20.0% | 0 / 0 / 18 |
+| `4K–8K` ¹ | 279 (0.1%) | 3.8% | 0 / 14 (0.0%, 0–22%) | 12.7% / 0.0% | 2 / 1 / 11 |
+| `8K–16K` ¹ | 112 (0.0%) | 3.0% | 2 / 11 (18.2%, 5–48%) | 0.0% / 0.0% | 4 / 0 / 5 |
+| `16K–32K` ¹ | 8 (0.0%) | 0.4% | 0 / 8 (0.0%, 0–32%) | 78.1% / 77.9% (2 functions) | 6 / 0 / 2 |
+| `> 32K` ¹ | 2 (0.0%) | 0.2% | 0 / 2 (0.0%, 0–66%) | — | 2 / 0 / 0 |
 
 ### Why some modules are intentionally low
 

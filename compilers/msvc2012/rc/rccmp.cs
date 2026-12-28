@@ -225,7 +225,10 @@ public static partial class rccmp {
     /// _tls_index).  A draft written with the kit headers refers to those by name, not as FUN_/DAT_.</summary>
     // rccmp.py:217
     public static Dict<string, long> kit_symbols() {
-        if (rcpe.EXT is not null) return rcpe.EXT.symbols;
+        if (rcpe.EXT is { } x) {
+            if (x.nameless) { x.nameless = false; foreach (var (n, a) in rcpe.runtime().Items) if (!x.symbols.Has(n)) x.symbols[n] = a; }
+            return x.symbols;
+        }
         if (_KIT is null) {
             string p = path(rcpath.ROOT, "local", "f4check", "f4decomp_symbols.json");
             try {

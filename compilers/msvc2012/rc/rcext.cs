@@ -206,6 +206,7 @@ public static partial class rcext {
     // rcext.py:189
     public static void build(string project, bool log = true) {
         string d = winpath.P(BUILD, project, "link", project);
+        if (!File.Exists(d + ".pdb")) { bare(project, log); return; }
         var msf = new pdbfull.MSF(d + ".pdb");
         Dict<long, pdbfull.Proc> procs;
         using (new _Lines()) procs = pdbfull.scan(msf);
@@ -252,11 +253,75 @@ public static partial class rcext {
             warn($"{project} {procs.Count} procs {syms.Count} symbols {stubs.Count} undefined functions {imports.Count} undefined imports");
     }
 
+    /// <summary>index of a program without a debug file: the functions are those of the exception directory (parts of one function that follow each other
+    /// are joined), the only names are those of the import table: `__imp_NAME` for the slot, NAME for the jump through it. To be used without records (RCEXT_REC=0)</summary>
+    static void bare(string project, bool log) {
+        var im = _image(project); var b = im.b;
+        Dict<long, long> fn = new(); long open = 0;
+        foreach (var (at, end, rec) in im.rf) {
+            if (at == 0) continue;
+            bool part = (rec & 1) != 0 || (b.U8(im.off(rec)) >> 3 & 4) != 0;              // chained to the record of another part
+            if (!part) fn[open = at] = end - at;
+            else if (open != 0 && open + fn[open] == at) fn[open] = end - open;
+        }
+        string text(long rva) { long o = im.off(rva), n = o; while (b.U8(n) != 0) n++; return b.Cut(o, n).Latin1(); }
+        Dict<string, long> syms = new(); Lst<long> imports = []; Dict<long, string> slot = new();
+        long dir = b.U32(b.U32(0x3c) + 24 + 112 + 8);
+        for (long e = dir != 0 ? im.off(dir) : 0; e != 0 && b.U32(e + 12) != 0; e += 20)
+            for (long k = 0, names = b.U32(e) != 0 ? b.U32(e) : b.U32(e + 16); ; k++) {
+                ulong v = (ulong)b.U64(im.off(names + 8 * k)); long at = BASE + b.U32(e + 16) + 8 * k;
+                if (v == 0) break;
+                imports.Add(at);
+                if (v >> 63 == 0) syms["__imp_" + (slot[at] = text((long)v + 2))] = at;
+            }
+        foreach (var (_, rva, vsz, raw, rsz) in im.secs.Where(q => q.Item1.StartsWith(".text")))
+            for (long i = 0; i + 6 <= Math.Min(vsz, rsz); i++)
+                if (b.U8(raw + i) == 0xff && b.U8(raw + i + 1) == 0x25 && slot.TryGet(BASE + rva + i + 6 + unchecked((int)b.U32(raw + i + 2)), out var n)) syms[n] = BASE + rva + i;
+        // pieces of a function that the exception tables call (unwind actions, catch blocks, __finally and filters) are no functions of their own
+        Dict<long, long> cxx = new(); long pieces = fn.Count, seh = syms.TryGet("__C_specific_handler", out long h) ? h - BASE : -1;
+        foreach (var (_, _, rec) in im.rf) {
+            if ((rec & 1) != 0 || rec == 0) continue;
+            long o = im.off(rec); if ((b.U8(o) >> 3 & 3) == 0 || (b.U8(o) >> 3 & 4) != 0) continue;
+            long q = o + 4 + (b.U8(o + 2) + 1 & ~1L) * 2;
+            if (b.U32(q) == seh) { foreach (var i in range(b.U32(q + 4))) fn.Pop(b.U32(q + 8 + 16 * i + 8), 0); continue; }
+            long f; try { f = im.off(b.U32(q + 4)); } catch (ValueError) { continue; }
+            if (b.U32(f) is < 0x19930520 or > 0x19930522) continue;
+            cxx[b.U32(q)] = cxx.Get(b.U32(q), 0) + 1;
+            if (b.U32(f + 8) != 0) { long m = im.off(b.U32(f + 8)); foreach (var i in range(b.U32(f + 4))) fn.Pop(b.U32(m + 8 * i + 4), 0); }
+            if (b.U32(f + 16) != 0) {
+                long m = im.off(b.U32(f + 16));
+                foreach (var i in range(b.U32(f + 12))) {
+                    long H = im.off(b.U32(m + 20 * i + 16));
+                    foreach (var j in range(b.U32(m + 20 * i + 12))) fn.Pop(b.U32(H + 20 * j + 12), 0);
+                }
+            }
+        }
+        pieces -= fn.Count;
+        // a runtime library inside the program has no names: the handlers are the routines that the C++ exception records name
+        foreach (var (at, n) in sorted(cxx.Items, q => -q.v).Zip(new[] { "__CxxFrameHandler3", "__GSHandlerCheck_EH" }, (q, n) => (q.k, n)))
+            if (!syms.Values.Contains(BASE + at)) syms[n] = BASE + at;
+        Directory.CreateDirectory(DB);
+        string tmp = winpath.P(DB, project + ".tmp");
+        File.Delete(tmp);
+        var c = new Sql(tmp);
+        c.execute("create table fn(addr integer primary key, size, name, deco, kind, file, line, obj, sk, sig)");
+        c.execute("create table kv(k primary key, v)");
+        foreach (var (rva, n) in sorted(fn.Items, q => q.k)) c.execute("insert into fn values(?,?,?,?,?,?,?,?,?,?)", BASE + rva, n, "", "", "", "", 0L, "", "", "{}");
+        Lst<(string, object)> kv = [("version", VERSION), ("symbols", syms), ("imports", sorted(imports)), ("stubs", new Dict<long, string>()), ("types", new Obj())];
+        foreach (var (k, v) in kv) c.execute("insert into kv values(?,?)", k, Json.dumps(v));
+        c.commit();
+        c.close();
+        File.Move(tmp, winpath.P(DB, project + ".db"), true);
+        if (log) warn($"{project} no debug file: {fn.Count} functions from the exception directory ({pieces} pieces for exceptions left out), {syms.Count} names from the import table");
+    }
+
     // rcext.py:243
     public partial class Project {
         public Sql c;
         public Dict<long, long> sizes;
         public Dict<string, long> symbols;
+        /// <summary>the names of the runtime functions the compiler calls by itself were not looked for yet (rcpe.runtime)</summary>
+        public bool nameless = true;
         public Lst<long> imports;
         public (long, long) iat;
         public Dict<long, string> stubs;
@@ -271,10 +336,10 @@ public static partial class rcext {
 
         // rcext.py:244
         public Project(string name, bool rec = true) {
-            (this.name, this.rec, flags) = (name, rec, FLAGS.Copy());
+            (this.name, this.rec, flags) = (name, rec, env("RCEXT_FLAGS") is { Length: > 0 } f ? new(f.Split(' ')) : FLAGS.Copy());     // RCEXT_FLAGS: another command line
             string p = winpath.P(DB, name + ".db");
             static DateTime mtime(string f) => File.Exists(f) ? File.GetLastWriteTimeUtc(f) : throw new FileNotFoundException("no such file: " + f);
-            if (!File.Exists(p) || mtime(p) < mtime(winpath.P(BUILD, name, "link", name + ".pdb"))) build(name);
+            if (!File.Exists(p) || mtime(p) < mtime(winpath.P(BUILD, name, "link", name + (File.Exists(winpath.P(BUILD, name, "link", name + ".pdb")) ? ".pdb" : ".dll")))) build(name);
             c = new Sql(p, ro: true);
             if (kv("version") != VERSION) {
                 c.close();
@@ -393,7 +458,7 @@ public static partial class rcext {
         bool r = rec ?? env("RCEXT_REC", "1") != "0";
         // what was kept from the image in use before (Python forgot _FVARS, _BODY and rcdtor.WHY)
         (rcdec._VARIADIC, rclow._IAT, rccmp._KIT) = (null, null, null);
-        rclow._TLS.Clear(); rclow.FITS.Clear(); rceh._ROWS.Clear(); rceh._CELLS.Clear(); rcsig._LIVE.Clear(); rcbatch._G.Clear(); rcdec._KIT_SIZE.Clear(); rcobj.WHY.Clear();
+        rclow._TLS.Clear(); rclow.FITS.Clear(); rceh._ROWS.Clear(); rceh._CELLS.Clear(); rceh._PAR.Clear(); rcsig._LIVE.Clear(); rcbatch._G.Clear(); rcdec._KIT_SIZE.Clear(); rcobj.WHY.Clear();
         rclow._FVARS = null; rcdtor._BODY.Clear(); rcdtor.WHY.Clear();
         devcalls._P.Pop("z", null!);
         if (project is null) {

@@ -64,7 +64,7 @@ public static class Pick {
     }
     /// <summary>NColDeterminePhysregAvail 10069570 (16.106): the register for a region whose first and last instructions are s and e. First the wishes, then the fixed order; `full` says that it is free everywhere in the region</summary>
     public static Sy choose(Life L, Region R, long S, long s, long e, Sy head, out bool full, out List<Piece> parts) {
-        var m = L.m; var v = L.sym; var W = R.life; long one = 0, two = 0; bool free(Sy r) => Free.first(r, s, e) is var c && c != 0 && covered(W, c, L, r); full = true; parts = [];
+        var m = L.m; NColor.look?.choose?.Invoke(L, R, S, s, e, head); var v = L.sym; var W = R.life; long one = 0, two = 0; bool free(Sy r) => Free.first(r, s, e) is var c && c != 0 && covered(W, c, L, r); full = true; parts = [];
         foreach (bool bad in new[] { false, true }) foreach (var r in wishes(head)) if (costly(v, r.id) == bad) { if (one == 0) one = r.id; else two = r.id; if (free(r)) { m.hit(bad ? "a wish that makes addresses longer" : "a wish comes true"); return r; } }
         Sy none = m.sy(0), lent = none, forced = none, spare = none; long best = -1; foreach (long id in order(v)) {
             if (!m.has(S, id) || id == one || id == two) continue; var r = NColMdPerFuncInit.register(m, id); if (!free(r)) continue; if (id is >= 0x76 and <= 0x7f) { if (forced.no) forced = r; continue; }
@@ -73,6 +73,16 @@ public static class Pick {
             if (saved(r)) { m.hit("a register that has to be saved"); return spare.no ? r : spare; } long gap = s - m.u32(Free.first(r, s, e) + 8); if (gap >= ((r.type >> 12 & 0x1f) is >= 1 and <= 4 ? 1 : 3)) return r; if (best < 0 || best < gap) { spare = r; best = gap; }
         }
         var x = !spare.no ? spare : !lent.no ? lent : forced; if (!x.no) { m.hit("the best of those with a drawback"); return x; } full = false; m.hit("no register for the whole region"); parts = new(); var C = new Cover(L, R, s, e); var (z, P) = C.best(S); parts = C.fill(P); return z;
+    }
+    /// <summary>for ColorWhy: why each register in front of the one that is taken was not taken, by the rules of `choose`. taken = the register</summary>
+    public static List<(string register, string why)> reasons(Life L, Region R, long S, long s, long e, Sy head) {
+        var m = L.m; var v = L.sym; var W = R.life; var o = new List<(string, string)>(); bool free(Sy r) => Free.first(r, s, e) is var c && c != 0 && covered(W, c, L, r); var H = wishes(head);
+        foreach (var r in H) if (free(r)) { o.Add((ColorWhy.name(r), "wish")); return o; } else o.Add((ColorWhy.name(r), "wish, not free")); foreach (long id in order(v)) {
+            if (!m.has(S, id)) { o.Add(("?" + id.ToString("x"), "not allowed")); continue; } if (H.Any(h => h.id == id)) continue; var r = NColMdPerFuncInit.register(m, id); string n = ColorWhy.name(r); if (!free(r)) { o.Add((n, "not free")); continue; } if (id is >= 0x76 and <= 0x7f) { o.Add((n, "vector")); continue; }
+            if (r.@base.p != L.partner) { bool taken = false; for (long q = m.u32(m.T(0xf6a0) + r.@base.id * 4); q != 0 && m.u32(q + 8) <= W[0][1]; q = m.u32(q)) if (W[0][0] < m.u32(q + 0xc) && m.u32(q + 8) < W[0][1]) taken = true; if (taken) { o.Add((n, "wanted")); continue; } }
+            if (saved(r)) { o.Add((n, "saved")); return o; } long gap = s - m.u32(Free.first(r, s, e) + 8); if (gap >= ((r.type >> 12 & 0x1f) is >= 1 and <= 4 ? 1 : 3)) { o.Add((n, "free")); return o; } o.Add((n, "just freed"));
+        }
+        return o;
     }
     public static IEnumerable<string> compare(Mem a, Mem b) {
         string row(Mem m) => m.answer == 0 ? "-" : string.Join(" ", m.members(m.answer).Select(r => $"{r:x}")); if (row(a) != row(b)) yield return $"registers: model {row(a)}, real {row(b)}"; string L(Mem m) => string.Join(" ", wishes(m.sy(m.u32(a.arg[2]))).Select(r => $"{r.id:x}@{f(r, 0x38)}"));

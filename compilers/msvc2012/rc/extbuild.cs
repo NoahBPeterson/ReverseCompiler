@@ -67,6 +67,12 @@ public static partial class extbuild {
                 ["RenderSystems/GL", "RenderSystems/Direct3D9", "RenderSystems/Direct3D11"])
         };
         T.Update(trees_b2());
+        // Boost 1.70 out of the official archive: the libraries that need nothing from outside (no Python, MPI, ICU, zlib, assembler)
+        string bo = winpath.P(rcpath.ROOT, "local", "samples", "boost_1_70_0", "boost_1_70_0");
+        if (Path.Exists(bo))
+            T["boost"] = new(bo, new(new[] { "atomic", "chrono", "container", "contract", "date_time", "exception", "filesystem", "graph", "log", "math", "program_options", "random",
+                    "regex", "serialization", "system", "timer", "type_erasure", "wave" }.Select(l => $"libs/{l}/src")), [bo],
+                ["WIN32", "NDEBUG", "_CRT_SECURE_NO_WARNINGS", "_SCL_SECURE_NO_WARNINGS", "BOOST_ALL_NO_LIB", "BOOST_ALL_STATIC_LINK", "_WIN32_WINNT=0x0601"], null);
         return T;
     }
     /// <summary>Batch 2. Setup: include paths and defines; Assimp one hand-written revision.h (refs/ext_b2/assimp/cfg);

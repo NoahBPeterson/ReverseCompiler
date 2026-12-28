@@ -2,8 +2,8 @@ namespace scripts;
 
 /// <summary>shared by the scripts: the functions of the game, random choices of them, the flags of the first text</summary>
 static class game {
-    /// <summary>(address, size) of every function in the order of the index (local/f4check/function_index.json)</summary>
-    public static Lst<(long va, long size)> functions() =>
+    /// <summary>(address, size) of every function in the order of the index (local/f4check/function_index.json); of an outside program (RCEXT) by address</summary>
+    public static Lst<(long va, long size)> functions() => rcpe.EXT is rcext.Project p ? new(sorted(p.sizes.Items, q => q.k).Select(q => (q.k, q.v))) :
         new(Json.obj(rcpath.in_project("local/f4check/function_index.json")).List("functions").Select(f => f.As<Obj>()!).Select(o => (o["address"].IsStr ? int64(o.Str("address"), 16) : o.Long("address"), o.Long("size"))));
     /// <summary>the first n functions of lo to hi bytes after random.Random(seed).shuffle: the choice every script makes</summary>
     public static Lst<(long va, long size)> pick(long n, long seed, long lo = 24, long hi = 900) {

@@ -245,11 +245,11 @@ public static partial class rcobj {
         /// <summary>f(); what it declared is taken back when it fails</summary>
         // rcscope.py:210
         public T attempt<T>(Func<T> f) {
-            var old = (structs.Count, n, used: used.Copy(), head: head.Copy(), @void);
+            var old = (structs.Count, n, used: used.Copy(), head: head.Copy(), @void, gone: gone.Copy());
             try { return f(); }
             catch (Fail) {
                 structs.DelCut(old.Count);
-                (n, used, head, @void) = (old.n, old.used, old.head, old.@void);
+                (n, used, head, @void, gone) = (old.n, old.used, old.head, old.@void, old.gone);
                 throw;
             }
         }
@@ -712,6 +712,7 @@ public static partial class rcobj {
                 now.Update(this.last(v, L.Cut(null, i)));
                 if (n is Out o && o.k == k) {
                     var f = copy(B, s!, L.Cut(i + 1), v, now, later);
+                    if (f is null && dead(@out)) return @out;
                     if (f is null) throw new Fail("way out without the destructor");
                     @void |= f.@void;
                     return @out + sc_put(v, f) + ways(f.rest, k, B, v, now, later, s);
@@ -751,10 +752,12 @@ public static partial class rcobj {
             if (falls(body)) {
                 var q = halves.Has(r.k) ? halves[r.k].Item2 : [];
                 var f = copy(B, s, after, v, last(v, L.Cut(b, i) + q + r.L), later);
-                if (f is null) throw new Fail("copy of the destructor");
-                @void |= f.@void;
-                after = f.rest;
-                body.Extend(sc_put(v, f));
+                if (f is not null) {
+                    @void |= f.@void;
+                    after = f.rest;
+                    body.Extend(sc_put(v, f));
+                }
+                else if (!dead(body)) throw new Fail("copy of the destructor");
             }
             if (rcscope.word(v, flat(L.Cut(null, b) + after))) throw new Fail("object used outside of its scope");
             return (v, b, how, data, body, after);
@@ -1325,9 +1328,8 @@ public static partial class rcobj {
             var body = L.Cut(null, i) + ways(r.L, r.k, B, v, new(), flat(after), s);
             if (falls(body)) {
                 var f = copy(B, s, after, v, new(), "");
-                if (f is null || Py.on(f.put)) throw new Fail("copy of the destructor");
-                @void |= f.@void;
-                after = f.rest;
+                if (f is null && !dead(body) || f is not null && Py.on(f.put)) throw new Fail("copy of the destructor");
+                if (f is not null) { @void |= f.@void; after = f.rest; }
             }
             if (any(after, n => !n.line || !n.h.StartsWith("return"))) throw new Fail("code behind a parameter");
             swap[new Id(s)] = B;
@@ -1427,7 +1429,8 @@ public static partial class rcobj {
             return ren;
         }
 
-        public const string THROW = "FUN_142937684";
+        /// <summary>the call `throw;` becomes: _CxxThrowException, wherever this program has it</summary>
+        static string THROW => "(?:x\\d+_)?FUN_(?:" + "|".Join(rcpe.throwers().Select(a => F("%x", a))) + ")";
 
         /// <summary>the statements of a catch piece: lifted like a function whose second argument is the frame of this one</summary>
         // rcscope.py:1329
@@ -1442,7 +1445,7 @@ public static partial class rcobj {
             catch (Exception e) when (e is not SystemExit) { throw new Fail("handler: " + str(e).Cut(null, 40)); }      // not liftable
             if (lifted is not { } w || !Py.on(w.B) || re.match($@"^{THROW}\(0, 0\);$", w.B[-1]) is null) throw new Fail("handler that returns");
             n += 1;
-            var ren = bring(w.head.Where(h => !h.Contains(THROW)).ToLst(), $"y{n}_");
+            var ren = bring(w.head.Where(h => re.search($@"\b{THROW}\b", h) is null).ToLst(), $"y{n}_");
             long T = rceh.depth(this.va);
             string f = w.par.Count > 1 ? rcscope.NAME.findall(w.par[1])[-1] : "a1";
             string tx = "\n".Join(w.decl + w.B.Cut(null, -1));

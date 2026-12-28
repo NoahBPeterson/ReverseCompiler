@@ -77,17 +77,19 @@ public static partial class rcbench {
     /// parity jump). The flags are part of what is unknown about a function.</summary>
     // rcbench.py:100
     public static Lst<Lst<string>> flag_sets_of(string addr, rccmp.IL? G = null) {
-        if (rcpe.EXT is not null) return [new(rcpe.EXT.flags)];                      // another project: its own command line
+        if (rcpe.EXT is not null) return [new(rcpe.EXT.flags.Select(f => f == "/GS-" && G is not null && guarded(G) ? "/GS" : f))];      // another project: its own command line
         bool has;
         try { has = on(rcbase.true_source(addr)); } catch (Exception) { has = false; }
         if (has) return [fpset(addr, new(rcbase.flags_for(addr)))];
         return guess_sets(addr, G);
     }
+    /// <summary>does the function test the security cookie (/GS)?</summary>
+    static bool guarded(rccmp.IL G) => G.Any(g => g.mn == "xor" && g.ops.Replace(" ", "").EndsWith(",rsp", StringComparison.Ordinal));
     /// <summary>the flag sets the instructions of the function allow (no known source is looked at)</summary>
     // rcbench.py:118
     public static Lst<Lst<string>> guess_sets(string addr, rccmp.IL? G = null) {
         if (G is null) return [new(BASE_FLAGS)];
-        bool cookie = G.Any(g => g.mn == "xor" && g.ops.Replace(" ", "").EndsWith(",rsp", StringComparison.Ordinal));
+        bool cookie = guarded(G);
         bool xmm = G.Any(g => $"{g.mn} {g.ops}".Contains("xmm", StringComparison.Ordinal));
         bool comis = G.Any(g => g.mn is "comiss" or "comisd" or "ucomiss" or "ucomisd");
         bool parity = G.Any(g => g.mn is "jp" or "jnp");

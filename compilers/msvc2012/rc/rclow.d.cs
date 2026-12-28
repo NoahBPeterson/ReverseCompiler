@@ -2062,6 +2062,7 @@ public static partial class rclow {
     /// a call with one argument is a jump, one with two is not (fun3.cpp)</summary>
     // rclow.py:7817
     public static bool piece(string addr, Dict<string, Lst<Val>>? _P = null) {
+        if (rcpe.EXT is not null) return rceh.parent(int64(addr, 16)) is not null;
         _P ??= PIECES;
         if (_P.Count == 0) {
             string p = rcpath.in_project("data/ehparent.json");

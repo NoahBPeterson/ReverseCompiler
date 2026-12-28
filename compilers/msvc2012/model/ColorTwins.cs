@@ -73,6 +73,8 @@ public static class NColDetectDuplicateSpills {
 
 /// <summary>NColor 10066390 (ch16 16.2), the whole register allocator: every step from the machine instructions of chapter 15 to registers, loads and stores</summary>
 public static class NColor {
+    /// <summary>a look into the run for ColorWhy, which asks this pass backwards: another order of the lifetimes, and what stands in front of and behind each</summary>
+    internal sealed class Look { public Func<List<Life>, List<Life>>? order; public Action<Life>? before, behind; public Action<Life, Region, long, long, long, Sy>? choose; } [ThreadStatic] internal static Look? look;
     public static IEnumerable<string> check(Mem a, Mem b) {
         foreach (string s in Grg.operands(a, b).Concat(FlowGraph.compare(a, b))) yield return s; string used(Mem m) => string.Join(" ", Enumerable.Range(1, 0x16b).Where(i => (m.u8(m.T(0x113f4) + i * 100 + 9) & 0x10) != 0).Select(i => i.ToString("x")));
         if (used(a) is var x && used(b) is var y && x != y) yield return $"registers used: model {x}, real {y}";
@@ -91,7 +93,7 @@ public static class NColor {
         go(NColZeroSymScratch.run); set(0x1196c, 0); go(NColBlockInfo.run, f); go(NColCanon.run, f); go(NColMdPerFuncInit.run, f); var (M, P, N) = NColInitializeSyms.all(m);
         set(0xf6b8, M); set(0xf640, m.alloc((M + 1) * 0x5c)); set(0xf644, m.alloc((P + 1) * 0xc)); set(0xf668, m.alloc(N * 0x18)); set(0xf66c, m.alloc(N * 0x18)); set(0xf678, m.alloc(N * 4)); set(0xf67c, N); set(0xf6d0, m.alloc(0x5b0));
         go(NColDoLiveness.run, f, M, N); go(NColBuildInfo.run, f, N, M); if (!optimizing) set(0xf688, 0); else { go(NColSubsumption.run, M); go(NColFoldTooCheap.run, M); set(0xf688, m.alloc(N * 4)); go(NColBuildSpillAvoid.run, P); set(0xf6a0, m.alloc(0x5b0)); }
-        go(NColPrioritizeCandidates.run, M, N); var order = new List<Life>(); for (long q = m.answer; m.u32(q) != 0; q += 4) order.Add(new(m, m.u32(q))); foreach (var L in order) Process.run(L);
+        go(NColPrioritizeCandidates.run, M, N); var order = new List<Life>(); for (long q = m.answer; m.u32(q) != 0; q += 4) order.Add(new(m, m.u32(q))); if (look is { } z) { if (z.order is { } c) order = c(order); foreach (var L in order) { z.before?.Invoke(L); Process.run(L); z.behind?.Invoke(L); } } else foreach (var L in order) Process.run(L);
         Write.after(m); m.line = 0; m.w32(m.tls + 0xdcbc, 0); Write.aside(m); foreach (var L in order) Write.run(L); Write.leave(m); if (m.T(0xf694) != 0) throw new NotImplementedException("NColAdjustTransferSpills"); if (optimizing) Write.marks(m); NColDetectDuplicateSpills.run(m);
     }
 }

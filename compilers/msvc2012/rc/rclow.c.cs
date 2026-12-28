@@ -186,6 +186,11 @@ public static partial class rclow {
                         continue;
                     }
                     if (twob.Has(s.dw) || unfolded(s, q, n) || aliased(s, q)) continue;
+                    if (shifted(i, p - 1, j.Value, n)) {
+                        ch = true;
+                        scan();
+                        continue;
+                    }
                     if (s.e!.op == "in" && s.e.s.StartsWith("_Inter", StringComparison.Ordinal)) {
                         sides += 1;
                         bool half = s.e.s.Contains("ExchangeAdd") && any(q.nodes(), m =>
@@ -205,6 +210,34 @@ public static partial class rclow {
             }
             return ch;
         }
+        /// <summary>statement p of block i shifts a value by a constant, and its only reader n, in statement j, shifts the result by a constant again:
+        /// `(x >> 3) * 8`.  GoptSingleUseCopyProp 1010c770 moves a value with ONE reader into the reader, and there OptFoldShifts 1016f3a0
+        /// (from OptPeeps 100aca70) makes one operation and a mask of the two shifts (x &amp; -8; every pair but a signed left shift that is shifted back).  They did not
+        /// meet, so the inner value had several readers: the source wrote `v * 8` again at each place, and the shared expression
+        /// (CSE) made one value of them only later.  True: the outer value was put back to its readers</summary>
+        // probes: runs/low/claude/pr/sar.cpp, sar2.cpp, shp.cpp; rc_passes.md 78.5
+        bool shifted(long i, long p, long j, N n) {
+            var S = B[i].S;
+            var (s, q) = (S[p], S[j]);
+            if (opts.Get("shf") == "0" || s.e is not { op: "b" } e || !(e.i is SHR or SHL) || e.a[1]!.op != "c") return false;
+            if (q.nodes().FirstOrDefault(m => m.op == "b" && ReferenceEquals(m.a[0], n)) is not { } o || o.a[1]!.op != "c" || o.T.n != e.T.n) return false;
+            // under a multiplication OptFoldShifts folds only when the constant holds the whole factor 2^k, under a left shift always
+            bool left = o.i == SHL || o.i == MUL && (Int)e.a[1]!.x is var k && k > 0 && k < 32 && (Int)o.a[1]!.x > 1 && (Int)o.a[1]!.x % (1L << (int)k) == 0;
+            if (e.i == SHR ? !left : o.i != SHR || o.T.c == 1) return false;
+            if (q.kind != "def" || !ReferenceEquals(q.e, o) || dfnof(q.dw).Count != 1) return false;
+            var U = useof(q.dw);
+            if (U.Count < 2 || any(U, u => u.Item4.T.n != o.T.n || u.Item1 == i && S.Index(u.Item3) <= j)) return false;
+            foreach (var u in U) {
+                var T = u.Item4.T;
+                u.Item4.set(o.copy());
+                if (T.c != 0) u.Item4.T = T;
+            }
+            S.Del(j);
+            rescaled += 1;
+            return true;
+        }
+        /// <summary>how many pairs of shifts were written again at the readers (`shifted`)</summary>
+        public long rescaled;
         /// <summary>`lea r,[b+i*S+C]` whose only reader is the base of a memory operand: GoptSingleUseCopyProp 1010c770 and AddrModes
         /// 10062620 would have put the address into the operand.  They did not: the value had a second reader then (a test of
         /// the pointer that went later), so it was a variable of its own</summary>

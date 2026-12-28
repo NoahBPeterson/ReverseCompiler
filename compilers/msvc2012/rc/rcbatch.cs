@@ -136,7 +136,10 @@ public static partial class rcbatch {
     public static readonly System.Collections.Generic.SortedDictionary<string, double> spent = new();
     public static T timed<T>(string what, Func<T> f) { long t = System.Diagnostics.Stopwatch.GetTimestamp(); try { return f(); } finally { spent[what] = spent.GetValueOrDefault(what) + System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalSeconds; } }
 
+    /// <summary>another way to compile a file (rcoracle: with a look at the lists), and who is told which decorated name belongs to which text</summary>
+    public static Func<string, Lst<string>, (long, string, Bytes?)>? compiler; public static Action<Dict<Val, string>>? named;
     public static (long, string, Bytes?) compile_file(string text, Lst<string> flags, long n = 1) {
+        if (compiler is { } other) { runs++; return other(text, flags); }
         var (d, env) = rccl.bin_dir(null, null);
         using var T = new rccl.Temp("rcbatch-");
         string t = T.path;
@@ -198,7 +201,7 @@ public static partial class rcbatch {
                 }
                 foreach (var it in todo)
                     if (!nm.Has(it.Item1)) res[it.Item1] = new rccmp.Res { ok = false, err = "function not in the object" };
-                @out.Add((o, nm));
+                named?.Invoke(nm); @out.Add((o, nm));
                 break;
             }
             Dict<long, string> bad = new();

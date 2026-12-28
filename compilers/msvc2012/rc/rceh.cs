@@ -50,23 +50,33 @@ public static partial class rceh {
     // rceh.py:52
     public static Dict<long, (long, string, long, long)> pieces() {
         if (!on(_PAR)) {
+            if (rcpe.EXT is not null) {                       // another program: from its own exception directory
+                var im = rcpe.image();
+                foreach (var (a, p) in owned(im.rf.Where(f => f.Item1 != 0).Select(f => im.@base + f.Item1)).Items) _PAR[a] = p;
+                if (!on(_PAR)) _PAR[0] = (0, "none", 0, 0);
+                return _PAR;
+            }
             if (!File.Exists(PARENTS)) {
-                Dict<long, (long, string, long, long)> @out = new();
-                foreach (var f in index()) {
-                    long va = int64((string)f["address"], 16);
-                    Info? x;
-                    try { x = (string)f["kind"] == "pdata" ? info(va) : null; } catch (Exception e) when (unread(e)) { x = null; }
-                    if (x is null || any(x.tries, t => any(t.Item4, h => h.Item4 == va))) continue;
-                    foreach (var (k, (_, act)) in enumerate(x.states))
-                        if (act != 0) @out.SetDefault(act, (va, "cleanup", k, 0));
-                    foreach (var (k, t) in enumerate(x.tries))
-                        foreach (var (j, h) in enumerate(t.Item4)) @out.SetDefault(h.Item4, (va, "catch", k, j));
-                }
+                var @out = owned(index().Where(f => (string)f["kind"] == "pdata").Select(f => int64((string)f["address"], 16)));
                 Json.dump(new Obj(@out.Items.Select(e => (hex(e.k), Val.Of(new Lst<Val> { hex(e.v.Item1), e.v.Item2, e.v.Item3, e.v.Item4 })))), PARENTS);
             }
             foreach (var (a, p) in Json.obj(PARENTS).Items) _PAR[int64(a, 16)] = (int64((string)p[0], 16), (string)p[1], (long)p[2], (long)p[3]);
         }
         return _PAR;
+    }
+    /// <summary>the pieces that the exception tables of these functions call</summary>
+    static Dict<long, (long, string, long, long)> owned(IEnumerable<long> F) {
+        Dict<long, (long, string, long, long)> @out = new();
+        foreach (long va in F) {
+            Info? x;
+            try { x = info(va); } catch (Exception e) when (unread(e)) { x = null; }
+            if (x is null || any(x.tries, t => any(t.Item4, h => h.Item4 == va))) continue;
+            foreach (var (k, (_, act)) in enumerate(x.states))
+                if (act != 0) @out.SetDefault(act, (va, "cleanup", k, 0));
+            foreach (var (k, t) in enumerate(x.tries))
+                foreach (var (j, h) in enumerate(t.Item4)) @out.SetDefault(h.Item4, (va, "catch", k, j));
+        }
+        return @out;
     }
     static IEnumerable<Obj> index() => Json.obj(path(rcpath.ROOT, "local", "f4check", "function_index.json")).List("functions").Select(f => f.As<Obj>()!);
     /// <summary>the tables lead out of the image or are none</summary>
