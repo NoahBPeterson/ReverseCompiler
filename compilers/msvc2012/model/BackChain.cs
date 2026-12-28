@@ -88,6 +88,25 @@ public static class BackChain {
         if (marks.Count > 1) {
             var exitMark = m.list().LastOrDefault(t => t.kind == 0x16 && t.op == 0x597);
             if (exitMark is { no: false }) {
+                // Mirror of LgoTrackZero on `return nullptr` (`test rax, rax; je @L3; ...; <epilog>; L3: <epilog>`):
+                // if L3 is right before exitMark and every jump to L3 is `test rax, rax; je @L3`, restore `mov rax, 0`
+                // after L3 and place tailLabel after `mov rax, 0` so earlier epilogues jump to tailLabel while L3 keeps
+                // `mov rax, 0` until LateGlobalOptimize deletes it again and FinalFlowOpts re-duplicates the epilogue.
+                if (tailLabel is null && exitMark.prev.kind == 0x1a) {
+                    var l3 = exitMark.prev;
+                    var jmpsToL3 = m.list().Where(t => t.instr && t.kind == 0x11 && t.label() == l3).ToList();
+                    if (jmpsToL3.Count > 0 && jmpsToL3.All(j =>
+                            (j.cc & 0x1f) == 1 &&
+                            j.prev is { no: false, op: 0x2a4 } tst &&
+                            !tst.src.no && tst.src.kind == 1 && !tst.src.phys.no && tst.src.phys.@base.id == 1 &&
+                            !tst.src.next.no && tst.src.next.kind == 1 && tst.src.next.phys == tst.src.phys)) {
+                        var tst0 = jmpsToL3[0].prev;
+                        var z = m.ins(0x13b, tst0.src.type, Phys.leaf(m, tst0.src.phys, tst0.src.type), exitMark, m.num(tst0.src.type, 0));
+                        z.line = exitMark.line;
+                        tailLabel = m.label(new Bl(m, 0));
+                        tailLabel.before(exitMark);
+                    }
+                }
                 if (tailLabel is null) {
                     if (exitMark.prev.kind == 0x1a) tailLabel = exitMark.prev;
                     else { tailLabel = m.label(new Bl(m, 0)); tailLabel.before(exitMark); }

@@ -36,10 +36,10 @@ Pass-by-pass inverses and chained backward pipelines verified against the forwar
 | `dop2_PreEncode` (`PreEncodeBack`) | 393 | 417 | 94.2% | `MscClean` + `Schedule` + `LoFinalRunAtEnd` |
 | Tail chain behind frame (`TailBehindFrameBack`, steps 4–7) | 357 | 417 | 85.6% | — |
 | `dop2_CodegenUpdate` (`FrameBack`) | 417 | 417 | 100.0% | 0 diffs |
-| Chained frame → bytes (`FrameToBytesBack`, steps 3–8) | 265 | 417 | 63.5% | `t42c` 141/147 (95.9%), 0 failed |
-| Chained regalloc → bytes (`RegToBytesBack`, steps 2–8) | 255 | 417 | 61.2% | `t42c` 137/147 (93.2%) |
-| Chained post-lower → bytes (`PostLowerToBytesBack`, steps 1–8) | 255 | 417 | 61.2% | `t42c` 137/147 (93.2%), 0 loss from `RegToBytesBack` |
-| Full 9-pass backend chain (`CodegenToBytesBack`, steps 0–8) | 213 | 417 | 51.1% | `t42c` 126/147 (85.7%) |
+| Chained frame → bytes (`FrameToBytesBack`, steps 3–8) | 268 | 417 | 64.3% | `t42c` 142/147 (96.6%), 0 failed |
+| Chained regalloc → bytes (`RegToBytesBack`, steps 2–8) | 258 | 417 | 61.9% | `t42c` 138/147 (93.9%) |
+| Chained post-lower → bytes (`PostLowerToBytesBack`, steps 1–8) | 258 | 417 | 61.9% | `t42c` 138/147 (93.9%), 0 loss from `RegToBytesBack` |
+| Full 9-pass backend chain (`CodegenToBytesBack`, steps 0–8) | 216 | 417 | 51.8% | `t42c` 127/147 (86.4%) |
 | `dop2_GlobalRegAlloc` (`RegistersBack`) | 404 | 417 | 96.9% | `t42c` 147/147, `t42d` 137/137 |
 | `Peeps` (`PeepsBack`) | 417 | 417 | 100.0% | 0 diffs |
 | `dop2_PostLowerPreRegAllocGlobalOpts` (`PostLowerBack`) | 416 | 417 | 99.8% | 1 acyclic `0x577` diff |
@@ -88,6 +88,6 @@ By powers-of-two byte band (`g41a–e`, with search; `rc rcbench table --pow2`; 
 
 ## Next steps
 
-1. **Backward path (`docs/BACKWARD.md`):** Continue closing gaps from least-implemented to most-implemented: `CodegenToBytesBack` (51.1%), `GlobalOptimizeBack` (61.2%), `RegToBytesBack`/`PostLowerToBytesBack` (61.2%), `FrameToBytesBack` (63.5%), and `TailBehindFrameBack` (85.6%), then drive the full chain directly from raw bytes (`DecodeBack` → `FullBackToC`).
+1. **Backward path (`docs/BACKWARD.md`):** Continue closing gaps from least-implemented to most-implemented: `CodegenToBytesBack` (51.8%), `GlobalOptimizeBack` (61.2%), `RegToBytesBack`/`PostLowerToBytesBack` (61.9%), `FrameToBytesBack` (64.3%), and `TailBehindFrameBack` (85.6%), then drive the full chain directly from raw bytes (`DecodeBack` → `FullBackToC`).
 2. **Additional compiler versions:** Add new compiler baselines alongside `compilers/msvc2012/` under `compilers/<version>/`.
 3. **Unreached forward branches:** Model any refused branch in `compilers/msvc2012/model/` when a real function hits it (never silently skip).
