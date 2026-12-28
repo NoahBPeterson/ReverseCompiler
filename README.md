@@ -70,7 +70,7 @@ Pass-by-pass backward steps verified directly against the forward model on `t42c
 | Chained frame → bytes (`FrameToBytesBack`, steps 3–8, byte-exact) | 253 | 417 | 60.7 % |
 | Chained regalloc → bytes (`RegToBytesBack`, steps 2–8, byte-exact) | 244 | 417 | 58.5 % |
 | Chained post-lower → bytes (`PostLowerToBytesBack`, steps 1–8, byte-exact) | 244 | 417 | 58.5 % |
-| Full 9-pass backend chain (`CodegenToBytesBack`, steps 0–8, byte-exact) | 198 | 417 | 47.5 % |
+| Full 9-pass backend chain (`CodegenToBytesBack`, steps 0–8, byte-exact) | 202 | 417 | 48.4 % |
 | `dop2_GlobalRegAlloc` (`RegistersBack`) | 404 | 417 | 96.9 % |
 | `Peeps` (`PeepsBack`) | 417 | 417 | 100.0 % |
 | `dop2_PostLowerPreRegAllocGlobalOpts` (`PostLowerBack`) | 416 | 417 | 99.8 % |

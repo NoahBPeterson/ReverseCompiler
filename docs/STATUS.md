@@ -39,7 +39,7 @@ Pass-by-pass inverses and chained backward pipelines verified against the forwar
 | Chained frame → bytes (`FrameToBytesBack`, steps 3–8) | 253 | 417 | 60.7% | `t42c` 138/147 (93.9%), 1 failed |
 | Chained regalloc → bytes (`RegToBytesBack`, steps 2–8) | 244 | 417 | 58.5% | `t42c` 135/147 (91.8%) |
 | Chained post-lower → bytes (`PostLowerToBytesBack`, steps 1–8) | 244 | 417 | 58.5% | `t42c` 135/147 (91.8%), 0 loss from `RegToBytesBack` |
-| Full 9-pass backend chain (`CodegenToBytesBack`, steps 0–8) | 198 | 417 | 47.5% | `t42c` 121/147 (82.3%) |
+| Full 9-pass backend chain (`CodegenToBytesBack`, steps 0–8) | 202 | 417 | 48.4% | `t42c` 124/147 (84.4%) |
 | `dop2_GlobalRegAlloc` (`RegistersBack`) | 404 | 417 | 96.9% | `t42c` 147/147, `t42d` 137/137 |
 | `Peeps` (`PeepsBack`) | 417 | 417 | 100.0% | 0 diffs |
 | `dop2_PostLowerPreRegAllocGlobalOpts` (`PostLowerBack`) | 416 | 417 | 99.8% | 1 acyclic `0x577` diff |
@@ -88,6 +88,6 @@ By powers-of-two byte band (`g41a–e`, with search; `rc rcbench table --pow2`; 
 
 ## Next steps
 
-1. **Backward path (`docs/BACKWARD.md`):** Continue closing gaps from least-implemented to most-implemented: `CodegenToBytesBack` (47.5%), `GlobalOptimizeBack` (55.4%), `RegToBytesBack`/`PostLowerToBytesBack` (58.5%), `FrameToBytesBack` (60.7%), and `TailBehindFrameBack` (85.6%), then drive the full chain directly from raw bytes (`DecodeBack` → `FullBackToC`).
+1. **Backward path (`docs/BACKWARD.md`):** Continue closing gaps from least-implemented to most-implemented: `CodegenToBytesBack` (48.4%), `GlobalOptimizeBack` (55.4%), `RegToBytesBack`/`PostLowerToBytesBack` (58.5%), `FrameToBytesBack` (60.7%), and `TailBehindFrameBack` (85.6%), then drive the full chain directly from raw bytes (`DecodeBack` → `FullBackToC`).
 2. **Additional compiler versions:** Add new compiler baselines alongside `compilers/msvc2012/` under `compilers/<version>/`.
 3. **Unreached forward branches:** Model any refused branch in `compilers/msvc2012/model/` when a real function hits it (never silently skip).

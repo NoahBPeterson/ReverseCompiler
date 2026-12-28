@@ -253,9 +253,10 @@ public static class BackChain {
             else if (t.op == 0x519 && !t.dst.no) t.op = L.move(t.dst);
         }
         PeepsBack.back(m);
-        // Before CodegenBack, re-bind any undefined cls==3 temp holding a formal parameter register (rcx/rdx/r8/r9 or xmm0..3)
-        // back to its cls==5 formal parameter symbol p_i, so LoProcessFormalParams + Globregs promote p_i cleanly instead of
-        // leaving p_i unused in memory (where StackPack would overlay a local onto p_i's home slot).
+        CodegenBack.back(m);
+        // After CodegenBack, re-bind any undefined cls==3/4 temp holding a formal parameter register (rcx/rdx/r8/r9 or xmm0..3)
+        // back to its cls==5 formal parameter symbol p_i on IR/LEA instructions (which Lower will re-lower),
+        // so LoProcessFormalParams + Globregs promote p_i cleanly instead of leaving p_i unused in memory.
         {
             var defined = new HashSet<long>();
             var usedSyms = new HashSet<long>();
@@ -274,14 +275,19 @@ public static class BackChain {
             }
             if (regToParam.Count > 0) {
                 var replaced = new HashSet<long>();
-                foreach (var x in m.list()) if (x.instr && (x.dst.no || x.dst.kind == 1) && !x.srcs().Any(s => s.kind is 2 or 6)) {
+                foreach (var x in m.list()) if (x.instr && (x.op >= 0x4f5 || x.op == 0x114)) {
+                    bool hasTopMem = !x.dst.no && x.dst.kind is 2 or 6 || x.srcs().Any(s => (s.fl & 0x80) == 0 && s.kind is 2 or 6);
                     foreach (var o in x.srcs().ToList()) {
-                        if ((o.fl & 0x80) == 0 && o.kind == 1 && o.sym.cls == 3 && o.sym == o.sym.@base && !defined.Contains(o.sym.p) && !o.phys.no &&
+                        bool attached = (o.fl & 0x80) != 0;
+                        if (!attached && hasTopMem) continue;
+                        if (o.kind == 1 && o.sym.cls is 3 or 4 && o.sym == o.sym.@base && !defined.Contains(o.sym.p) && !o.phys.no &&
                             regToParam.TryGetValue(o.phys.@base.id, out var ps) && o.size == ps.size && o.cls == (ps.type >> 12 & 0x1f)) {
-                            var np = m.make(2, 0x4fc, o.type);
-                            np.sym = ps;
-                            x.replace(o, np);
-                            replaced.Add(o.sym.p);
+                            if (o.sym.cls == 3) replaced.Add(o.sym.p);
+                            o.kind = 2;
+                            o.op = 0x4fc;
+                            o.sym = ps;
+                            o.phys = m.sy(0);
+                            if (!attached) hasTopMem = true;
                         }
                     }
                 }
@@ -290,7 +296,6 @@ public static class BackChain {
                 foreach (var sp in replaced) if (!stillUsed.Contains(sp)) m.free(m.sy(sp));
             }
         }
-        CodegenBack.back(m);
         // Undo MdmAdjustRegParams (Frame.cs:81) calling m.exposed(v) on register parameters:
         // if no operand in the function takes &p (kind 3) or an LEA referencing p (kind 5), clear b9 & 2 so Globregs does not treat p as address-taken.
         var addrTaken = new HashSet<long>();
