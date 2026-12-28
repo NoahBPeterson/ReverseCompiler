@@ -67,19 +67,19 @@ Pass-by-pass backward steps verified directly against the forward model on `t42c
 | `dop2_PreEncode` (`PreEncodeBack`, `MscClean` + `Schedule` + `LoFinalRunAtEnd`) | 393 | 417 | 94.2 % |
 | Tail chain behind frame (`TailBehindFrameBack`, steps 4–7) | 357 | 417 | 85.6 % |
 | `dop2_CodegenUpdate` (`FrameBack`, stack frame / prologue / epilogue) | 417 | 417 | 100.0 % |
-| Chained frame → bytes (`FrameToBytesBack`, steps 3–8, byte-exact) | 271 | 417 | 65.0 % |
-| Chained regalloc → bytes (`RegToBytesBack`, steps 2–8, byte-exact) | 261 | 417 | 62.6 % |
-| Chained post-lower → bytes (`PostLowerToBytesBack`, steps 1–8, byte-exact) | 261 | 417 | 62.6 % |
-| Full 9-pass backend chain (`CodegenToBytesBack`, steps 0–8, byte-exact) | 216 | 417 | 51.8 % |
+| Chained frame → bytes (`FrameToBytesBack`, steps 3–8, pass-inverse in memory) | 271 | 417 | 65.0 % |
+| Chained regalloc → bytes (`RegToBytesBack`, steps 2–8, pass-inverse in memory) | 261 | 417 | 62.6 % |
+| Chained post-lower → bytes (`PostLowerToBytesBack`, steps 1–8, pass-inverse in memory) | 261 | 417 | 62.6 % |
+| Full 9-pass backend chain (`CodegenToBytesBack`, steps 0–8, pass-inverse in memory) | 216 | 417 | 51.8 % |
 | `dop2_GlobalRegAlloc` (`RegistersBack`) | 404 | 417 | 96.9 % |
 | `Peeps` (`PeepsBack`) | 417 | 417 | 100.0 % |
 | `dop2_PostLowerPreRegAllocGlobalOpts` (`PostLowerBack`) | 416 | 417 | 99.8 % |
 | `dop2_Codegen` (`CodegenBack`, lowering) | 417 | 417 | 100.0 % |
 | `ChainToLower` (`ChainToLowerBack`, pre-lower opts) | 386 | 417 | 92.6 % |
 | `GlobalOptimize` (`GlobalOptimizeBack`) | 255 | 417 | 61.2 % |
-| Recovered IR → C++ (`BackToC` + `rcil2c`) | 408 | 417 | 97.8 % |
-| End-to-end post-Encode → C++ (`FullBackToC`, all 11 backward passes + `rcil2c`) | 403 | 417 | 96.6 % |
-| End-to-end raw x86-64 bytes → C++ (`BytesToCBack`, `DecodeBack` + full backward chain + `rcil2c`) | 396 | 417 | 95.0 % |
+| Recovered IR → C++ compiled byte-exact (`BackToC` + `cl`, control from true first list 351/423) | 227 | 423 | 53.7 % |
+| Post-Encode → C++ compiled byte-exact (`FullBackToC` + `cl`; 403/417 print text) | 6 | 423 | 1.4 % |
+| Raw x86-64 bytes → C++ compiled byte-exact (`BytesToCBack` + `cl`; 396/417 print text) | 0 | 423 | 0.0 % |
 
 ### Reverse reader by byte band (Fallout 4, `g41a–e`, with search)
 

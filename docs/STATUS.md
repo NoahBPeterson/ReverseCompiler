@@ -36,19 +36,19 @@ Pass-by-pass inverses and chained backward pipelines verified against the forwar
 | `dop2_PreEncode` (`PreEncodeBack`) | 393 | 417 | 94.2% | `MscClean` + `Schedule` + `LoFinalRunAtEnd` |
 | Tail chain behind frame (`TailBehindFrameBack`, steps 4–7) | 357 | 417 | 85.6% | — |
 | `dop2_CodegenUpdate` (`FrameBack`) | 417 | 417 | 100.0% | 0 diffs |
-| Chained frame → bytes (`FrameToBytesBack`, steps 3–8) | 271 | 417 | 65.0% | `t42c` 143/147 (97.3%), 0 failed |
-| Chained regalloc → bytes (`RegToBytesBack`, steps 2–8) | 261 | 417 | 62.6% | `t42c` 139/147 (94.6%) |
-| Chained post-lower → bytes (`PostLowerToBytesBack`, steps 1–8) | 261 | 417 | 62.6% | `t42c` 139/147 (94.6%), 0 loss from `RegToBytesBack` |
-| Full 9-pass backend chain (`CodegenToBytesBack`, steps 0–8) | 216 | 417 | 51.8% | `t42c` 127/147 (86.4%) |
+| Chained frame → bytes (`FrameToBytesBack`, steps 3–8) | 271 | 417 | 65.0% | Pass-inverse in memory (`t42c` 143/147, 0 failed) |
+| Chained regalloc → bytes (`RegToBytesBack`, steps 2–8) | 261 | 417 | 62.6% | Pass-inverse in memory (`t42c` 139/147) |
+| Chained post-lower → bytes (`PostLowerToBytesBack`, steps 1–8) | 261 | 417 | 62.6% | Pass-inverse in memory (`t42c` 139/147, 0 loss from `RegToBytesBack`) |
+| Full 9-pass backend chain (`CodegenToBytesBack`, steps 0–8) | 216 | 417 | 51.8% | Pass-inverse in memory (`t42c` 127/147) |
 | `dop2_GlobalRegAlloc` (`RegistersBack`) | 404 | 417 | 96.9% | `t42c` 147/147, `t42d` 137/137 |
 | `Peeps` (`PeepsBack`) | 417 | 417 | 100.0% | 0 diffs |
 | `dop2_PostLowerPreRegAllocGlobalOpts` (`PostLowerBack`) | 416 | 417 | 99.8% | 1 acyclic `0x577` diff |
 | `dop2_Codegen` (`CodegenBack`) | 417 | 417 | 100.0% | 0 diffs |
 | `ChainToLower` (`ChainToLowerBack`) | 386 | 417 | 92.6% | 0 failed |
 | `GlobalOptimize` (`GlobalOptimizeBack`) | 255 | 417 | 61.2% | `t42c` 142/147 (96.6%), 0 failed |
-| Recovered IR → C++ (`BackToC` + `rcil2c`) | 408 | 417 | 97.8% | `deep=1`, 0 failed |
-| End-to-end post-Encode → C++ (`FullBackToC`) | 403 | 417 | 96.6% | `deep=1`, `t42c` 146/147 (99.3%), 0 failed |
-| End-to-end raw x86-64 bytes → C++ (`BytesToCBack`) | 396 | 417 | 95.0% | `deep=1`, `t42c` 147/147 (100.0%), 0 failed; no source IR kept |
+| Recovered IR → C++ compiled byte-exact (`BackToC` + `cl`) | 227 | 423 | 53.7% | Control from true first list: 351/423 (408/417 print text) |
+| Post-Encode → C++ compiled byte-exact (`FullBackToC` + `cl`) | 6 | 423 | 1.4% | 403/417 print text without exception |
+| Raw x86-64 bytes → C++ compiled byte-exact (`BytesToCBack` + `cl`) | 0 | 423 | 0.0% | 396/417 print text without exception |
 
 ## Reverse reader
 
@@ -89,6 +89,6 @@ By powers-of-two byte band (`g41a–e`, with search; `rc rcbench table --pow2`; 
 
 ## Next steps
 
-1. **Backward path (`docs/BACKWARD.md`):** Continue closing gaps from least-implemented to most-implemented: `CodegenToBytesBack` (51.8%), `GlobalOptimizeBack` (61.2%), `RegToBytesBack`/`PostLowerToBytesBack` (62.6%), `FrameToBytesBack` (65.0%), `TailBehindFrameBack` (85.6%), and `BytesToCBack` (95.0%, raw x86-64 bytes → C++).
+1. **Backward path (`docs/BACKWARD.md`):** Measure every C++-emitting step by compiling with real `cl` and comparing bytes (`rc backproof`), and close gaps from least-implemented to most-implemented: `BytesToCBack` (0/423 compiled byte-exact), `FullBackToC` (6/423), `BackToC` (227/423), `CodegenToBytesBack` (51.8% pass-inverse), `GlobalOptimizeBack` (61.2%), `RegToBytesBack`/`PostLowerToBytesBack` (62.6%), `FrameToBytesBack` (65.0%), and `TailBehindFrameBack` (85.6%).
 2. **Additional compiler versions:** Add new compiler baselines alongside `compilers/msvc2012/` under `compilers/<version>/`.
 3. **Unreached forward branches:** Model any refused branch in `compilers/msvc2012/model/` when a real function hits it (never silently skip).
