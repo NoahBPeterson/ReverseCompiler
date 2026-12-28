@@ -63,8 +63,29 @@ public static class BackChain {
                 t = nx;
             }
         }
+        // Pull any RestoreCallees bare `[rsp/rbp+off] -> calleeReg` restore scheduled before the exit 0x597
+        // marker in the same block back after 0x597 (before tailLabel / MdmEarlyExits inserts a label in front of 0x597)
+        // so FrameBack strips it instead of emitting a duplicate restore.
+        static bool isPhys(Tu o) => !o.no && o.kind == 1 && !o.phys.no && o.sym == o.phys;
+        if (hasTailRet) {
+            var exitMk0 = m.list().LastOrDefault(t => t.kind == 0x16 && t.op == 0x597);
+            if (exitMk0 is { no: false }) {
+                var preRestores = new List<Tu>();
+                for (var t = exitMk0.prev; !t.no && t.kind is not (0x1a or 0x17); t = t.prev) {
+                    if (!t.instr) continue;
+                    if (t.kind is 0xe or 0xf or 0x11 or 0x13) break;
+                    if ((t.op == m.vex(0x7e) || t.op == m.vex(0x141) || t.op == 0x13b) &&
+                        isPhys(t.dst) && Saved.kept(m, Saved.full(t.dst.phys).id) &&
+                        !t.src.no && t.src.kind == 6 && isPhys(t.src.@base) && t.src.@base.phys.id is 5 or 6 &&
+                        t.src.index.no && t.src.msym.no) {
+                        preRestores.Add(t);
+                    }
+                }
+                foreach (var r in preRestores) { r.cut(); r.after(exitMk0); }
+            }
+        }
         // If there are duplicated epilogues earlier in the function, turn them into jumps to the exit epilogue
-        if (marks.Count > 0) {
+        if (marks.Count > 1) {
             var exitMark = m.list().LastOrDefault(t => t.kind == 0x16 && t.op == 0x597);
             if (exitMark is { no: false }) {
                 if (tailLabel is null) {
@@ -134,7 +155,6 @@ public static class BackChain {
         // Hoist any body instructions scheduled between the exit 0x597 marker and 0x82 (ret) back before 0x597,
         // so FrameBack only strips true epilogue instructions (callee-save restores, stack release, pop, cookie, ret).
         bool cookie = (m.u8(m.T(0x850) + 0x396) & 1) != 0 && m.u32(m.func + 0x68) != 0;
-        static bool isPhys(Tu o) => !o.no && o.kind == 1 && !o.phys.no && o.sym == o.phys;
         bool isEpilogInstr(Tu t) {
             if (t.op is 0x82 or 0x80 or 0x1d4) return true;
             if (t.op is 3 or 0x114 or 0x13b && isPhys(t.dst) && t.dst.phys.id == 5) return true;

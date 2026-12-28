@@ -67,10 +67,10 @@ Pass-by-pass backward steps verified directly against the forward model on `t42c
 | `dop2_PreEncode` (`PreEncodeBack`, `MscClean` + `Schedule` + `LoFinalRunAtEnd`) | 393 | 417 | 94.2 % |
 | Tail chain behind frame (`TailBehindFrameBack`, steps 4–7) | 357 | 417 | 85.6 % |
 | `dop2_CodegenUpdate` (`FrameBack`, stack frame / prologue / epilogue) | 417 | 417 | 100.0 % |
-| Chained frame → bytes (`FrameToBytesBack`, steps 3–8, byte-exact) | 253 | 417 | 60.7 % |
-| Chained regalloc → bytes (`RegToBytesBack`, steps 2–8, byte-exact) | 244 | 417 | 58.5 % |
-| Chained post-lower → bytes (`PostLowerToBytesBack`, steps 1–8, byte-exact) | 244 | 417 | 58.5 % |
-| Full 9-pass backend chain (`CodegenToBytesBack`, steps 0–8, byte-exact) | 202 | 417 | 48.4 % |
+| Chained frame → bytes (`FrameToBytesBack`, steps 3–8, byte-exact) | 265 | 417 | 63.5 % |
+| Chained regalloc → bytes (`RegToBytesBack`, steps 2–8, byte-exact) | 255 | 417 | 61.2 % |
+| Chained post-lower → bytes (`PostLowerToBytesBack`, steps 1–8, byte-exact) | 255 | 417 | 61.2 % |
+| Full 9-pass backend chain (`CodegenToBytesBack`, steps 0–8, byte-exact) | 213 | 417 | 51.1 % |
 | `dop2_GlobalRegAlloc` (`RegistersBack`) | 404 | 417 | 96.9 % |
 | `Peeps` (`PeepsBack`) | 417 | 417 | 100.0 % |
 | `dop2_PostLowerPreRegAllocGlobalOpts` (`PostLowerBack`) | 416 | 417 | 99.8 % |

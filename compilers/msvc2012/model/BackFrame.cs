@@ -85,11 +85,14 @@ public static class FrameBack {
         var all = m.list().ToList();
         var mark = all.First(t => t.kind == 0x16 && t.op == 0x595);
         var exit = all.Last(t => t.kind == 0x18);
-        // MdmGenEpilog 100af9f0 appends its return in the final block immediately before exit.
-        if (exit.prev.op != 0x82) throw new InvalidOperationException("MdmGenEpilog 100af9f0: return");
-        var end = m.blocks().Last().first;
+        // MdmGenEpilog 100af9f0 appends its return in the final block immediately before exit (possibly followed by a noreturn label).
+        var ret = exit.prev;
+        while (!ret.no && ret.kind is 0x19 or 0x1a) ret = ret.prev;
+        if (ret.op != 0x82) throw new InvalidOperationException("MdmGenEpilog 100af9f0: return");
+        var end = ret.prev;
+        while (!end.no && end.kind != 0x19) end = end.prev;
         bool cookie = (m.u8(m.T(0x850) + 0x396) & 1) != 0 && m.u32(f + 0x68) != 0;
-        for (var t = exit.prev; t != end && t.instr;) {
+        for (var t = ret; !t.no && t != end && t.instr;) {
             if (!saved(t) && t.op is not (0x82 or 0x80 or 3 or 0x114 or 0x13b) &&
                 !(cookie && t.op is 0x18 or 0x2b5))
                 throw new NotImplementedException($"MdmGenEpilog 100af9f0: opcode {t.op:x}");
