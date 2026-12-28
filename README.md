@@ -76,7 +76,7 @@ Pass-by-pass backward steps verified directly against the forward model on `t42c
 | `dop2_PostLowerPreRegAllocGlobalOpts` (`PostLowerBack`) | 416 | 417 | 99.8 % |
 | `dop2_Codegen` (`CodegenBack`, lowering) | 417 | 417 | 100.0 % |
 | `ChainToLower` (`ChainToLowerBack`, pre-lower opts) | 386 | 417 | 92.6 % |
-| `GlobalOptimize` (`GlobalOptimizeBack`) | 231 | 417 | 55.4 % |
+| `GlobalOptimize` (`GlobalOptimizeBack`) | 255 | 417 | 61.2 % |
 | Recovered IR → C++ (`BackToC` + `rcil2c`) | 408 | 417 | 97.8 % |
 | End-to-end post-Encode → C++ (`FullBackToC`, all 11 backward passes + `rcil2c`) | 417 | 417 | 100.0 % |
 

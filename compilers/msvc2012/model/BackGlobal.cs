@@ -129,12 +129,19 @@ public static class GlobalOptimizeBack {
         int idx = 0;
         foreach (var x in m.list()) pos[x.p] = idx++;
 
-        // For each single-def pure instruction writing a multi-temp (kind == 2, cls == 3, sym.def.no),
-        // inline a fresh single-use temp copy (including any single-use sub-expression tree) before each use.
+        // Map each tuple to its basic block for CFG-aware cross-block safety checks
+        var blockOf = new Dictionary<long, Bl>();
+        foreach (var bl in m.blocks()) {
+            for (var t = bl.first.next; !t.no && t != bl.end; t = t.next) blockOf[t.p] = bl;
+        }
+
+        // For each single-def pure instruction or non-volatile load writing a multi-temp (kind == 2, cls == 3, sym.def.no),
+        // inline a fresh single-use temp copy (or cloned load, including any single-use sub-expression tree) before each use.
         var removed = new HashSet<long>();
         for (var x = m.first.next; !x.no && x != m.last;) {
             var next = x.next;
-            if (removed.Contains(x.p) || !x.instr || !pureOp(x.op) || x.effect(false)) { x = next; continue; }
+            bool isLoadCopy = x.op == 0x510 && !x.src.no && x.src.kind == 6 && !x.src.isvolatile && x.srcs().Count(s => (s.fl & 0x80) == 0) == 1;
+            if (removed.Contains(x.p) || !x.instr || !(pureOp(x.op) || isLoadCopy) || x.effect(false)) { x = next; continue; }
             var d = x.dst;
             if (d.no || !d.next.no || d.kind != 2 || d.sym.cls != 3 || !d.sym.def.no || d.sym != d.sym.@base) { x = next; continue; }
             long bp = d.sym.p;
@@ -178,16 +185,49 @@ public static class GlobalOptimizeBack {
             );
             if (needSameBlock) {
                 var useInstrs = ul.Select(u => u.instr.p).ToHashSet();
-                int found = 0; bool ok = true;
-                for (var y = x.next; !y.no && found < ul.Count; y = y.next) {
-                    if (y.kind is 0x19 or 0x1a) { ok = false; break; }
-                    if (useInstrs.Contains(y.p)) found += ul.Count(u => u.instr.p == y.p);
-                    if (found < ul.Count && y.instr) {
-                        if (hasLoad && (y.kind == 0xe || y.effect(false) || !y.dst.no && y.dst.kind == 6)) { ok = false; break; }
-                        if (y.dsts().Any(wd => leafVars.Any(s => wd.meets(s)))) { ok = false; break; }
+                var reachedUses = new HashSet<long>();
+                bool clobbers(Tu y) {
+                    if (!y.instr || removed.Contains(y.p)) return false;
+                    if (hasLoad && (y.kind == 0xe || y.kind is not (0xf or 0x11 or 0x13) && y.effect(false) || !y.dst.no && y.dst.kind == 6)) return true;
+                    if (y.dsts().Any(wd => leafVars.Any(s => wd.meets(s)))) return true;
+                    return false;
+                }
+                bool ok = blockOf.TryGetValue(x.p, out var xBl);
+                if (ok) {
+                    bool dirty = false;
+                    for (var y = x.next; !y.no && y != xBl!.end; y = y.next) {
+                        if (useInstrs.Contains(y.p)) {
+                            if (dirty) { ok = false; break; }
+                            reachedUses.Add(y.p);
+                        }
+                        if (clobbers(y)) dirty = true;
+                    }
+                    if (ok) {
+                        var seen = new HashSet<(long, bool)>();
+                        var q = new Queue<(Bl bl, bool dirty)>();
+                        foreach (var arc in xBl!.to()) {
+                            var nb = arc.to;
+                            if (!nb.no && seen.Add((nb.p, dirty))) q.Enqueue((nb, dirty));
+                        }
+                        while (q.Count > 0 && ok) {
+                            var (bl, d0) = q.Dequeue();
+                            bool d1 = d0;
+                            for (var y = bl.first.next; !y.no && y != bl.end; y = y.next) {
+                                if (useInstrs.Contains(y.p)) {
+                                    if (d1) { ok = false; break; }
+                                    reachedUses.Add(y.p);
+                                }
+                                if (clobbers(y)) d1 = true;
+                            }
+                            if (!ok) break;
+                            foreach (var arc in bl.to()) {
+                                var nb = arc.to;
+                                if (!nb.no && seen.Add((nb.p, d1))) q.Enqueue((nb, d1));
+                            }
+                        }
                     }
                 }
-                if (!ok || found != ul.Count) { x = next; continue; }
+                if (!ok || reachedUses.Count != useInstrs.Count) { x = next; continue; }
             }
 
             // Clone tree + x into fresh single-use temps before each use
@@ -227,11 +267,23 @@ public static class GlobalOptimizeBack {
             foreach (var (uy, uo) in ul) {
                 var map = new Dictionary<long, Tu>();
                 foreach (var sub in tree) map[sub.dst.sym.p] = cloneOne(sub, uy, map);
-                var rootT = cloneOne(x, uy, map);
-                var r = m.copy(rootT);
-                if (uo.type != x.type) m.retype(r, 0, uo.type);
-                r.fl = uo.fl;
-                replaceUse(uy, uo, r);
+                if (isLoadCopy && (uo.fl & 0x80) == 0) {
+                    var ea = m.copy(x.src);
+                    if (!ea.@base.no && ea.@base.kind == 1 && map.TryGetValue(ea.@base.sym.p, out var rb)) {
+                        var nb = m.copy(rb); nb.fl |= 0x80; ea.@base = nb;
+                    }
+                    if (!ea.index.no && ea.index.kind == 1 && map.TryGetValue(ea.index.sym.p, out var ri)) {
+                        var ni = m.copy(ri); ni.fl |= 0x80; ea.index = ni;
+                    }
+                    if (uo.type != ea.type) m.retype(ea, 0, uo.type);
+                    replaceUse(uy, uo, ea);
+                } else {
+                    var rootT = cloneOne(x, uy, map);
+                    var r = m.copy(rootT);
+                    if (uo.type != x.type) m.retype(r, 0, uo.type);
+                    r.fl = uo.fl;
+                    replaceUse(uy, uo, r);
+                }
             }
             var oldSym = d.sym;
             removed.Add(x.p);
