@@ -4,6 +4,8 @@ public static partial class rclow {
     /// any: a 16-byte access without a known alignment (class Any of Python: movups); it does not count in a comparison</summary>
     public readonly struct Ty(long c, long n) : IEquatable<Ty>, IComparable<Ty>, IRepr {
         public readonly long c = c, n = n; public bool any { get; init; }
+        /// <summary>a struct (class 6) whose place is known to be aligned to 16</summary>
+        public bool al { get; init; }
         public static implicit operator Ty((long, long) t) => new(t.Item1, t.Item2);
         public static implicit operator (long, long)(Ty t) => (t.c, t.n);
         public void Deconstruct(out long c, out long n) => (c, n) = (this.c, this.n);

@@ -26,7 +26,7 @@ public static partial class rcil2c {
         "typedef float f4; typedef double f8; struct P_; typedef P_* P; typedef P_* __restrict PR; typedef char* PC; typedef char* __restrict PCR; typedef void (*PF)();";
     public const string Z = "template<int N> struct Z { char p[N]; char f; }; template<> struct Z<0> { char f; };";
     /// <summary>helpers a text can need, in the order they are printed</summary>
-    public static readonly Dict<string, string> HELP = new([("TG", "struct TG0 {}; struct TG1 { char b; TG1(bool x) : b(x) {} TG1(char x) : b(x) {} };"),
+    public static readonly Dict<string, string> HELP = new([("TG", "struct TG0 {}; struct TG1 { char b; TG1(bool x) : b(x) {} TG1(char x) : b(x) {} }; struct TG4 { s4 p; }; struct TG8 { s8 p; };"),
         ("Z", Z),
         ("np4", "static __forceinline f4 np4(f4 x) { return x; }"),
         ("np8", "static __forceinline f8 np8(f8 x) { return x; }"),
@@ -37,6 +37,7 @@ public static partial class rcil2c {
         ("wr", "template<class T, unsigned __int64 N, class S> static __forceinline T wr(S k) { T i = k % N; __assume(i < N); return i; }"),
         ("at", "template<class T> static __forceinline void at(T &) {}"),
         ("kk", "template<class T, __int64 N> static __forceinline T kk() { return (T)N; }"),
+        ("s1r", "static __forceinline f4 s1r(f4 x) { __m128 t = _mm_set1_ps(x); return *(f4*)&t; }"),
         ("cv", "template<class T, class S> static __forceinline T cv(S x) { return x; }"),
         ("rr", "template<class T> static __forceinline const T& rr(const T& x) { return x; }"),
         ("sat", "template<int N> struct NA { char c[N]; static __forceinline void* operator new[](unsigned __int64 n) { return (void*)n; } };\n" +
@@ -44,6 +45,8 @@ public static partial class rcil2c {
         ("Dd", "template<int N> struct Pd { char p[N]; }; struct Bb { char f; }; template<int N> struct Dd : Pd<N>, Bb {};"),
         ("Zu", "template<int N> struct Zu { char p[N]; union { char f; signed char g; }; }; template<> struct Zu<0> { union { char f; signed char g; }; };"),
         ("VB", "template<int N> struct T_ {}; template<int N> struct VB : VB<N-1> { virtual void p(T_<N>*); }; template<> struct VB<0> {};")]);
+    /// <summary>one element of a vector variable written with intrinsics</summary>
+    static readonly System.Text.RegularExpressions.Regex ELEMENT = new(@"_mm_cvtss_f32\((v\d+)\)|_mm_cvtss_f32\(_mm_shuffle_ps\((v\d+), \2, \(unsigned int\)(0|85|170|255)\)\)");
     public static readonly Rx ADDRNAME = re.compile(@"((?:FUN|DAT|PTR|LAB)_[0-9a-fA-F]{6,16})");
     public static readonly Dict<(Val, Val), string> VCAST = new([((13, 14), "_mm_castpd_si128"), ((12, 14), "_mm_castps_si128"), ((14, 12), "_mm_castsi128_ps"), ((12, 13), "_mm_castps_pd"),
         ((13, 12), "_mm_castpd_ps"), ((14, 13), "_mm_castsi128_pd")]);
@@ -837,6 +840,11 @@ public static partial class rcil2c {
                 need.Add("sat");                                                      // size of a new T[n]: product with overflow check
                 return ($"sat<{argconst(src[1])!.Value}>({cast(leaf(src[0], by_p), U8).t})", U8, 1);
             }
+            if (r.intr == 0xbb7) {                                                        // the first element of a splatted value (rclow.Lift.splatted)
+                need.Add("s1r");
+                string e = leaf(src[0], by_p).t;
+                return ($"s1r({ELEMENT.Replace(e, m => m.Groups[1].Success ? m.Groups[1].Value + ".m128_f32[0]" : $"{m.Groups[2].Value}.m128_f32[{int.Parse(m.Groups[3].Value) / 85}]")})", (5, 4), 1);
+            }
             var d = intrin(r.intr) ?? throw new Unsupported($"intrinsic {r.intr ?? 0:x}");
             string fn = (string)d["name"], ret = (string)d["ret"];
             var args = new Lst<string>(d["args"].As<Lst<Val>>()!.Select(t => (string)t));
@@ -936,7 +944,7 @@ public static partial class rcil2c {
             var args = new Lst<string>(a.Select(x => x.t));
             foreach (var (i, v) in r.tags?.Items ?? [])                               // objects of one byte, handed over by value (rcvar.tagged)
                 if (i < args.Count) {
-                    (ts[i], args[i]) = v != 0 ? ("TG1", $"TG1({(v == 1 ? "true" : "(char)" + v)})") : ("TG0", "TG0()");
+                    (ts[i], args[i]) = v < 0 ? ("TG" + -v, $"TG{-v}()") : v != 0 ? ("TG1", $"TG1({(v == 1 ? "true" : "(char)" + v)})") : ("TG0", "TG0()");
                     need.Add("TG");
                 }
             var g = src[0];

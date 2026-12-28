@@ -116,6 +116,19 @@ public static partial class rclow {
             lies.Clear(); spans.Clear(); aparts = 0;
             string how = (string)opts.Get("apart", "");
             long at = APART;
+            void move(N n, long e, long to) {
+                if (n.op == "sa") { if (n.i < APART) n.x = n.i - e + to; }
+                else if (n.mem.so is long o && o < APART) n.x = n.mem with { so = o - e + to };
+            }
+            foreach (var (b, s) in selfs) if (twin(b, s, out long e, out var T, out bool one)) {
+                long z = objs[e], to = at; at += -fdiv(-z, 16) * 16 + 16;
+                (objs[to], acc[to], lies[to]) = (z, acc.Get(e, []), e);
+                foreach (long o in acc.Keys.Where(o => e < o && o < e + z).ToLst()) acc[o - e + to] = acc[o];
+                if (algn.TryGet(e, out long al)) algn[to] = al;
+                foreach (var n in T) move(n, e, to);
+                if (one) spans.Add(to);                               // in a scope of its own: a call in front would use it otherwise (its address is handed on) and keep the two apart
+                doubled += 1;
+            }
             foreach (var (e, z) in objs.Items.ToLst()) {
                 if (e >= 0 || z < 8) continue;
                 var V = lives(e, z);
@@ -128,14 +141,30 @@ public static partial class rclow {
                     foreach (long o in acc.Keys.Where(o => e < o && o < e + z).ToLst()) acc[o - e + to] = acc[o];
                     if (algn.TryGet(e, out long al)) algn[to] = al;
                     spans.Add(to);
-                    foreach (var t in g) {
-                        var n = t.node!;
-                        if (n.op == "sa") { if (n.i < APART) n.x = n.i - e + to; }
-                        else if (n.mem.so is long o && o < APART) n.x = n.mem with { so = o - e + to };
-                    }
+                    foreach (var t in g) move(t.node!, e, to);
                 }
             }
         }
+        /// <summary>statement s of block b copies a struct onto its own place: two variables, `y = x`, whose lives only touch there, so colorElemental 10052ec0 gave them the same cells (nobody writes `x = x`, and the
+        /// optimizer would have deleted it).  T: the accesses behind the copy with the target of the copy itself, all of the second variable; false when a way leads from there back in front of the copy.
+        /// one: they all stand in block b, so a pair of braces can hold them</summary>
+        bool twin(long b, St s, out long e, out Lst<N> T, out bool one) {
+            (e, T, one) = (0, [], true);
+            if (s.dn.mem.so is not long so || s.e!.mem.so != so || s.dn.a.Any(x => x is not null) || s.e.a.Any(x => x is not null) || atobj(so) is not long f || f != so || f >= 0 || objs[f] != 16) return false;
+            e = f; long lo = f, hi = f + 16;
+            bool hit(N n) => n.op == "sa" ? lo <= n.i && n.i < hi : n.op is "m" or "ea" && n.mem.so is long o && lo <= o && o < hi;
+            long p0 = B[b].S.Index(s); var seen = new Set<long>(); var todo = new Lst<long>(goes(b));
+            while (todo.Count > 0) { long q = todo.Pop(); if (seen.Has(q)) continue; seen.Add(q); if (q != b) todo.Extend(goes(q)); }
+            if (seen.Has(b)) return false;
+            T.Add(s.dn);
+            foreach (long q in order)
+                foreach (var (p, x) in enumerate(B[q].S))
+                    if (!ReferenceEquals(x, s))
+                        foreach (var n in x.nodes()) if (hit(n) && (seen.Has(q) || q == b && p > p0)) { T.Add(n); one &= q == b; }
+            return T.Count > 1;
+        }
+        /// <summary>struct copies of a frame object onto itself (blockmoves), and how many second variables they gave</summary>
+        public Lst<(long, St)> selfs = []; public long doubled;
         /// <summary>objects made by apart(): offset -> where the range lies in the frame</summary>
         public Dict<long, long> lies = new();
         public Lst<long> spans = [];

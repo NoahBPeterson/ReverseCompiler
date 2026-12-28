@@ -450,7 +450,8 @@ public static partial class rcread {
     };
 
     // rcread.py:454
-    public static bool opens(string ln) => ln.EndsWith('{');
+    /// <summary>a line that opens a block; `{ B16 v15;` (rcil2c.scoped) does too</summary>
+    public static bool opens(string ln) => ln.EndsWith('{') || ln.StartsWith("{ ");
 
     /// <summary>(index of the line that opens the innermost block holding all lines of use) or -1</summary>
     // rcread.py:458
@@ -1560,9 +1561,12 @@ public static partial class rcread {
             if (o is not null) t = o.text();
         }
         if (on(kn)) t = rcalt.knowns(new Src(t)).text();
+        if ((O.StrOr("ends") is { Length: > 0 } en0 ? en0 : env("RC_ends") ?? "1") is var en && en != "0" && t.Contains("goto L")) t = rcalt.unmerged(new Src(t), en).text();
         if (rcloop.WHY) rcloop.FOR.Value = L.addr;
+        if (O.Get("walk") != "0" && (t.Contains("while (") || t.Contains("do {"))) t = rcloop.walked(new Src(t)).text();
         if (lp != "0" && O.Get("loopix") != "0" && t.Contains("do {")) t = rcloop.natural(new Src(t), w => w == "vec" ? L.fn.packed && L.opts.Get("unr") != "0" : O.Get("lp_" + w) != "0" && !(lp is "c" or "p" && w == "elem") && !(lp == "p" && w == "move")).text();     // "c": the constant stays in the stepped address
         if (ix != "0" && O.Get("idx") != "0" && t.Contains("do {")) t = rcloop.indexed(new Src(t)).text();
+        if (O.Get("elem") != "0" && t.Contains("while (")) t = rcloop.elements(new Src(t)).text();
         if (p.Get("mm") != "0" && t.Contains("*(__m128*)")) t = rcagg.vectors(t, mm, L.ins);
         string van = p.StrOr("van") is { Length: > 0 } vn ? vn : "25";
         if (van != "0" && on(rckeep.empty(L.fn))) t = rckeep.objects(new Src(t), DEF, CALL, block, opens, simple, int64(van)).text();
@@ -1643,6 +1647,11 @@ public static partial class rcread {
                 A["idx"] = ["", "0"];
                 cur["idx"] = "";
             }
+            if (best.t.Contains("goto L")) {                 // statements that arms share: a copy in each arm (FgCompareMerge, FgTryTailMerge joined them), also where no value proves it (rcalt.unmerged)
+                A["ends"] = [.. new Lst<string> { "", "all", "0" }.Where((v, i) => i == 0 || make(with(cur, "ends", v)) != best.t)];
+                if (A["ends"].Count > 1) cur["ends"] = ""; else A.Del("ends");
+            }
+            else if (make(with(cur, "ends", "0")) != best.t) (A["ends"], cur["ends"]) = (["", "0"], "");
             if (AXIS != "0" && !ReferenceEquals(rcwhole.every(s), s)) {              // no byte shows it but the window it shortens: both are tried
                 A["whole"] = ["", "1"];
                 cur["whole"] = "";

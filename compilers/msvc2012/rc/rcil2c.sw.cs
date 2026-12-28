@@ -235,14 +235,14 @@ public static partial class rcil2c {
         static string unaligned(string t) => t.StartsWith("__declspec(align(") ? DECLSPEC.sub("", t, 1) : t;
 
         /// <summary>alignment (log2 + 1) the compiler knows for a place in memory: +0x3c of an indirect operand, +0x30 of a named object</summary>
-        long known(rcil.Leaf o) => o.k == 6 ? word(o.hex, 0x3c) : o.k == 2 ? word(syms.Get(@base(o.sym!.Value))?.hex, 0x30) : 0;
+        long known(rcil.Leaf o) => o.k == 6 || on(F.low) && o.k == 2 && on(o.hex) ? word(o.hex, 0x3c) : o.k == 2 ? word(syms.Get(@base(o.sym!.Value))?.hex, 0x30) : 0;
 
         /// <summary>copy of a block: both sides are written with the type that has the alignment of the operands (None: the plain text is right)</summary>
         string? copied(rcil.Row r, rcil.Leaf d, string l, string v) {
             if (off("symal")) return null;
             var q = S.tops(oper(r)).Item1; string B = tn((6, d.size)), pre = $"*({B}*)";
             if (q.Count != 1 || q[0].cls != 6 || q[0].size != d.size || q[0].k is not (2 or 6)) return null;
-            var K = new Lst<rcil.Leaf> { d, q[0] }.Where(o => o.k == 6).Select(known).ToLst();
+            var K = new Lst<rcil.Leaf> { d, q[0] }.Where(o => o.k == 6 || on(F.low) && on(o.hex)).Select(known).ToLst();
             string T = block(d.size, K.Count > 0 ? max(K) : max(known(d), known(q[0])));
             if (T == B) return null;
             string? side(string t) => t.StartsWith(pre) ? $"*({T}*)" + t.Cut(pre.Length) : NAMED.match(t) is not null ? $"*({T}*)&{t}" : null;

@@ -72,7 +72,7 @@ public static partial class rcopen {
                 if (q == "}") continue;
                 st.Add(1);
             }
-            if (q.EndsWith("{")) st.Add(0);
+            if (rcread.opens(q)) st.Add(0);
             @out.Add(l);
         }
         return "\n".Join(L.Cut(null, k + 2) + top + @out);

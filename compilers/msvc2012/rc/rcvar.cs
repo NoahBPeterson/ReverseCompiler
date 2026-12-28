@@ -577,7 +577,44 @@ public static partial class rclow {
                 if (y.mn == "xor" && y.ops[1].k == "r" && y.ops[1].reg == y.ops[0].reg) @out[i] = 0;
                 else if (y.mn == "mov" && y.ops[1].k == "i" && y.ops[0].w == 8) @out[i] = y.ops[1].val & 255;
             }
+            if (on("tagst")) foreach (long i in range(4, L.Count)) if (cleartag(k, L[i], lo) is long v) @out[i] = v;
             return @out;
+        }
+
+        /// <summary>the same for an argument on the stack: 0 = `Tag()`, -8 / -4 = a class with one member of that size made by `T()`; null = a plain value.
+        /// The front end clears T() with a memset and CgiUnrollBlockIntrin 10151a10 stores it out of a register of its own (CgiSetupXVal). A constant 0 stands in a register only
+        /// when two operations of 4 or 8 bytes use it (CmdIdentifyImmedCandidates 10067bc0), a byte never asks for one: `mov byte [rsp+x],0`.  The register of T() is then
+        /// used by one other zero of 4 or 8 bytes as well.  But any constant is read from a register that is known to hold it (CleanSsaMdSubstConst 1013f7e0), so a zero that stands there
+        /// for two others, or as an argument of the call itself, explains a plain byte too.  Next to a word (its zero always has a register) nothing is decided.
+        /// Probes A2.cpp f1-f9, A3.cpp f3-f9, fa, fb, lp3/tag.cpp pb1-pb4 against pt1-pt4</summary>
+        long? cleartag(long k, (Val, (long, long)) a, long lo) {
+            if (!a.Item1.Is<Tup>()) return null;
+            long off = (long)a.Item1.As<Tup>()[1];
+            if (next(range(k - 1, lo - 1, -1).Where(j => ins[j].mn == "call" || ins[j].ops.Count == 2 && ins[j].ops[0].k == "m" && soff(ins[j].ops[0], j) == off).Select(j => (long?)j), null) is not long s) return null;
+            var x = ins[s];
+            if (x.mn != "mov" || x.ops[1].k != "r" || rcfn.SAVED.Contains(x.ops[1].reg!)) return null;
+            string r = x.ops[1].reg!;
+            if (lastwrite(r, s, lo) is not long d || ins[d] is not { mn: "xor" } z || z.ops[1].k != "r" || z.ops[1].reg != z.ops[0].reg) return null;
+            long wide = 0, n = fdiv(x.ops[1].w, 8); bool over = false;
+            for (long j = d + 1; j < k; j++) {
+                var y = ins[j];
+                if (j > s && written(y).Contains(r)) { over = true; break; }
+                if (!reads(y).Has(r)) continue;
+                if (y.mn != "mov" || y.ops[0].k != "m" || y.ops[1].k != "r" || y.ops[1].reg != r || y.ops[0].@base == r || y.ops[0].index == r || y.ops[1].w == 16) return null;
+                if (y.ops[1].w > 16) wide += 1;
+            }
+            if (!over && (r is "rcx" or "rdx" or "r8" or "r9")) return null;
+            if (n == 1) return wide == 0 || wide == 1 && range(0, ins.Count).Count(zeroput) == 1 ? 0 : null;
+            return wide == 1 && (n is 4 or 8) && !range(d + 1, k).Any(j => j != s && reads(ins[j]).Has(r)) && !range(0, ins.Count).Any(j => j != s && zeroput(j)) ? -n : null;
+        }
+
+        /// <summary>a zero of 4 or 8 bytes stored out of a scratch register. CmdIdentifyImmedCandidates 10067bc0 walks over the whole function: one more of them anywhere, on another way too,
+        /// is the second user of the same constant, and a plain 0 stands in a register then</summary>
+        bool zeroput(long j) {
+            var x = ins[j];
+            if (x.mn != "mov" || x.ops.Count != 2 || x.ops[0].k != "m" || x.ops[1].k != "r" || x.ops[1].w is not (32 or 64) || rcfn.SAVED.Contains(x.ops[1].reg!) || !blk.Has(j)) return false;
+            string r = x.ops[1].reg!;
+            return lastwrite(r, j, B0[blk[j]].start) is long d && ins[d] is { mn: "xor" } z && z.ops[1].k == "r" && z.ops[1].reg == z.ops[0].reg;
         }
 
         // ---- truth values

@@ -116,7 +116,7 @@ public static partial class rckeep {
         for (long j = k; j < B.Count; j++) {
             dep -= B[j].StartsWith("}") ? 1 : 0;
             if (dep == 0 && j > k) return j;
-            dep += B[j].EndsWith("{") ? 1 : 0;
+            dep += rcread.opens(B[j]) ? 1 : 0;
         }
         return B.Count;
     }
@@ -144,11 +144,11 @@ public static partial class rckeep {
             var I = list(enumerate(B).Where(t => t.i > k && re.match(F(@"^%s = ", i), t.x) is not null).Select(t => t.i));
             if (I.Count != 1 || re.match(F(@"^%s = %s \+ 1(?:u|i64|ui64)?;$", i, i), B[I[0]]) is null) continue;
             var (a, b) = I[0] <= z ? (I[0], z) : (z, I[0]);
-            if (any(B.Cut(a + 1, b), x => re.search(F(@"\b%s\b", p), x) is not null || x.StartsWith("}") || x.EndsWith("{"))) continue;
+            if (any(B.Cut(a + 1, b), x => re.search(F(@"\b%s\b", p), x) is not null || x.StartsWith("}") || rcread.opens(x))) continue;
             long dep = 0; long? top = null;                    // the loop the steps stand in
             for (long j = z; j > k; j--) {
                 dep += B[j].StartsWith("}") && j != z ? 1 : 0;
-                if (B[j].EndsWith("{")) {
+                if (rcread.opens(B[j])) {
                     if (dep == 0) {
                         if (B[j].StartsWith("do", "while", "for")) {
                             top = j;

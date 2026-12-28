@@ -123,6 +123,45 @@ public static partial class rclow {
             }
         }
 
+        /// <summary>`mov [S],a; jmp J` and `mov [S],b; J: lea r,[S]; mov r,[r]`: a cell written on each way and read through its address.  With one variable behind the address the load
+        /// takes the value (GoptCopyPropagation 1005aca0) and no cell is left; with a variable for each way the pointer has two values, the variables stay in the frame, never live
+        /// together get one cell (StackPack colorElemental 10052ec0), and the two `lea`, equal by then, are joined in J (FgDoLateFlowOpts 100b3550, FgTryTailMerge 100b6d60).
+        /// The source: `cond ? T(a) : T(b)` with T a class, the result copied (std::map::find).  Option armc; probes A5.cpp find, find1, find2, f3 against f1, f2, f5, f6</summary>
+        public void armcells() {
+            armcell = 0;
+            if (opts.Get("armc") == "0") return;
+            scan();
+            foreach (var J in order.Where(B0.Has).Select(i => B0[i]).ToLst())
+                for (long k = J.start; k < J.end; k++) {
+                    var x = ins[k];
+                    if (x.mn != "lea" || x.ops[1].k != "m" || Py.on(x.ops[1].index) || soff(x.ops[1], k) is not long o) continue;
+                    string r = x.ops[0].reg!;
+                    if (next(range(k + 1, J.end).Where(j => reads(ins[j]).Has(r) || written(ins[j]).Contains(r)).Select(j => (long?)j), null) is not long l) continue;
+                    var y = ins[l];
+                    if (y.mn is not ("mov" or "movss" or "movsd") || y.ops[0].k != "r" || y.ops[1].k != "m" || y.ops[1].@base != r || Py.on(y.ops[1].index) || y.ops[1].disp != 0) continue;
+                    if (range(l + 1, J.end).Select(j => ins[j]).TakeWhile(z => !written(z).Contains(r)).Any(z => reads(z).Has(r)) && y.ops[0].reg != r) continue;
+                    foreach (var (w, D) in dfn.Items.ToLst()) {
+                        if (D.Count < 2 || pweb.Contains(w) || size[w] != fdiv(y.ops[1].w, 8) || !D.All(d => d.Item3.k >= 0 && d.Item3.k < ins.Count && ins[d.Item3.k] is { ops: { Count: 2 } } z &&
+                            z.mn.StartsWith("mov") && z.ops[0].k == "m" && soff(z.ops[0], d.Item3.k) == o) || D.Select(d => d.Item1).Distinct().Count() != D.Count) continue;
+                        if (useof(w) is not { Count: 1 } U || U[0].Item1 != J.idx) continue;
+                        long n = size[w], at = max(objs.Keys.Where(q => q >= APART).Append(APART)), q = @new((1, 8));
+                        foreach (var d in D) {
+                            at += 32;
+                            (objs[at], acc[at], lies[at]) = (n, acc.Get(o, []), o);
+                            var s = d.Item3; var S = B[d.Item1].S; var T = U[0].Item4.T;
+                            S.Insert(S.Index(s) + 1, new St("def", q, new N("sa", null, (1, 8), at), s.k));
+                            (s.kind, s.d) = ("store", Val.Of(new N("m", [null, null], T, new Mem(1, 0, null, at))));
+                        }
+                        U[0].Item4.set(new N("m", [new N("r", null, (1, 8), q), null], U[0].Item4.T, new Mem(1, 0, null, null)));
+                        armcell += 1;
+                        scan();
+                        break;
+                    }
+                }
+        }
+        /// <summary>how often `armcells` found a place read through its address</summary>
+        public long armcell;
+
         /// <summary>A place is loaded twice although only an assignment to a variable v stands between the two loads, and v is stored there later.  When v is
         /// stored in a place and the place is read again behind that store, the read becomes v and v is linked to the access (GoptCopyPropagation
         /// 1005aca0, lines 207-221: HshAddToKillList 1015dcf0).  From then on every assignment to v ends what is known about the place, the one in

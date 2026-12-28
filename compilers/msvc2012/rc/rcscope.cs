@@ -319,15 +319,63 @@ public static partial class rcobj {
             return @out;
         }
 
+        readonly Dict<Id, string> _named = new();
+        /// <summary>objects of a class without fields: the cleanup code passes the address of a place nothing in the function reads or writes, and the copy of the destructor in the main path does not
+        /// use it either (`struct Scope { Scope(const char* n) { start(n); } ~Scope() { stop(); } };`).  The place exists because the call of the destructor in the cleanup code takes its address
+        /// (option RCOBJ_nofield)</summary>
+        readonly Set<string> _bare = [];
+        /// <summary>objects whose scopes do not overlap lie in one place of the frame: StackPack::colorElemental 10052ec0 puts a variable into the last colour that holds none it conflicts with
+        /// (and that is at least half as big), so two temporaries of one class get the same cell.  States with the same cell are different objects: from the statement that builds it on, each
+        /// one behind the first gets a name of its own (option RCOBJ_share)</summary>
+        public Lst<Nd> parted(Lst<Nd> L) {
+            if (!rcdtor.on("share")) return L;
+            var K = once(regs(L).Select(r => r.k)).Where(k => S[k].kind == "obj" && S[k].cell.IsInt).ToLst();
+            foreach (var g in K.GroupBy(k => (long)S[k].cell).Where(g => g.Count() > 1).ToLst()) {
+                string v;
+                try { v = this.var(S[g.First()]); } catch (Fail) { continue; }
+                foreach (long k in g.Skip(1).Reverse()) {
+                    if (regs(L).Count(r => r.k == k) != 1) continue;
+                    string w = $"v{700 + _named.Count}";
+                    if (part(L, k, v, w) is not { } M) continue;
+                    L = M; _named[new Id(S[k])] = w; type[w] = type[v]; frame[w] = frame[v];
+                    string d = decl.FirstOrDefault(y => re.search($@"\b{v}(?:\[\d+\])?;$", y) is not null) ?? $"{type[v]} {v};";
+                    decl = decl + new Lst<string> { re.sub($@"\b{v}\b", w, d) };
+                }
+            }
+            return L;
+        }
+        /// <summary>the list with w for v from the statements that build the object of region k to the end of the list it stands in; null: nothing in front of it builds v</summary>
+        Lst<Nd>? part(Lst<Nd> L, long k, string v, string w) {
+            for (int i = 0; i < L.Count; i++) {
+                var n = L[i];
+                if (n is Region q && q.k == k) {
+                    int b = i;
+                    if (b > 0 && L[b - 1].line && re.search($@"\w\((?:.*, )?(?:\(s8\))?&{v}[,)]", L[b - 1].h) is not null) b--;
+                    else while (b > 0 && L[b - 1].line && re.match($@"^(?:{v}(?:\.\w+)* = |\*\(\w+\*\)\(?\(s8\)&{v}\b)", L[b - 1].h) is not null) b--;
+                    if (b == i) return null;
+                    return L.Cut(null, b) + each(L.Cut(b), t => re.sub($@"\b{v}\b", w, t));
+                }
+                if (n is Region r && part(r.L, k, v, w) is { } a) return L.Cut(null, i) + new Lst<Nd> { new Region(r.k, r.at) { L = a } } + L.Cut(i + 1);
+                if (n.block && part(n.b!, k, v, w) is { } c) return L.Cut(null, i) + new Lst<Nd> { new Nd(n.h, c, n.e, n.z!) } + L.Cut(i + 1);
+                if (n.block && n.e is not null && part(n.e, k, v, w) is { } d) return L.Cut(null, i) + new Lst<Nd> { new Nd(n.h, n.b!, d, n.z!) } + L.Cut(i + 1);
+            }
+            return null;
+        }
+
         // ---- the class of an object from its lifted destructor
         // rcscope.py:283
         public string var(State s) {
             string? v = null;
+            if (_named.TryGet(new Id(s), out string own)) return own;
             foreach (var (x, (o, z)) in frame.Items)
                 if (o <= s.cell && s.cell < o + z) {
                     v = x;
                     break;
                 }
+            if (v is null && rcdtor.on("nofield") && s.kind == "obj" && s.cell.IsInt && (long)s.cell < 0) {
+                v = $"v{800 + _bare.Count}"; _bare.Add(v); _named[new Id(s)] = v; type[v] = "s1"; frame[v] = ((long)s.cell, 1); decl = decl + new Lst<string> { $"s1 {v};" };
+                return v;
+            }
             if (v is null || s.cell != frame[v].Item1 || (type.Get(v) is string t && t != "" ? t : "{").Contains('{')) throw new Fail("object without a name");
             return v;
         }
@@ -336,7 +384,7 @@ public static partial class rcobj {
         // rcscope.py:289
         public Val lifted(State s) {
             var B = swap.Get(new Id(s));
-            if (B.IsNone) B = re.match("^0x[0-9a-f]+$", s.call ?? "") is not null ? Val.Of(rcdtor.body(s.call!)) : default;
+            if (B.IsNone) B = re.match("^0x[0-9a-f]+$", s.call ?? "") is not null ? Val.Of(rcdtor.body(s.call!, _named.TryGet(new Id(s), out string own) && _bare.Has(own))) : default;
             if (B.IsNone || B != "call" && Py.on(B.As<rcdtor.Body>()!.why)) throw new Fail("body of the destructor");
             return B;
         }
@@ -1140,7 +1188,7 @@ public static partial class rcobj {
         /// uses the cell too (an empty argument whose address is taken)</summary>
         // rcscope.py:1054
         public string? aimed(Lst<Nd> L, long i, State s) {
-            string? v = rcdtor.on("pinobj") ? frame.Items.Where(q => s.cell == q.v.Item1).Select(q => q.k).FirstOrDefault() : null;
+            string? v = rcdtor.on("pinobj") ? _named.TryGet(new Id(s), out string own) ? own : frame.Items.Where(q => s.cell == q.v.Item1).Select(q => q.k).FirstOrDefault() : null;
             if (Py.on(v)) for (long j = i - 1; j >= 0; j--) {
                 var m = L[j].line ? re.match($@"^{v} = ((?:\((?:s8|P)\))*&v\d+);$", L[j].h) : null;
                 if (m is not null) {

@@ -2371,8 +2371,8 @@ block (temporaries of the block).
   An 8-byte compare never becomes a 4-byte one.
   "Unsigned" = `SzoUnsignedCC` 101aa370: a relation that is its own entry in the table of unsigned versions at 100025fc; that holds for
   the four unsigned relations and for == and !=.
-- **Operations** (`SmdResizeWorthIt` 10142330). 4 bytes to 1: an `and` only when its one reader is a compare with 0, or with the single
-  bit that is also its mask; a move of a constant; a load only under a condition on its alignment; add, or, xor, shifts: never.
+- **Operations** (`SmdResizeWorthIt` 10142330). 4 bytes to 1: an `and` only when its one reader is a compare with 0, or with a single
+  bit that is not its mask; a move of a constant; a load only under a condition on its alignment; add, or, xor, shifts: never.
   2 bytes to 1: always. 8 bytes to 1: always; to 4: add, sub, mul, and, or, xor, moves with a memory operand on the right.
   Nothing gets narrower than its reader reads (except the count of a shift).
 - So `and edx,1Fh; cmp dl,9` is an int compare, `(v & 31) > 9`, that the compiler cut down. A compare written in bytes, `(u1)(v & 31) > 9`,
@@ -4268,3 +4268,87 @@ inner value had several readers when the optimizer ran. The source wrote the out
 pointer), and the common subexpressions made one value of them later. The lifter therefore puts the outer value back to all its readers when it has two or
 more. One reader: left as it was. First texts of 1,500 functions per program (same functions before and after): opengl32sw +18, Ogre +8, Bullet +5,
 Boost +3, FBX 0, Fallout 4 0; none lost.
+
+**78.6 Assignments of 16-byte structs** (`rc/rclow.d.cs`, `blockmoves`, option `blk`; `rc/rclow.lives.cs`; `rc/rclow.cs`, `partition`). A struct of 16 bytes
+is copied by one block move tuple. LoMBAssign 10045f80 turns it into a load and a store through a vector register, and LoIsXmmMbMove 100464e0 decides about
+the alignment: both sides known to be aligned to 16 gives `movaps` for the load and `movdqa` for the store. A vector value of the source (`__m128`,
+`__m128i`) never gives this mixed pair: its load and store are of one kind. So `movaps x,[p]` with `movdqa [q],x` as the only reader was one struct assignment,
+and both places were declared aligned: the lifter prints a struct type with `__declspec(align(16))`, and gives objects of the frame and globals their alignment.
+An argument passed by value, or a copy with one aligned side, shows `movups` for the load and `movaps` for the store (CgiGcpuMemcpyBlkMovAlignedXMMUnrollWorthIt 10153860);
+`movaps` on both sides is a vector or a constant (RdrConstantVectorInitToIntrin 1004f200). When the copy of a struct ends on its own place in the frame, the source had two
+variables whose lives do not meet: ComputeReachesAndAliases 101ca080 gave both the same place. The lifter makes two of them; the second gets a scope of its own only when all its
+uses stand in the block of the copy. Probe: struct copies c1 to c8 (aligned, not aligned, by value, chained). First texts of 1,500 functions per program: opengl32sw 630 -> 644, Bullet
+703 -> 714, Boost 787 -> 792, Ogre, FBX and Fallout 4 the same, none lost. Tried without gain: a load the scheduler separated from its store by another store (put together at the
+store: 1 lost, 10 further away; at the load: 0 new, 8 further away). Open: three functions of opengl32sw whose second variable is used behind its scope.
+
+**78.7 Two counters with one start value** (`rc/rclow.cs`, `sunk` with `twolives`, option `sink2`; adds to 44.3). FgTryHeadMerge 100b4540 moves what both arms of a branch begin
+with in front of the compare. `mov r8d, 0` above the branch can then come from one variable set above it, or from two loops, one in each arm, that both start at 0. The bytes decide when the
+two lives never meet again and the register is changed in both (`r = r op ..`): two loops with their own start values. The difference is not in the moved instruction, it
+is in the register allocator (one long life over the branch against two short ones; which step of it chooses differently was not traced). Constants in a register count as
+constants (`mov r8d, esi` with esi = 0), and `or r, -1` starts a new life. First texts: 400 functions of Fallout 4 with 400 to 2,000 bytes 18 -> 29 exact; the six samples of 1,500 functions +3; none lost.
+Probe: the function with both texts, `rc passtext ADDR` shows the pass that joins the two (`dop2_FinalFlowOpts`, FgDoLateFlowOpts).
+
+**78.8 Shared ends** (`rc/rcalt.ends.cs` `unmerged`, option `ends`: `1` default, `0` off, `all` without the proof, `same`, `fold`)
+- *Compiler:* `FgTryTailMerge` 100b6d60 joins the end of an arm with the end of the way that falls into its target (at most 30 tuples, any order the dependences allow, no smallest length), `FgDoCommonTailMerge` 100b4e10 the ends of two jumps to one label,
+  `FgDoCommonHeadMerge` 10177ff0 what that one refuses for its length. All run behind the register allocator, so each copy had its own lives there. A loop is never in a joined end: its back jump has a target of its own (`FgMdInstrsMatch` 100b53a0).
+- *In the text:* the lifter prints the joined code once and reaches it with `goto`. Of 371 larger functions (400 to 2,000 bytes) that were not exact, 135 had a `goto`.
+- *A `goto` alone is no proof.* An early `return` of an expanded function gives the same jump, and then the statements stood there once. Copies at every `goto`: 2 new, 4 lost, 28 closer, 59 further.
+- *Proof:* two or more values, each made on two or more ways in front of the shared statements, are read by them alone: arguments already in their registers, addresses each copy had for itself. One such value is the result of `?:` or of an expanded function with
+  several returns (12 closer, 17 further with one). With two: 8 closer, 0 lost, 1 further. Not proven by a probe: that no source without copies hands two values over this way.
+- *Rule:* the shared statements are written at the `goto` (at most 16, no loop, no label); variables that live in them only get new names; `if (c) goto E; rest E:` becomes `if (!c) { rest }`; a jump out of a loop over statements that stand in front of it as well,
+  or over a test its own condition decides, becomes `break`. Without a proven copy the text stays as it was: writing jumps as blocks changes nothing for the compiler (400 functions: 0 closer).
+
+**78.9 Start values of both arms, and where they stand** (`rclow.sunk` / `twolives`, option `sink2`: `front` = in front of the address)
+- `or r,-1` is a start value as well (constant -1).
+- *Order:* an expanded member function sets its object's address first, then its variables. `FgTryHeadMerge` 100b4540 takes the constants out above the compare in any order the dependences allow, so the bytes do not show the order directly. The register does:
+  `NColPrioritizeCandidates` 10184d70 (step 3a, `NColAddRegPrefRange` 101850c0) reserves the argument register for 15 instructions behind the copy of a parameter. In 0x140468100 an index that starts inside this window gets `r8d`, one instruction later `edx`, as in the program.
+- *Rule:* the start values stand behind the `lea` instructions at the head of the arm. It is the natural order, chosen everywhere; the window proves it only where an argument register is involved.
+
+**78.10 Widths** (`rclow.squeezed`, `rclow.widefields`, option `wfld`)
+- `SzoResizeCmp` 10142bc0: `==` and `!=` count as unsigned relations (`SzoUnsignedCC` 101aa370), so 8 known bits are enough for signed operands too (the rule asked for 7).
+- A value in a variable of its own that only this compare reads is cut to a byte in the lifter's list: it gets the width of its operation back.
+- `mov eax,[m]; and al,K; cmp al,P`, P = 0 or a single bit that is not K: the `and` was cut (`SmdResizeWorthIt` 10142330), the load was not: the place has 4 bytes.
+- `mov eax,[m]; shr rax,n` (`sar`, `bt rax,n`) with only bits below 32 read: the place has 8 bytes. The size pass reads a memory operand narrower, but never cuts an 8-byte shift to 4. A 4-byte place that was widened gives `shr eax,n` (probes: 13 spellings with a 4-byte and 13 with an 8-byte field).
+
+**78.11 Constants, stores and frame places** (`rc/rclow.c.cs`, `rclow.b.cs`, `rclow.g.cs`, `rcvar.cs`)
+- `fsplit` (`unmerge`): `mov word [S],imm16`, or a constant store at a place that is not aligned for its size, was two neighbouring stores. `PpSsaCombineStores` 1007de40 joins them; `PpSsaIsCandidateStore` 1007e6b0 takes a constant of less than 8 bytes, `PpSsaAreMemsCompatible` 1007db50 wants
+  the same variable, or the same address with a distance below the size. The frame is no exception, the reader had left it out.
+- `tagst` (`cleartag`): `xor r,r; mov byte [argument],r8` is an empty object `Tag()` handed over by value. `T()` is a memset; `CgiSetupXVal` 1014d300 makes a register for its value (low byte 0: `xor`), `CgiUnrollBlockIntrin` 10151a10 stores its parts. A plain byte 0 stays an immediate.
+- `zfar`, `zpart` (`zerolife`, `halves`, `inpart`): the zero register followed over the whole function. `CmdIdentifyImmedCandidates` 10067bc0 (for speed: no constant of an instruction below 4 bytes) wants two users; the second can be hidden in an 8-byte store that was joined from two.
+  Not verified in the code: which routine lets byte stores follow the register, and why one use inside a loop is enough.
+- `set1` (`splatted`): a dead `movss a,b` between registers is the first step of `_mm_set1_ps`. `MscIsTupCopy` 10067fe0 calls `movss` / `movsd` a copy only when the instruction's type is below 16 bytes, so `PpSsaRegCopy` 10074ed0 leaves this one.
+- `armc` (`armcells`): a value stored in a cell on both ways and read through the cell's address = one variable for each way and a pointer. `StackPack::colorElemental` 10052ec0 gives both one place, `FgTryTailMerge` 100b6d60 joins the two `lea`.
+
+**78.12 Objects with a destructor in programs without debug files** (`rc/rcobj.cs`, `rcscope.cs`, `rcdtor.cs`, `rcext.cs`; switches `RCOBJ_name=0`)
+- `leaf`: the length of a function without an unwind record comes from its code (x64 convention: it neither moves the stack pointer nor calls). `dthis`: a destructor that is one jump hands `this` on.
+- `share`: two temporaries whose scopes do not overlap have one cell (`colorElemental` 10052ec0: the last colour without a conflict and at least half as big): each state gets an object of its own.
+- `newhome`: the pointer of a `new` expression can lie in the home cell of a parameter (`StackPack::ColorStackElements` 100e1b40 offers these first). `ordinary`: one cell for the pointer = operator new and delete of the class with one argument, two cells = the placement form. The number of cells is
+  decided in the front end, that routine was not looked up.
+- `nofield`: an object of a class without fields; only the cleanup code touches its place. `placeagain`: `this + C` is written at each use (`HshFindEntry` 100a1f20 makes one value of equal sums; no probe).
+- `dots`: a function with `...` stores every argument register behind the last named one into its home cell (`MdmGenProlog` 10092c80) and has no free home cells (`MdmInitParamShadowUsage` 1008f910).
+
+**78.13 Arithmetic, addresses, conditions** (`rc/rclow.c.cs`, `rclow.d.cs`, `rclow.cs`)
+- `scl` (`indexes`): `lea r,[x*8]` that stays a value was made by common subexpressions: `BuildAddr` 10062950 writes a product by 2, 4, 8 as a shift when it is copied into a variable, and as `lea` when its result is used in an address. The index is written at each reader.
+- `one` (`stepped2`): `x += a++; x &= m` is one variable changed twice; a second variable adds copies, which lowers the priorities across them (`NColPrioritizeCandidates` 10184d70).
+- `cast` (`casts`): `add r,-C` behind a null test is a conversion to a derived class: a variable minus a constant into another variable is `lea`, into itself `sub` (`BuildAddr`).
+- `near` (`nearby`): `jne; lea r,[h+d]` is `mov r,K`: `MscClean` 1013fa90 knows the compared register behind the jump. `bad` (`outward`): `FgCodeMotion` 10048d90 takes a piece that calls a function that never returns to the end, behind register allocation: it stands at its test again. The bytes leave
+  the other form open: this is a default, not a proof. `btw` (`between`), `swp` (`swapped`): places of an address calculation the scheduler leaves alone (`Schedule` 100bf7e0; for `swp` the way through it was not followed).
+- `abs` (`absolute`): `cdq; xor; sub` is `abs` (`CgiAbs` 101ad480, from `MscQuestionToAbs` 1018ed30 too); a shift written out stays `sar`. `mask` (`maskset`): `cmp; ja; bt mask,r` is a chain of equality tests or a small `switch` (`BtCodeGen` 10043d60, third form).
+- `cjoin` (`copyjoin`): a test of two variables at the end of one arm, whose equal way the other arms enter without a test, stood behind the join: `GoptConstantFoldCompareBlk` 101119f0 answers it for the ways where it is known, `GoptRedirectConstantCompareJump` 10162520 leads them past it.
+- `adr` (`lateaddress`): an address computed beside a load of the same place and read only later: `GoptCommonSubExpression` 101565b0 kept the first value; the source has it where it is read. `jst` (`joinstore`): one store behind the join instead of one in each arm; the routine that copies it was not found.
+
+**78.14 Loops of expanded containers** (`rc/rcloop.b.cs`)
+- `lp_nega`, `lp_twin`: `neg r; add` / `sub` beside a stepped address: `LoptGetCommonBase` 10159c60 makes one stepped value of two and keeps the difference of their starts. The other address is `X + i * S`; the start of the index drops out of the difference.
+- `lp_far` (`raised`, `widelimit`): a counter whose start stands in front of the guard (`v > 0` there, `v != 0` in the loop) is the pass's (`LoptCountedLoop` 10157900), its 8-byte limit was widened by `LurHoistConverts` 10049d40. `elem` (`elements`): an element copied whole is one struct assignment
+  (`LoMBAssign` 10045f80); member by member every address would be a candidate of its own.
+- `walk` (`walked`): `v = *p; while (..) { p = v; v = *v; }` is `while (.. *p ..) p = *p`: `SsaGoptPartial` 1008eb30 / `SsaPotentialPRE` 1008ee20 keep the load of the turn before.
+- `diamonds` (`rcjoin.cs`): `lea r9,[A]; jne J; lea r9,[B]; J: call` holds a call in each arm; with one call it would be a `cmov` (`QuesTryCMovPattern` 100468b0).
+- Read, not wired: `BtCheckBlock` 10102e80 takes a block into a bit test only when its exits lead to later blocks, so a `do .. while (c == 1 || ..)` never becomes one.
+
+**78.15 Found by the check on fresh samples** (`rc/rcvar.cs` `zeroput`, `rcalt.cs` `parse`, `rcread.cs` `opens`, `rcbatch.cs` `closed`)
+- `T()` of 4 or 8 bytes handed over on the stack (78.11) was read from "one store uses this zero register". `CmdIdentifyImmedCandidates` 10067bc0 walks over the instructions of the whole function, so a zero stored on another way is the second user as well, and a plain 0 stands in a register then.
+  The rule now asks for zeros of 4 or 8 bytes out of a scratch register anywhere in the function.
+  One byte: `CleanSsaMdSubstConst` 1013f7e0 reads a constant of any size from a register that is known to hold it, so a plain byte 0 takes the register when two wide zeros, or an argument of the call itself, have put it there; `T()` keeps a register of its own then
+  (probe: one to four wide zeros next to `(u1)0` and next to `T()`).
+- `rcil2c.scoped` writes a cell with a life of its own as `{ B16 v15;` on one line. The parser of the text steps, the block test of the reader and two more places counted only lines that end in a bracket: every step that rewrote such a text dropped a closing bracket. All of them ask `rcread.opens` now.
+- A text whose brackets do not close is compiled alone: in a batch it spoiled every text behind it.

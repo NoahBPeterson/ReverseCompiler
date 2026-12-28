@@ -160,12 +160,17 @@ public static partial class rcbatch {
     static readonly Rx FN = re.compile(@"\?(?:\?[01])?rt_fn@(?:[TQ]_@)?N(\d+)_@@");
     static readonly Rx MEMBER = re.compile(@"\?FUN_[0-9a-f]+@rt_fn@N(\d+)_@@[GOW]");
 
+    static readonly Rx QUOTED = re.compile("\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)'");
+    static bool closed(string t) { t = t.Contains('"') || t.Contains('\'') ? QUOTED.sub("", t) : t; return t.CountOf("{") == t.CountOf("}"); }
+
     /// <summary>compile the texts together; texts with errors are taken out and the rest compiled again
     /// -> [(obj, {key: decorated name})]</summary>
     // rcbatch.py:165
     public static Lst<(rccoff.Obj, Dict<Val, string>)> objects(Lst<(Val, string, long, long)> items, Lst<string> flags, Dict<Val, rccmp.Res> res) {
-        var todo = items.Copy();
         Lst<(rccoff.Obj, Dict<Val, string>)> @out = [];
+        // a text whose brackets do not close spoils all texts behind it: it goes through the compiler alone
+        var todo = items.Count > 1 ? new(items.Where(q => closed(q.Item2))) : items.Copy();
+        if (todo.Count < items.Count) foreach (var q in items) if (!closed(q.Item2)) @out.Extend(objects([q], flags, res));
         while (on(todo)) {
             Lst<string> head = [], buf = []; Set<string> seen = new(); Lst<(long, long)> at = [];
             Lst<string> P = [];

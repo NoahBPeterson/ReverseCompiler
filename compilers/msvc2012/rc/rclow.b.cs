@@ -692,9 +692,45 @@ public static partial class rclow {
         // rclow.py:2571
         public void fmove(rcfn.Ins x, long k, long n) {
             var (d, s) = x.Two();
+            if (n == 4 && d.k == "r" && s.k == "r" && splatted(k)) {
+                if (_live.Has(k)) wr(d.reg, n, new N("in", [xval(s, k, n)], (5, 4), "s1r"), k);
+                return;
+            }
             if (d.k == "r") wr(d.reg, n, xval(s, k, n), k);
-            else put(d, n, rd(s.reg, n, 5), k, (5, n));
+            else put(d, n, n == 4 && splats.Has(k) ? new N("in", [rd(s.reg, n, 5)], (5, 4), "s1r") : rd(s.reg, n, 5), k, (5, n));
         }
+
+        /// <summary>`movss a,b` between registers whose result nobody reads: what is left of `t = _mm_set1_ps(x); .. *(float*)&t`.  The intrinsic is expanded to `movss t,x; shufps t,t,0`; only the lowest
+        /// element is read, so the shuffle goes and the reader takes x itself (PpSsaRegCopy 10074ed0), but a `movss` between registers keeps the upper elements of its target, is no plain
+        /// copy (MscIsTupCopy 10067fe0) and stays.  When a store still reads the target, the target holds that value.  Plain reads of an element or of a float never leave one.  Option set1; probes A8.cpp f2, s1_, s2_ against f1, f3, f4_, r1, r2; A6.cpp, A7.cpp</summary>
+        bool splatted(long k) {
+            if (_splat is null) {
+                _splat = []; splats.Clear(); _live.Clear();
+                if (opts.Get("set1") != "0")
+                    foreach (var b in fn.blocks)
+                        for (long j = b.start; j < b.end; j++) {
+                            var x = ins[j];
+                            if (x.mn != "movss" || x.ops[0].k != "r" || x.ops[1].k != "r" || x.ops[0].reg == x.ops[1].reg) continue;
+                            string a = x.ops[0].reg!, v = x.ops[1].reg!;
+                            bool over(rcfn.Ins y) => y.ops.Count == 2 && y.ops[0].k == "r" && y.ops[0].reg == a && y.mn.StartsWith("mov") && !(y.ops[1].k == "r" && y.ops[1].reg == a);
+                            bool one(rcfn.Ins y) => y.mn == "movss" && y.ops[0].k == "m" && y.ops[1].reg == a;
+                            long q = j + 1, used = 0;
+                            for (; q < b.end && ins[q].mn != "ret" && !over(ins[q]); q++)
+                                if (one(ins[q])) used++;
+                                else if (ins[q].mn == "call" || ins[q].ops.Any(o => o.k == "r" && o.reg == a)) { used = -1; break; }
+                            if (used < 0 || q >= b.end) continue;
+                            if (used > 0) { _splat.Add(j); _live.Add(j); continue; }
+                            // the store of the same value, in front of the move or behind it
+                            long lo = lastwrite(v, j, b.start) ?? b.start - 1, hi = j + 1;
+                            while (hi < b.end && !written(ins[hi]).Contains(v)) hi++;
+                            var U = range(lo + 1, min(hi + 1, b.end)).Where(p => ins[p] is { mn: "movss" } y && y.ops[0].k == "m" && y.ops[1].k == "r" && y.ops[1].reg == v).ToLst();
+                            if (U.Count != 1) continue;
+                            _splat.Add(j); splats.Add(U[0]);
+                        }
+            }
+            return _splat.Has(k);
+        }
+        Set<long>? _splat; readonly Set<long> splats = [], _live = [];
 
         // rclow.py:2578
         public void i_movss(rcfn.Ins x, long k) => fmove(x, k, 4);

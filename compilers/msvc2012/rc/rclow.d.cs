@@ -646,6 +646,60 @@ public static partial class rclow {
             return n;
         }
 
+        /// <summary>`p = y; if (..) A; else if (..) B; else { p = x; C; }  if (p == y) T else U`: on the ways through A and B the outcome is known: GoptConstantFoldCompareBlk 101119f0 makes a trial compare at the end of the block, copy
+        /// propagation turns it into `y == y`, GoptCompareSpecialCase 10061da0 answers equal operands, GoptRedirectConstantCompareJump 10162520 leads the way past the test.  On the last way copy propagation leaves `x == y` behind C.  In the bytes: a test of two variables at the end of an arm, whose equal way is a block that other arms enter with a plain jump, while its
+        /// other way has no second way in.  Without the variable no text without `goto` has that shape: an arm that enters T without a test and one that enters it by a test</summary>
+        // probe: runs/low/claude/pr/B_cj1.cpp c1, c2
+        public void copyjoin() {
+            cjoins = 0;
+            if (opts.Get("cjoin") == "0") return;
+            foreach (long q in order.Copy()) {
+                var b = B[q];
+                if (b.S.Count == 0 || b.S[-1] is not { kind: "br" } s || s.e!.op != "cmp" || s.e.a.Count != 2 || s.e.i is not (1 or 2) || b.next is not long nx || s.x == nx) continue;
+                static N bare(N e) { while (e.op is "cv" or "bits" && e.a[0]!.T.n == e.T.n) e = e.a[0]!; return e; }
+                var (g, h) = (bare(s.e.a[0]!), bare(s.e.a[1]!));
+                if (g.op != "r" || h.op != "r" || g.i == h.i) continue;
+                var (t, u) = s.e.i == 1 ? ((long)s.x, nx) : (nx, (long)s.x);
+                var succ = order.ToDict(i => i, i => goes(i));
+                var pred = order.ToDict(i => i, i => order.Where(p => succ[p].Contains(i)).ToLst());
+                var O = pred[t].Where(o => o != q).ToLst();
+                if (O.Count == 0 || pred[u].Count != 1 || succ[t].Count == 0) continue;
+                var (LP, dom) = loops(succ);
+                if (LP.Has(t) || dom[q].Has(t) || O.Any(o => succ[o].Count != 1 || dom[o].Has(q) || dom[o].Has(t) || dom[q].Has(o) || !B[o].S.Any(z => z.kind is "def" or "store"))) continue;
+                var C = dom[q].Where(d => d != q && O.All(o => dom[o].Has(d))).ToLst();
+                if (C.Count == 0) continue;
+                long D = C.OrderBy(d => dom[d].Count).Last();       // the branch the arms come from
+                if (B[D].S.Count == 0 || B[D].S[-1].kind != "br") continue;
+                bool first(N v) {                                   // one value from D to the test
+                    var d = dfnof(v.i);
+                    return pweb.Contains(v.i) ? d.Count == 0 : d.Count == 1 && order.Any(i => dom[D].Has(i) && B[i].S.Contains(d[0].Item3));
+                }
+                if (first(g) == first(h)) continue;
+                var (x, y) = first(h) ? (g, h) : (h, g);
+                long w = @new(y.T);
+                N P() => new("r", null, y.T, w);
+                b.S.Pop();
+                var X = new St("def", w, x.copy(), s.k);
+                if (b.S.Any(z => z.kind == "def" && z.d == x.i)) b.S.Add(X); else b.S.Insert(0, X);
+                B[D].S.Insert(B[D].S.Count - 1, new St("def", w, y.copy(), B[D].S[-1].k));
+                var J = new Blk(max(B.Keys) + 1);
+                (J.S, J.next, J.term) = ([new St("br", default, new N("cmp", [P(), y.copy()], s.e.T, s.e.i), s.k, s.x)], nx, b.term);
+                B[J.id] = J;
+                b.next = J.id;
+                foreach (long o in O) {
+                    if (B[o].next == t) B[o].next = J.id;
+                    foreach (var z in B[o].S) if (z.kind == "br" && z.x == t) z.x = J.id;
+                }
+                order.Insert(order.Index(q) + 1, J.id);
+                foreach (long i in order) B[i].succ = goes(i);
+                foreach (long i in order) B[i].pred = new(order.Where(i2 => B[i2].succ.Contains(i)));
+                scan();
+                cjoins++;
+            }
+        }
+        /// <summary>how many tests of a copied variable were put back behind their join</summary>
+        public long cjoins;
+
         /// <summary>a loop ends `if (c) goto head; X; if (c) goto head;` with one c: X was the arm of an if in front of the last test
         /// (`do { ..  if (!c) X;  } while (c)`), the way round it was led past the test, its outcome is known there</summary>
         // rclow.py:6743
@@ -966,6 +1020,185 @@ public static partial class rclow {
             scan();
         }
 
+        /// <summary>a call that never comes back, at the end of the function, reached by one conditional jump.  FgCodeMotion 10048d90, last part, takes a piece that starts behind a conditional jump and
+        /// holds such a call (declared so, or known from its earlier compilation) to the end of the function and turns the jump round, in every function that comes back itself and has no exception handling.  That is behind
+        /// the register allocator, which saw the piece where the source has it.  So the way out stands at the test again: `if (!p) bad();`, not `if (p) { .. return; } bad();`.  Written at the end the piece gives the same
+        /// layout with other registers: the bytes leave that open, the way out in front is the default</summary>
+        // probe: runs/low/claude/pr/B_lea4.cpp, b2 (in front) and b1, b4, b5 (at the end)
+        public void outward() {
+            if (opts.Get("bad") == "0" || fn.eh is not null || !order.Any(i => B[i].S.Count > 0 && B[i].S[-1].kind == "ret")) return;
+            for (long n = order.Count - 1; n > 0; n--) {
+                var E = B[order[n]];
+                if (E.succ.Count > 0 || E.S.Count == 0 || E.S[-1] is not { kind: "eff", e: { op: "call" } c } || c.call.t is not long t || !rcfn.never(t)) break;     // only pieces at the end
+                if (E.pred.Count != 1 || !B.TryGet(E.pred[0], out var P) || P.S.Count == 0 || P.S[-1] is not { kind: "br", e: { op: "cmp" } q } b || b.x != E.id || P.next is not long on || on == E.id || q.a[0]!.T.c == 5) continue;
+                if (order.Index(P.id) == n - 1) continue;
+                (q.x, b.x, P.next) = (INV[q.i], on, E.id);
+                order.RemoveAt((int)n);
+                order.Insert(order.Index(P.id) + 1, E.id);
+                outwards += 1; n++;
+            }
+            if (outwards > 0) scan();
+        }
+        /// <summary>how many calls that never come back stand at their test again (`outward`)</summary>
+        public long outwards;
+        /// <summary>`mov r,[a]; lea q,[p+C]; mov [b],r`: the address stands between the load and the store of one statement `*b = *a`.  Schedule 100bf7e0 picks by weight, of equal weights the first in the list (SchAddToReadyList
+        /// 100e5ea0), and an instruction that stood in front of the load would stay there or go in front of it.  So the source has the address behind the store</summary>
+        // probe: runs/low/claude/pr/B_lea4.cpp b2
+        public void between() {
+            if (opts.Get("btw") == "0") return;
+            foreach (long i in order) {
+                var S = B[i].S;
+                for (long p = 0; p + 1 < S.Count; p++) {
+                    var (s, q) = (S[p], S[p + 1]);
+                    if (s.kind != "def" || s.e is null || q.kind != "store" || q.e is not { op: "m" } || s.k < 1 || q.k <= s.k || q.k >= ins.Count || ins[s.k].mn != "lea") continue;
+                    if (ins[q.k] is not { mn: "mov" } st || st.ops.Count < 2 || st.ops[1] is not { k: "r" } r || any(s.nodes(), n => n.op is "m" or "call" or "in") || any(q.nodes(), n => n.op == "r" && n.i == s.dw)) continue;
+                    long from = p == 0 ? B0.TryGet(i, out var b0) ? b0.start - 1 : -1 : S[p - 1].k;
+                    if (from < 0 && p > 0 || from >= s.k) continue;
+                    if (!range(from + 1, s.k).Any(j => ins[j].mn == "mov" && ins[j].ops[0].k == "r" && ins[j].ops[0].reg == r.reg && ins[j].ops[1].k == "m")) continue;
+                    (S[p], S[p + 1]) = (q, s);
+                    betweens += 1;
+                }
+            }
+            if (betweens > 0) scan();
+        }
+        /// <summary>`mov r,[x+C]; lea q,[x+C]`, q read in later blocks only: the address of the load was already there when a later statement asked for `x + C` again, and GoptCommonSubExpression 101565b0
+        /// takes the second
+        /// computation out: equal expressions have one result symbol, and it is still available.  So the first value lives on under the compiler's own name and the source's variable starts later; written beside the load,
+        /// the variable itself lives from there.  Compiled pair: runs/low/claude/pr/B_e6.txt 1 against 3 (`show1 0x1405519f0 with=`), r9 against rcx.  The source has the address where it is read first: the block that dominates all reads, outside of loops the `lea` does not stand in</summary>
+        // h1, h2 of pr/B_cj1.cpp do not show it (the address went into the operands in both)
+        public void lateaddress() {
+            lates = 0;
+            if (opts.Get("adr") == "0") return;
+            scan();
+            foreach (long i in order.Copy())
+                foreach (var s in B[i].S.Copy()) {
+                    if (s.kind != "def" || s.k < 1 || s.k + 1 >= ins.Count || !s.alt.IsNone || ins[s.k] is not { mn: "lea" } l || l.ops[1].index is not null || l.ops[1].@base is null or "rsp" or "rip") continue;
+                    static N bare(N e) { while (e.op is "cv" or "bits" && e.a[0]!.T.n == e.T.n) e = e.a[0]!; return e; }
+                    if (bare(s.e!) is not { op: "b" } a || a.i != ADD || bare(a.a[0]!) is not { op: "r" } x || a.a[1]!.op != "c") continue;
+                    bool same(rcfn.Ins y) => y.mn != "lea" && y.ops.Any(o => o.k == "m" && o.@base == l.ops[1].@base && o.index is null && o.disp == l.ops[1].disp);
+                    if (!same(ins[s.k - 1]) && !same(ins[s.k + 1])) continue;
+                    long v = s.dw;
+                    if (pweb.Contains(v) || dfnof(v).Count != 1) continue;
+                    var U = useof(v).Select(u => u.Item1).ToLst();
+                    if (U.Count < 2 || U.Contains(i)) continue;
+                    var (LP, dom) = loops(order.ToDict(j => j, j => goes(j)));
+                    var C = order.Where(d => U.All(u => dom[u].Has(d))).ToLst();
+                    if (C.Count == 0) continue;
+                    long N1 = C.OrderBy(d => dom[d].Count).Last();
+                    if (N1 == i || !dom[N1].Has(i) || LP.Items.Any(h => h.v.Has(N1) && !h.v.Has(i))) continue;
+                    // the base must still be there: x itself, or a copy of it that is never written again
+                    bool once(long w) => pweb.Contains(w) ? dfnof(w).Count == 0 : dfnof(w).Count == 1 && order.Any(j => dom[N1].Has(j) && B[j].S.Contains(dfnof(w)[0].Item3));
+                    N? y = once(x.i) ? x.copy() : null; St? copy = null;
+                    if (y is null) {
+                        var S = B[i].S; long at = S.Index(s);
+                        foreach (var c in S.Where(c => c.kind == "def" && c.e is not null && bare(c.e) is { op: "r" } z && z.i == x.i && once(c.dw))) {
+                            var (f, g) = (min(at, S.Index(c)), max(at, S.Index(c)));
+                            if (!range(f, g).Any(j => S[j].kind == "def" && S[j].dw == x.i)) { (y, copy) = (new N("r", null, x.T, c.dw), c); break; }
+                        }
+                    }
+                    if (y is null) continue;
+                    var T = B[N1].S;
+                    long k = next(range(T.Count).Where(j => T[j].nodes().Any(n => n.op == "r" && n.i == v)), T.Count > 0 && T[-1].kind is "br" or "ret" or "sw" ? T.Count - 1 : T.Count);
+                    a.a[0] = y;
+                    B[i].S.Remove(s);
+                    T.Insert(k, s);
+                    if (copy is not null) {                             // the copy in front of the load: only then is `copy + C` the address the load has (B_e4.txt 3 against B_e6.txt 2)
+                        var S = B[i].S; long at = S.Index(copy), from = next(range(at - 1, -1, -1).Where(j => S[j].kind == "def" && S[j].dw == x.i), -1) + 1;
+                        long to = next(range(from, at).Where(j => S[j].nodes().Any(n => n.op == "r" && n.i == x.i)), at);
+                        S.Remove(copy); S.Insert(to, copy);
+                    }
+                    lates++;
+                    scan();
+                }
+        }
+        /// <summary>`*q = *p; t = *a; *a = *b; *b = t` (std::swap of two members): with `t = *a` written as it is, Schedule 100bf7e0 puts the load of t in front of the store of the statement before it; with the address of a
+        /// in a value of its own (the reference parameter of the expanded function) it stays behind.  So bytes with the load behind that store have the address in a variable</summary>
+        // probe: runs/low/claude/pr/B_cj1.cpp s1 to s3; the way through the scheduler was not followed (not verified in the code)
+        public void swapped() {
+            swaps = 0;
+            if (opts.Get("swp") == "0") return;
+            foreach (long i in order) {
+                var S = B[i].S;
+                for (long p = 1; p + 2 < S.Count; p++) {
+                    var (z, s, u, v) = (S[p - 1], S[p], S[p + 1], S[p + 2]);
+                    if (z.kind != "store" || s.kind != "def" || u.kind != "store" || v.kind != "store" || z.e is not { op: "m" } || s.e is not { op: "m" } a || u.e is not { op: "m" } b || v.e is not { op: "r" } t || t.i != s.dw) continue;
+                    if (s.k <= z.k || dfnof(s.dw).Count != 1 || useof(s.dw).Count != 1 || !like(a, u.dn) || !like(b, v.dn) || a.a.Count == 0 || a.a[0] is not { op: "r" } b0 || a.a.Cut(1).Any(n => n is not null) || a.x.As<Mem>() is not { } d0 || d0.d == 0 || d0.va is not null || d0.so is not null) continue;
+                    var T = (cls[b0.i] == 0 ? 1 : cls[b0.i], 8L);
+                    long w = @new(T);
+                    S.Insert(p, new St("def", w, B(ADD, b0.copy(), C(d0.d, 8), 8, T.Item1), s.k));
+                    N at(N m) => new("m", [new N("r", null, T, w), null], m.T, new Mem(0, 0, null, null));
+                    (s.e, u.d) = (at(a), Val.Of(at(u.dn)));
+                    swaps++; p += 3;
+                }
+            }
+            if (swaps > 0) scan();
+        }
+        /// <summary>how many exchanges of two places got the address of the first one as a value (`swapped`)</summary>
+        public long swaps;
+        /// <summary>`if (c) { mov r,q; mov [m],q } else { .. mov [m],r }`: the copy into r is read by nobody.  The source stores behind the join (`*m = c ? q : ..`): the compiler copied the store into
+        /// both arms, copy propagation reads q in the first one.  Which routine copies it was not identified (not verified in the code); the compiled pair is runs/low/claude/pr/B_e5.txt 0 against 1</summary>
+        // probe: runs/low/claude/pr/B_cj1.cpp j1 to j4
+        public void joinstore() {
+            joins = 0;
+            if (opts.Get("jst") == "0") return;
+            foreach (long i in order.Copy()) {
+                var P = B[i];
+                if (goes(i).Count != 1 || P.next is not long j || P.S.Count == 0 || P.S[-1] is not { kind: "store" } s || s.k < 1 || s.k >= ins.Count || !blk.Has(s.k) || ins[s.k] is not { mn: "mov" } x || x.ops[1] is not { k: "r" } q) continue;
+                foreach (long h in order.Where(h => h != i && goes(h).Count == 1 && B[h].next == j).ToLst()) {
+                    if (B[h].S.Count == 0 || B[h].S[-1] is not { kind: "store" } v || v.k < 1 || v.k >= ins.Count || ins[v.k] is not { mn: "mov" } y || y.ops[1] is not { k: "r" } g || v.e is not { op: "r" } w || !like(v.dn, s.dn) || g.reg == q.reg) continue;
+                    // the copy nobody reads: r = q in the block of the first store
+                    long c = next(range(s.k - 1, B0[blk[s.k]].start - 1, -1).Where(k => ins[k] is { mn: "mov" } m && m.ops[0].k == "r" && m.ops[1].k == "r" && m.ops[0].reg == g.reg && m.ops[1].reg == q.reg), -1);
+                    if (c < 0 || range(c + 1, B0[blk[s.k]].end).Any(k => reads(ins[k]).Contains(g.reg!)) || P.S.Any(z => z.k == c) || useof(w.i).Any(z => z.Item1 != h && !goes(z.Item1).Contains(h) && z.Item1 == j)) continue;
+                    P.S[P.S.Count - 1] = new St("def", w.i, s.e!, s.k);
+                    B[h].S.Pop();
+                    var K = new Blk(max(B.Keys) + 1);
+                    (K.S, K.next, K.term) = ([v], j, P.term);
+                    B[K.id] = K;
+                    P.next = B[h].next = K.id;
+                    order.Insert(max(order.Index(i), order.Index(h)) + 1, K.id);
+                    foreach (long z in order) B[z].succ = goes(z);
+                    foreach (long z in order) B[z].pred = new(order.Where(z2 => B[z2].succ.Contains(z)));
+                    scan();
+                    joins++;
+                    break;
+                }
+            }
+        }
+        /// <summary>how many stores went behind the join of two arms (`joinstore`)</summary>
+        public long joins;
+        /// <summary>how many addresses went to the block of their first read (`lateaddress`)</summary>
+        public long lates;
+        /// <summary>how many addresses went behind the store around them (`between`)</summary>
+        public long betweens;
+        /// <summary>`test r,r; je J; add r,-C; J:`: BuildAddr 10062950 (from AddrModes 10062620) makes a `sub` of variable - constant when the result goes into the same variable, else a `lea`, and LoFinalLower
+        /// prints `lea r,[r-C]` as `add r,-C`.  So the value in front of the subtraction and the one behind it are two variables that came into one register: the conversion of a pointer to a class
+        /// that has the other one as a later base, `p ? (T*)((char*)p - C) : 0`</summary>
+        // probe: runs/low/claude/pr/B_add1.cpp p2, p3, p4, q1 (two variables: add) against p0, p1, q0, q2, r3 (one: sub)
+        public void casts() {
+            if (opts.Get("cast") == "0") return;
+            scan();
+            foreach (long i in list(order)) {
+                var E = B[i];
+                if (E.S.Count != 1 || E.pred.Count != 1 || E.S[0] is not { kind: "def", e: { op: "b" } e } s || s.k < 0 || s.k >= ins.Count || !s.alt.IsNone) continue;
+                long v = s.dw;
+                if (ins[s.k] is not { mn: "add" } x || x.ops[1] is not { k: "i" } im || im.val >= 0 || e.a[0] is not { op: "r" } r || r.i != v || e.a[1]!.op != "c") continue;
+                var P = B[E.pred[0]];
+                if (P.S.Count == 0 || P.S[-1] is not { kind: "br", e: { op: "cmp" } c } || c.i is not (1 or 2) || c.a[0] is not { op: "r" } z || z.i != v || c.a[1] is not { op: "c" } o || (Int)o.x != 0) continue;
+                bool par = pweb.Contains(v); var D = dfnof(v);
+                if (par ? D.Count != 1 || P.id != order[0] || P.pred.Count > 0 : D.Count != 2 || !D.Any(d => d.Item1 == P.id)) continue;
+                long n = @new((cls[v], size[v]));
+                long from = par ? 0 : P.S.Index(D.First(d => d.Item1 == P.id).Item3) + 1;
+                // the new variable is the one behind the subtraction: every read outside of P and E
+                foreach (var u in useof(v)) if (u.Item1 != P.id && u.Item1 != i) u.Item4.x = n;
+                if (from > 0 && range(0, from).Any(q => P.S[q].nodes().Any(m => m.op == "r" && m.i == v))) { foreach (var u in useof(n)) u.Item4.x = v; scan(); continue; }   // a loop leads back here
+                s.d = n;
+                P.S.Insert((int)(P.S.Count - 1), new St("def", n, new N("r", [], z.T, v), P.S[-1].k));
+                casted += 1;
+                scan();
+            }
+        }
+        /// <summary>how many null-checked conversions to a class further up got their second variable (`casts`)</summary>
+        public long casted;
         /// <summary>endings with statements that jumpback() wrote a second time</summary>
         public long again_ends;
         /// <summary>these endings and their copies: whole blocks that FgDoCommonTailMerge 100b4e10 joined, so no other way shares them in the source</summary>
@@ -1328,6 +1561,39 @@ public static partial class rclow {
             }
             scan();
         }
+        /// <summary>`movaps x,[p]` with `movdqa [q],x` as the only reader is the assignment of a struct of 16 bytes whose two sides are aligned to 16: LoMBAssign 10045f80 asks LoIsXmmMbMove 100464e0 and makes
+        /// one `movdqa` of the copy, and legalizing writes the load of such a move with movaps.  A vector value is loaded and stored with instructions of one type (movaps and movaps, movdqa and movdqa)</summary>
+        // probe: runs/low/claude/pr/cp16.cpp (c1, c4 against c3, c6, c8); rc_passes.md 78.6
+        public void blockmoves() {
+            selfs.Clear();
+            if (opts.Get("blk") == "0") return;
+            bool plain(N? n) => n is { op: "m" } && n.T.n == 16 && !n.T.any && (n.mem.so is not long so || atobj(so) is not null);
+            N mb(N n) => new("m", n.a, new Ty(6, 16) { al = true }, n.x) { d = n.d };
+            // two whole objects of the frame are raised to 16 by LoIsXmmMbMove itself; against any other place the object must have been declared so (symbol +0x30 with the mark +0xb & 0x10)
+            void declared(St s) {
+                blocks += 1;
+                long? at(N n) => n.a[0] is null && n.a[1] is null && n.mem.so is long so ? so : null;
+                var (d, e) = (at(s.dn), at(s.e!));
+                if (d is long x && e is long y && d == atobj(x) && e == atobj(y) && objs.Get(x, 0) == 16 && objs.Get(y, 0) == 16) { if (x == y) selfs.Add((order.First(b => B[b].S.Contains(s)), s)); return; }
+                foreach (var n in new[] { s.dn, s.e! }) if (n.mem.so is long o && atobj(o) is long f && f < 0 && mod(o - f, 16) == 0) algn[f] = 16;
+            }
+            bool any = false;
+            foreach (long i in order) {
+                var S = B[i].S;
+                foreach (var s in S.ToLst()) {
+                    if (s.kind != "store" || !plain(s.dn) || s.dn.T.c != 14 || s.k < 0 || s.k >= ins.Count || ins[s.k].mn != "movdqa") continue;
+                    if (s.e is { op: "m" } e && plain(e) && e.T.c == 12) { (s.d, s.e) = (Val.Of(mb(s.dn)), mb(e)); declared(s); continue; }
+                    // the load stands apart: the scheduler has put something between the two
+                    if (s.e is not { op: "r" } r || dfn.Get(r.i, []) is not { Count: 1 } D || use.Get(r.i, []).Count != 1 || D[0].Item1 != i || D[0].Item3.e is not { op: "m" } src || !plain(src) || src.T.c != 12) continue;
+                    long p = S.Index(D[0].Item3), q = S.Index(s);
+                    if (p > q) continue;
+                    if (moves(src, S, p, q)) { s.e = mb(src); s.d = Val.Of(mb(s.dn)); S.Remove(D[0].Item3); any = true; declared(s); }
+                }
+            }
+            if (any) scan();
+        }
+        /// <summary>how many struct assignments of 16 bytes were found (`blockmoves`)</summary>
+        public long blocks;
         /// <summary>a load through a parameter that stands BEHIND the store of this parameter into an own object whose address is handed on: the source reads the member (option mread).  ComputeReachesAndAliases
         /// 101ca080: a parameter never points into the function's own objects, so nothing keeps such a load behind the store and the scheduler takes it first; a pointer loaded from memory may point
         /// to every own object whose address leaves the function anywhere, also later, so the load through the member waits for the store.  The register is used all the same, the member's value is known.
@@ -1783,11 +2049,16 @@ public static partial class rclow {
             var (s, d, va, so) = n.mem;
             var (b, i) = (n.a[0], n.a[1]);
             if (n.op == "m" && b is null && i is null) {
+                if (on(va) && n.T.al && glob(va!.Value, T) is var g) {      // the place is known to be aligned to 16: a symbol declared so
+                    string h = syms[g].hex is { Length: >= 0x62 } y ? y : "00".Times(0x50);
+                    syms[g] = syms[g] with { hex = h.Cut(0, 0x60) + "05" + h.Cut(0x62) };
+                    return [lf(2, T, sym: g, hex: "00".Times(0x3c) + "05000000")];
+                }
                 if (on(va)) return [lf(2, T, sym: glob(va!.Value, T))];
                 if (so is long at) return [lf(2, T, sym: obj(at, T))];
             }
             Lst<rcil.Leaf> @out = [];
-            var o = lf(n.op == "m" ? 6 : 5, n.op == "m" ? T : new Ty(1, 8), @base: 0, index: 0, scale: s, disp: d, msym: 0);
+            var o = lf(n.op == "m" ? 6 : 5, n.op == "m" ? T : new Ty(1, 8), @base: 0, index: 0, scale: s, disp: d, msym: 0, hex: n.op == "m" && n.T.al ? "00".Times(0x3c) + "05000000" : null);
             if (on(va)) o.msym = glob(va!.Value);
             else if (so is long at) {
                 long? e_ = L.atobj(at);
@@ -1862,7 +2133,7 @@ public static partial class rclow {
                 return d.Count > 0 ? d[0] with { p = fresh() } : null;
             }
             if (n.op == "in") {
-                long d = n.x == "sat" ? 0xbb6 : intrinsics().TryGet(n.s, out long k) ? k : throw new rcfn.Unsupported("operation " + n.s);
+                long d = n.x == "sat" ? 0xbb6 : n.x == "s1r" ? 0xbb7 : intrinsics().TryGet(n.s, out long k) ? k : throw new rcfn.Unsupported("operation " + n.s);
                 src = leaves(n.a);
                 Lst<rcil.Leaf> r = T.c != 8 ? [temp(T)] : [];
                 row(0x553, kind: 0x12, src: src, dst: r, ty: ty).intr = d;
@@ -1926,7 +2197,7 @@ public static partial class rclow {
             else if (s.kind == "store") {
                 var q = leaf(s.e!);
                 var D = s.dn;
-                Ty T = new(q[0].size == D.T.n && D.T.c == 0 ? q[0].cls : D.T.c != 0 ? D.T.c : 1, D.T.n);
+                Ty T = new(q[0].size == D.T.n && D.T.c == 0 ? q[0].cls : D.T.c != 0 ? D.T.c : 1, D.T.n) { al = D.T.al };
                 var m = new N(D.op, D.a, T, D.x);
                 row(D.op == "m" && (D.mem.so is long so && L.wonly.Has(so) || s.x == "vol") ? 0x511 : 0x510, src: q, dst: leaf(m),
                     ty: T.c << 12 | T.n);
@@ -2221,7 +2492,7 @@ public static partial class rclow {
         if (A.Has("vain") && L.flip.Count == 0) A["vain"] = ["", "res", "0", "two", "again"];
         foreach (var (k, v) in new[] { ("plain", L.plains != 0), ("prior", L.priors != 0), ("byte", L.bytes1 != 0), ("vol", L.volst != 0), ("rank", L.ranks != 0), ("early", L.early() is not null), ("zero", L.zeros != 0), ("aft", L.afts != 0), ("sext", L.sexts != 0), ("idxv", L.idxs != 0), ("unr", L.fn.unrolls != 0), ("pun", L.punned != 0), ("callto", L.calltos != 0),
                 ("range", L.ranged != 0), ("rmwk", L.rmwd != 0), ("btv", L.bitv != 0), ("nar", L.narrows != 0), ("ret4", L.wide4s != 0),
-                ("own", L.owns != 0), ("link", L.links != 0), ("onpl", L.places != 0), ("twin", L.pairs != 0) })
+                ("own", L.owns != 0), ("link", L.links != 0), ("onpl", L.places != 0), ("twin", L.pairs != 0), ("bad", L.outwards != 0) })
             if (v) A[k] = ["", "0"];                          // rules that are right nearly always
         // option "ques" = 1 writes ?: for two arms that set a variable only the next statement reads (RdrQuestionOp 10112720, see quests). It is no axis of the
         // search: on 16 functions that have the choice it made none exact that was not exact before (2026-12-24, agents/rdr/notes.md)

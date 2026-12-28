@@ -160,6 +160,7 @@ public static partial class rcobj {
             tree = regions(rcscope.settle(rcalt.parse(older(B))), -1).Item1;
             if (rcdtor.on("split")) tree = split(tree);
             if (rcdtor.on("home")) tree = homed(tree);
+            tree = parted(tree);
             unused();
             sig = null;
             used = new();
@@ -534,7 +535,7 @@ public static partial class rcobj {
                         L.SetCut(i, i + 1, r.L);
                         continue;
                     }
-                    if (s.kind == "delete" || s.kind == "ptr" && s.cell <= 0 && isnew(r)) {
+                    if (s.kind == "delete" || s.kind == "ptr" && (s.cell <= 0 || homenew(L, i, r)) && isnew(r)) {
                         if (rcdtor.on("vnew") && i != 0 && voidnew(L, i)) {
                             i -= 1;
                             r = (Region)L[i];
@@ -543,7 +544,9 @@ public static partial class rcobj {
                             i -= 1;
                             r = (Region)L[i];
                         }
-                        L.SetCut(i, null, @new(r, L.Cut(i + 1), later));
+                        var made = @new(r, L.Cut(i + 1), later);
+                        if (s.kind == "ptr" && i > 0 && ordinary(L[i - 1], made, s, r, flat(L.Cut(null, i - 1)) + "\n" + later) is { } plainnew) { L.SetCut(i - 1, null, plainnew); i -= 1; continue; }
+                        L.SetCut(i, null, made);
                         continue;
                     }
                     if (s.kind == "ptr") {                    // a destructor or constructor expanded here
@@ -583,6 +586,40 @@ public static partial class rcobj {
         public static readonly Rx COND = re.compile(@"^if \((?:\(s8\))?([av]\d+) != 0i64\) \{$");
 
         // rcobj.py:502
+        static readonly Rx NUMBERS = re.compile(@"^(?:(?:\(\w+\))?-?\d+(?:i64)?(?:, )?)*$");
+        /// <summary>`new C(args)` with an operator new of its own instead of `new ((void*)p) C(args)`: operator delete with the same extra parameters is the one the cleanup calls, and each of its
+        /// arguments is kept in a cell.  A placement new keeps p twice (pointer and place), an ordinary one once.  Told by the bytes: one store of the pointer into the frame behind the call.  The
+        /// allocation stands in front with constants as arguments and becomes the body of operator new.  Null: not this form (option RCOBJ_ordinary)</summary>
+        Lst<Nd>? ordinary(Nd call, Lst<Nd> made, State s, Region r, string around) {
+            if (!rcdtor.on("ordinary") || !call.line || CALL.match(call.h) is not { } c || !on(c[2]) || !NUMBERS.Is(c[4] ?? "") || !s.cell.IsInt || structs.Count == 0) return null;
+            string p = c.g(2), place = $"new ((void*){p}) ";
+            long k = next(range(made.Count).Where(j => made[j].line && made[j].h.Contains(place)), -1);
+            if (k < 0) return null;
+            string e = made[k].h.Replace(place, "new ");
+            string rest = flat(made.Cut(null, k)) + "\n" + around, behind = flat(made.Cut(k + 1));
+            bool own = e.StartsWith(p + " = ");
+            if (rcscope.word(p, rest) || !own && rcscope.word(p, behind) || rcscope.word(p, own ? e.Cut(p.Length + 3) : e)) return null;
+            long off = (long)s.cell + rceh.depth(va);
+            var G = rccmp.game(va, rctruth.size_of(hex(va)) ?? 0).Select(g => str(g).Words(1)[1]).ToLst();
+            var K = range(G.Count).Where(j => re.match($@"^mov qword ptr \[rsp \+ {hex(off)}\], (\w+)$", G[j]) is not null).ToLst();
+            if (K.Count == 0) return null;                     // (several new expressions of a function share the cell: each of them has to be single)
+            foreach (long q in K) {
+                string g1 = re.match(@".*, (\w+)$", G[q])!.g(1);
+                if (range(max(0, q - 3), min(G.Count, q + 4)).Any(j => j != q && re.match($@"^mov qword ptr \[rsp \+ 0x[0-9a-f]+\], {g1}$", G[j]) is not null)) return null;
+            }
+            string t = structs[-1], two = "static __forceinline void* operator new(size_t, void* q) { return q; } static __forceinline void operator delete(void* p, void* q) {";
+            if (!t.Contains(two)) return null;
+            structs[-1] = t.Replace(two, $"static __forceinline void* operator new(size_t) {{ return (void*){c[3]}({c[4]}); }} static __forceinline void operator delete(void* p) {{");
+            return made.Cut(null, k) + new Lst<Nd> { new Nd(e) } + made.Cut(k + 1);
+        }
+        /// <summary>the pointer `operator new` gave is kept for the cleanup code (operator delete with one argument) in the home cell of a register parameter that needs none: a cell above the
+        /// return address does not say that it is a parameter.  Told by the bytes: the value stored there is the result of the call right in front, and the region starts with its null test
+        /// (option RCOBJ_newhome)</summary>
+        bool homenew(Lst<Nd> L, long i, Region r) {
+            if (!rcdtor.on("newhome") || i == 0 || r.L.Count == 0 || !r.L[0].block || !on(r.at)) return false;
+            string p = CASTS.sub("", r.at!);
+            return re.fullmatch(@"v\d+", p) is not null && COND.match(r.L[0].h) is { } m && m.g(1) == p && L[i - 1].line && CALL.match(L[i - 1].h) is { } c && c[2] == p;
+        }
         public bool isnew(Region r) => any(r.L.Cut(null, 1), n => n.block && COND.Is(n.h));
 
         static readonly Rx GOES = re.compile(@"^(?:return|goto|break|continue|L\d+:)");
@@ -727,7 +764,8 @@ public static partial class rcobj {
         public (long, Lst<Nd>) @object(Lst<Nd> L, long i) {
             var r = (Region)L[i];
             var s = S[r.k];
-            string? v = frame.Items.Where(x => x.v.Item1 <= s.cell && s.cell < x.v.Item1 + x.v.Item2).Select(x => x.k).FirstOrDefault();
+            if (!_named.Has(new Id(s)) && rcdtor.on("nofield") && !frame.Values.Any(x => x.Item1 <= s.cell && s.cell < x.Item1 + x.Item2)) this.var(s);
+            string? v = _named.TryGet(new Id(s), out string own) ? own : frame.Items.Where(x => x.v.Item1 <= s.cell && s.cell < x.v.Item1 + x.v.Item2).Select(x => x.k).FirstOrDefault();
             if (v is null || frame[v].Item1 != s.cell || (on(type.Get(v)) ? type[v] : "{").Contains('{')) throw new Fail("object without a name");
             string D = "FUN_" + s.call!.Cut(2);
             var dt = re.compile($@"^(?:\w+_)?{D}\(\(s8\)&{v}\);$");
@@ -926,7 +964,7 @@ public static partial class rcobj {
             var r = (Region)L[i];
             var s = S[r.k];
             if (on(r.at)) return based(L, i);
-            string? v = frame.Items.Where(x => x.v.Item1 == s.cell).Select(x => x.k).FirstOrDefault();
+            string? v = _named.TryGet(new Id(s), out string own) ? own : frame.Items.Where(x => x.v.Item1 == s.cell).Select(x => x.k).FirstOrDefault();
             if (v is not null)                                // a copy kept for the cleanup alone
                 foreach (long j in range(i - 1, -1, -1)) {
                     var g = L[j].line ? re.match($@"^{v} = (?:\((?:s8|P)\))?([av]\d+);$", L[j].h) : null;
@@ -1126,6 +1164,7 @@ public static partial class rcobj {
     // rcobj.py:986
     public static string raised(string text, long va) {
         if (RAISED is not null) return RAISED(text, va);
+        text = dotted(text, va);
         var p = rceh.parent(va);
         va = p is null ? va : p.Value.Item1;                  // a piece is written by its parent's text
         string? t = rceh.thunk(va);
@@ -1154,6 +1193,14 @@ public static partial class rcobj {
             WHY[va] = F("error: %s %s", errname(e), e.Message.Cut(null, 60));
         }
         string? why = WHY[va];
+        if (why is "value set in an expanded body" && rcdtor.on("placeagain") && places(w) is { } w2) {
+            try {
+                string r = rcscope.classes(new Raise(va, x, w2).text(), va);
+                WHY[va] = null;
+                return r;
+            }
+            catch (Exception e) when (e is not SystemExit) { WHY[va] = why + "; sums again: " + e.Message.Cut(null, 60); }
+        }
         var v = rcdtor.on("novalue") && (VALUES + CALLS).Contains(why!) ? rcscope.novalue(w, CALLS.Contains(why!)) : (Parts?)null;
         if (v is not null) {                                  // what the return gives back is set inside: a function without a value
             try {
@@ -1164,6 +1211,60 @@ public static partial class rcobj {
             catch (Exception e) when (e is not SystemExit) { }
         }
         return flat(text);
+    }
+
+    static readonly Rx DOTS = re.compile(@"(?m)^(extern ""C"" .*\brt_fn\()(.*)\)$"), HOMES = re.compile(@"^mov [dq]word ptr \[rsp(?: \+ (0x[0-9a-f]+|\d+))?\], (rcx|rdx|r8|r9|ecx|edx|r8d|r9d)$"),
+        PUSHED = re.compile(@"^(?:push \w+|sub rsp, (0x[0-9a-f]+|\d+)|mov qword ptr \[rsp(?: \+ (?:0x[0-9a-f]+|\d+))?\], \w+)$"), HOMELEA = re.compile(@"^lea \w+, \[rsp \+ (0x[0-9a-f]+|\d+)\]$");
+    static readonly Lst<Lst<string>> ARG = [["rcx", "ecx"], ["rdx", "edx"], ["r8", "r8d"], ["r9", "r9d"]];
+    /// <summary>a function with `...` that takes the address of its list: the entry stores the last named parameter (its address is taken: va_start) and all register arguments behind it into their
+    /// home cells, and the address of the cell behind the last named one is used (probes A11.cpp v1 to v7).  The text of the lifter has a parameter of its own, or a variable, for that cell: it
+    /// becomes `(PC)&aK + 8` and the parameters behind aK become `...`.  Not when anything else reads one of these cells by name (option RCOBJ_dots)</summary>
+    static string dotted(string text, long va) {
+        if (!rcdtor.on("dots") || DOTS.search(text) is not { } g || g.g(2).Contains("...")) return text;
+        if (rctruth.size_of(hex(va)) is not long size) return text;
+        long sp = 0; bool front = true, lea = false; Set<long> home = [];
+        foreach (var r in rccmp.game(va, min(size, 600))) {
+            string t = str(r).Words(1)[1].Strip();
+            if (front && HOMES.match(t) is { } h) {
+                long i = range(4).First(i => ARG[i].Contains(h.g(2)));
+                if (int64(h[1] ?? "0", 0) - sp == 8 * (i + 1)) home.Add(i);
+                continue;
+            }
+            if (front && PUSHED.match(t) is { } p) { sp += t.StartsWith("push") ? 8 : p[1] is { } z ? int64(z, 0) : 0; continue; }
+            if (home.Count == 0) return text;
+            front = false;
+            if (HOMELEA.match(t) is { } l && int64(l.g(1), 0) - sp == 8 * (home.Min() + 2)) { lea = true; break; }
+        }
+        if (home.Count == 0 || !lea) return text;
+        long k = home.Min(); var par = g.g(2).SplitBy(", ").ToLst();
+        if (home.Count != 4 - k || par.Count <= k || par.Count > 4) return text;
+        string body = text.Cut(g.end()), head = text.Cut(null, g.start());
+        body = re.sub(@"(?m)^\s*(a\d) = \1;\n", m => int64(m.g(1).Cut(1)) >= k ? "" : m[0]!, body);
+        string? list = k < 3 ? $"a{k + 1}" : re.findall(@"(?m)^\s*s8 (v\d+);$", body).Where(v => re.findall($@"\b{v}\b", body).Count == re.findall($@"&{v}\b", body).Count + 1).ToLst() is { Count: 1 } V ? V[0] : null;
+        if (list is null || re.search($@"&{list}\b", body) is null) return text;
+        if (re.search($@"&a{k}\b", body) is not null) return text;           // its address is used for itself: two parameters handed on by reference look the same
+        foreach (long i in range(k + 1, 4)) if (re.findall($@"\ba{i}\b", body).Count != ($"a{i}" == list ? re.findall($@"\(s8\)&a{i}\b", body).Count : 0)) return text;
+        if (k == 3) body = re.sub($@"(?m)^\s*s8 {list};\n", "", body);
+        body = re.sub($@"\(s8\)&{list}\b", $"(s8)((PC)&a{k} + 8)", body);
+        return $"{head}{g[1]}{", ".Join(par.Cut(null, k + 1))}, ...){body}";
+    }
+
+    static readonly Rx PLACE = re.compile(@"^\s*(v\d+) = (?:\(P\))?\(?(\(s8\)a\d+ \+ \d+i64)\)?;$");
+    /// <summary>`v = this + 8` made in the body of an expanded constructor and used behind it as well: each expanded body (and the function itself) worked the address of the member out for itself, the
+    /// value table made one value of the equal sums (HshFindEntry 100a1f20, asked by the sweeps of GlobalOptimize).  So the sum is written at each use again.  Only sums of a parameter nobody sets
+    /// and a constant.  Null: no such variable (option RCOBJ_placeagain)</summary>
+    static Parts? places(Parts w) {
+        var (h, r, par, decl, B) = w;
+        string tx = "\n".Join(B); bool any = false;
+        foreach (string ln in B.ToLst()) {
+            if (PLACE.match(ln) is not { } m) continue;
+            string v = m.g(1), e = m.g(2), a = re.search(@"a\d+", e)!.g(0);
+            if (re.search($@"&{v}\b|&{a}\b|(?m)^\s*{a}(?:\.\w+)* = ", tx) is not null || re.findall($@"(?m)(?:^|[ (;]){v}(?:\.\w+)* = ", tx).Count != 1) continue;
+            B = [.. B.Where(x => x != ln).Select(x => re.sub($@"\b{v}\b", $"({e})", re.sub($@"\(s8\){v}\b", $"({e})", x)))];
+            decl = [.. decl.Where(d => re.search($@"\b{v};$", d) is null)];
+            tx = "\n".Join(B); any = true;
+        }
+        return any ? new Parts(h, r, par, decl, B) : null;
     }
 
     // rcobj.py:1030

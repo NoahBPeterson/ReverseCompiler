@@ -56,9 +56,9 @@ Current performance of the C# reverse compiler (`compilers/msvc2012/rc/`):
 
 | Measure | Result |
 |---|---|
-| Whole reader with search (12 s/function, `g41a–e` 360 functions, `g41f–j` 84 functions above 900 B, 28 December) | **89.4%** of functions (±2.1%), **52.9%** of code bytes (±4.0%); 314 of 360 and 3 of 84 exact |
-| Whole reader by size (< 32, 32–60, 60–120, 120–300, 300–900 B) | 79/80, 80/80, 78/80, 51/60, 26/60 |
-| First text, no search (8,000 random 24–900 B functions, seed 31) | **71.7%** exact |
+| Whole reader with search (12 s/function, `g41a–e` 360 functions, `g41f–j` 84 functions above 900 B, 28 December) | **90.1%** of functions (±2.0%), **54.7%** of code bytes (±4.0%); 318 of 360 and 3 of 84 exact (the 84 were not run again with the rules of the night) |
+| Whole reader by size (< 32, 32–60, 60–120, 120–300, 300–900 B) | 79/80, 80/80, 78/80, 52/60, 29/60 |
+| First text, no search (8,000 random 24–900 B functions, seed 31) | **72.3%** exact |
 | Validation samples (`v42c`, `v42d`, `v42e`; counts only) | 59/60, 48/60, 19/60 |
 | Functions with exception tables (first text, seed 7) | 262 / 400 functions; 224 / 300 cleanup/catch pieces |
 | External projects (11 open-source projects, 3,504 functions, first text) | 47.9% exact |
@@ -112,6 +112,35 @@ Open functions of 900 to 2,048 bytes still have about 13 separate wrong places a
 Part of the gain (34 functions) is the first rule of the kind below: two shifts that did not become one (`rc_passes.md` 78.5).
 
 **Where the open large functions go wrong.** In 52 known functions of 400 bytes and more that stay open after the search, 215 of 332 wrong places hold other instructions, 90 only other registers, 17 the stack frame, 10 the order. What is missing is mostly visible in the bytes, so it can be ranked by frequency on every program without known sources. Seen so far: `abs` on 8 bytes, `switch` as a bit test, conditional moves written as `if`, 64-bit work written as 32-bit, stores into objects whose extent is too small, constants in a register against immediates. Each gets a probe, the routine that decides, and a rule in the lifter.
+
+
+**Missing source forms, first round (28 December, night; `rc_passes.md` 78.6 to 78.15).** The differences were sorted by instruction pairs over all programs, each frequent pair was led back to its routine in the compiler, and the source form behind it was added to the reader. Exact first texts without search, the same functions before and after:
+
+| Set | Functions | Before | Now | Lost |
+|---|---:|---:|---:|---:|
+| Ogre | 1,366 | 787 (57.6 %) | 893 (65.4 %) | 0 |
+| Bullet | 1,434 | 703 (49.0 %) | 806 (56.2 %) | 0 |
+| opengl32sw | 1,489 | 630 (42.3 %) | 686 (46.1 %) | 0 |
+| Boost | 1,372 | 787 (57.4 %) | 821 (59.8 %) | 0 |
+| libfbxsdk | 1,474 | 706 (47.9 %) | 736 (49.9 %) | 0 |
+| Fallout 4, 24 to 900 bytes | 1,500 | 1,062 (70.8 %) | 1,071 (71.4 %) | 0 |
+| Fallout 4, 400 to 2,000 bytes, set used for the search of causes | 400 | 18 (4.5 %) | 36 (9.0 %) | 0 |
+| Fallout 4, 400 to 2,000 bytes, set not looked at for the first rules | 400 | 35 (8.8 %) | 52 (13.0 %) | 0 |
+
+What brought most: loops and objects of expanded containers (Ogre, Bullet), shared ends of arms written in each arm and start values of both arms (large game functions). The six samples are the ones the causes were found on.
+
+The check on functions nobody had looked at (random, seed 83, 24 to 900 bytes, same functions before and after):
+
+| Set | Functions | Before | Now | Lost |
+|---|---:|---:|---:|---:|
+| Ogre | 1,349 | 797 (59.1 %) | 884 (65.5 %) | 0 |
+| Bullet | 1,434 | 693 (48.3 %) | 784 (54.7 %) | 0 |
+| opengl32sw | 1,487 | 657 (44.2 %) | 701 (47.1 %) | 0 |
+| Boost | 1,385 | 795 (57.4 %) | 832 (60.1 %) | 0 |
+| libfbxsdk | 1,484 | 715 (48.2 %) | 742 (50.0 %) | 0 |
+| Fallout 4 | 1,500 | 1,114 (74.3 %) | 1,129 (75.3 %) | 0 |
+
+This check found two faults first (8 functions lost), both repaired: a rule about `T()` handed over on the stack did not ask whether another value explains the register, and the parser all text steps share lost a closing bracket behind `{ B16 v;` (78.15).
 
 Not measured: how many wrong places are only consequences of an earlier one.
 

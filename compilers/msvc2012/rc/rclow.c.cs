@@ -238,6 +238,69 @@ public static partial class rclow {
         }
         /// <summary>how many pairs of shifts were written again at the readers (`shifted`)</summary>
         public long rescaled;
+        /// <summary>`lea r,[x*2, 4, 8]` with several readers.  BuildAddr 10062950 (from AddrModes 10062620) makes a product by 2, 4 or 8 a shift when it is copied to a temporary that is
+        /// not read in an address, and a `lea` when it is copied directly into one that is.  A variable of the source stands behind such a temporary (product -> temporary -> variable): it becomes `shl`, and
+        /// LateGlobalOptimize 1007bac0 puts that into the memory operands as [b + x*8].  The `lea` that stayed is the value the common subexpressions made: the source wrote
+        /// `x * 8` (an index) at each reader.  Only when x itself is no variable that lives on (then its product is a `lea` in both forms)</summary>
+        // probe: runs/low/claude/pr/B_lea9.cpp (m1 variable, m2 written twice), lists in front of and behind the two passes
+        public void indexes() {
+            if (opts.Get("scl") == "0") return;
+            bool all1 = opts.Get("scl") == "all", ch = false;
+            scan();
+            foreach (long i in order) {
+                var S = B[i].S;
+                for (long p = 0; p < S.Count; p++) {
+                    var s = S[p];
+                    if (s.kind != "def" || s.e is null || pweb.Contains(s.dw) || s.k < 0 || s.k >= ins.Count || dfnof(s.dw).Count != 1) continue;
+                    var x = ins[s.k];
+                    if (x.mn != "lea" || Py.on(x.ops[1].@base) || !Py.on(x.ops[1].index) || x.ops[1].disp != 0) continue;
+                    var U = useof(s.dw);
+                    if (U.Count < 2 || any(s.nodes(), n => n.op is "m" or "call" or "in" or "sel")) continue;
+                    var R = s.nodes().Where(n => n.op == "r").ToLst();
+                    if (R.Count == 0 || any(R, n => dfnof(n.i).Count != (pweb.Contains(n.i) ? 0 : 1))) continue;           // written again somewhere: the readers may see another value
+                    if (!all1 && s.e.op == "b" && s.e.a[0]!.op == "r" && !pweb.Contains(s.e.a[0]!.i)) continue;             // x is a variable
+                    foreach (var u in U) {
+                        var T = u.Item4.T;
+                        u.Item4.set(s.e.copy());
+                        if (T.c != 0) u.Item4.T = T;
+                    }
+                    S.Del(p--);
+                    reindexed += 1; ch = true;
+                }
+            }
+            if (ch) scan();
+        }
+        /// <summary>how many products were written again at their readers (`indexes`)</summary>
+        public long reindexed;
+        /// <summary>`w = x + a; a = a + 1; x = w & m` with x and w in one register: the source changed one variable twice, `x += a++; x &= m`.  A second variable costs copies (x -> w, w -> x), and
+        /// NColPrioritizeCandidates 10184d70 divides by the length of a life, copies counted: they are joined afterwards, but every life across them comes later in the order and may take another register</summary>
+        // probe: runs/low/claude/pr/B_dec7a.cpp (second variable), B_dec7b.cpp (one): order of the lives from the allocator's records (rcncol)
+        public void stepped2() {
+            if (opts.Get("one") == "0") return;
+            bool ch = false; scan();
+            foreach (long i in order) {
+                var S = B[i].S;
+                for (long p = 0; p + 1 < S.Count; p++) {
+                    var s = S[p];
+                    if (s.kind != "def" || s.e is not { op: "b" } || pweb.Contains(s.dw) || !s.alt.IsNone || dfnof(s.dw).Count != 1) continue;
+                    var U = useof(s.dw);
+                    if (U.Count != 1 || U[0].Item1 != i) continue;
+                    var q = U[0].Item3; long j = S.Index(q);
+                    if (j <= p + 1 || q.kind != "def" || q.e is not { op: "b" } || q.dw == s.dw || !q.alt.IsNone) continue;
+                    long v = q.dw;
+                    if (size[v] != size[s.dw] || cls[v] == 5 || !any(s.nodes(), n => n.op == "r" && n.i == v)) continue;                          // x itself goes into w
+                    if (range(p + 1, j + 1).Any(z => S[z].nodes().Any(n => n.op == "r" && n.i == v) || z < j && S[z].kind == "def" && S[z].dw == v)) continue;
+                    if (s.k < 0 || q.k >= ins.Count || q.k < 0 || s.k >= ins.Count || ins[s.k].ops.Count == 0 || ins[q.k].ops.Count == 0 || ins[s.k].ops[0] is not { k: "r" } r1 || ins[q.k].ops[0] is not { k: "r" } r2 || r1.reg != r2.reg) continue;
+                    s.d = v;
+                    var T = U[0].Item4.T;
+                    U[0].Item4.x = v; U[0].Item4.T = T;
+                    onevar += 1; ch = true;
+                }
+            }
+            if (ch) scan();
+        }
+        /// <summary>how many second variables became the first one again (`stepped2`)</summary>
+        public long onevar;
         /// <summary>`lea r,[b+i*S+C]` whose only reader is the base of a memory operand: GoptSingleUseCopyProp 1010c770 and AddrModes
         /// 10062620 would have put the address into the operand.  They did not: the value had a second reader then (a test of
         /// the pointer that went later), so it was a variable of its own</summary>
@@ -257,6 +320,8 @@ public static partial class rclow {
         // rclow.py:4334
         public Dict<long, long> zerostores() {
             Dict<long, long> @out = new();
+            bool wide = opts.Get("zfar") != "0", hands = any(sts(), s => s.kind == "ret" && s.e is not null);
+            joinz.Clear();
             foreach (var b in fn.blocks)
                 for (long k = b.start; k < b.end; k++) {
                     var x = ins[k];
@@ -289,9 +354,69 @@ public static partial class rclow {
                         break;
                     }
                     if (ok && S.Count > 0 && (S.Count == 1 && S[0].Item2 != 2 || all(S, t => t.Item2 == 1))) @out.Update(S);
+                    else if (wide && zerolife(k, r, hands) is { Count: > 0 } L) {
+                        long big = L.Count(t => t.Item2 >= 4), w2 = L.Count(t => t.Item2 == 2);
+                        if (w2 > 0 || big > 1) continue;
+                        if (big == 1 && halves(k, r) is { Count: > 0 } P) { foreach (long p in P) joinz.Add(p); continue; }
+                        if (big == 0) @out.Update(L);
+                        else if (L.Count == 1 || L.Where(t => t.Item2 >= 4).All(t => t.Item1 == L[0].Item1)) @out.Update(L.Where(t => t.Item2 >= 4));
+                        else @out.Update(L.Where(t => t.Item2 == 1));
+                    }
                 }
             return @out;
         }
+        /// <summary>stores of 8 bytes that were two of 4, one of them 0</summary>
+        readonly Set<long> joinz = [];
+        /// <summary>option zfar: the same over the whole life of the register.  {(instruction, size)} of the stores out of r = 0 made at k when nothing else reads it and no other value of r
+        /// reaches one of them; null otherwise.  In rax at a return it is no result when the function hands nothing back</summary>
+        Lst<(long, long)>? zerolife(long k, string r, bool hands) {
+            Lst<(long, long)> S = []; Set<long> seen = []; Lst<long> todo = [k + 1];
+            while (todo.Count > 0) {
+                long j = todo.Pop();
+                for (var b = B0[blk[min(j, ins.Count - 1)]]; ; j++) {
+                    if (j >= b.end) {
+                        foreach (long q in b.succ) if (seen.Add(q)) todo.Add(B0[q].start);
+                        break;
+                    }
+                    var y = ins[j];
+                    if (j == k) return null;
+                    if (fn.eh is not null && fn.eh.cell is not null && fn.eh.cell.TryGet(j, out var cell) && cell.Item1 == r) { S.Add((j, cell.Item2)); continue; }      // a cell of the compiler
+                    if (y.mn == "ret") { if (r == "rax" && hands) return null; break; }
+                    if (y.mn == "mov" && y.ops[0].k == "m" && y.ops[1].k == "r" && y.ops[1].reg == r && !(r == y.ops[0].@base || r == y.ops[0].index)) {
+                        S.Add((j, fdiv(y.ops[1].w, 8)));
+                        continue;
+                    }
+                    if (y.mn == "call") { if (r is "rcx" or "rdx" or "r8" or "r9") return null; break; }
+                    if (y.mn == "xor" && y.ops[0].k == "r" && y.ops[0].reg == r && y.ops[1].k == "r" && y.ops[1].reg == r) break;
+                    if (reads(y).Has(r)) return null;
+                    if (written(y).Contains(r)) break;
+                }
+            }
+            foreach (var (s, _) in S) {                                    // a store in a loop the zero stands in front of: its uses weigh more, one is enough
+                Set<long> round = []; Lst<long> next_ = [.. B0[blk[s]].succ];
+                while (next_.Count > 0) {
+                    long q = next_.Pop();
+                    if (q == blk[s]) return null;
+                    if (q != blk[k] && round.Add(q)) next_.Extend(B0[q].succ);
+                }
+            }
+            foreach (var (s, _) in S) {                                    // every way back from the store ends at k
+                Set<long> back = []; Lst<(long, long)> ways = [(blk[s], s - 1)];
+                while (ways.Count > 0) {
+                    var (i, j) = ways.Pop();
+                    while (j >= B0[i].start && !written(ins[j]).Contains(r)) j--;
+                    if (j >= B0[i].start) { if (j != k) return null; continue; }
+                    if (B0[i].pred.Count == 0) return null;
+                    foreach (long q in B0[i].pred) if (back.Add(q)) ways.Add((q, B0[q].end - 1));
+                }
+            }
+            return [.. S.OrderBy(t => t.Item1)];
+        }
+        /// <summary>8-byte stores of a constant whose upper half is 0 in the block of the zero k and behind it: PpSsaCombineStores 1007de40 made them of `a = C; b = 0;`, that 0 is the
+        /// second user the register needs (probes A4.cpp f4_, f5, f6)</summary>
+        Lst<long> halves(long k, string r) => [.. range(k + 1, B0[blk[k]].end).Where(j => ins[j] is { mn: "mov" } y && y.ops[0].k == "m" && y.ops[0].w == 64 && y.ops[1].k == "i" && y.ops[1].val > 0 && y.ops[1].val < 1L << 31)];
+        /// <summary>is a part of the own place at o written by itself?  `T x = T(); x.a = ..;`: the whole was cleared in front of it (option zpart)</summary>
+        bool inpart(long o, long n) => any(sts(), s => s.kind == "store" && s.dn is { op: "m" } m && m.mem.so is long p && o <= p && p < o + n && m.T.n < n && m.a[0] is null && m.a[1] is null);
         // rclow.py:4373
         public void cleared() {
             clears = 0;
@@ -308,11 +433,19 @@ public static partial class rclow {
                 }
             if (opts.Get("mset") == "0") return;
             var Z = zerostores();
+            if (joinz.Count > 0)
+                foreach (long i in order)
+                    B[i].S = [.. B[i].S.SelectMany(s => {
+                        if (s.kind != "store" || !joinz.Has(s.k) || s.x == "vol" || s.dn is not { op: "m" } m || m.T.n != 8 || s.e is not { op: "c" } e || m.a[1] is not null) return (Lst<St>)[s];
+                        var (sc, d, va, so) = m.mem;
+                        return [.. new long[] { 0, 1 }.Select(j => new St("store", Val.Of(new N("m", m.a.Select(y => y?.copy()), (m.T.c, 4),
+                            so is not null ? new Mem(sc, d, va, so + 4 * j) : Py.on(va) ? new Mem(sc, d, va + 4 * j, so) : new Mem(sc, d + 4 * j, va, so))), new N("c", null, (e.T.c, 4), j == 0 ? e.x : 0), s.k, s.x))];
+                    })];
             if (Z.Count > 0)
                 foreach (var s in sts()) {
                     long? n = Z.TryGet(s.k, out long z) ? z : null;
                     if (s.kind != "store" || n is null || s.x == "vol" || s.e!.op != "c" || Py.on(s.e.x) || s.dn.T.n != n ||
-                        s.dn.op != "m" || s.dn.mem.so is long o && (wonly.Has(o) || !seen(o))) continue;
+                        s.dn.op != "m" || s.dn.mem.so is long o && (wonly.Has(o) || !seen(o)) && !(opts.Get("zpart") != "0" && !wonly.Has(o) && inpart(o, s.dn.T.n))) continue;
                     var a = s.dn.mem.so is null ? address(new N("ea", s.dn.a, (0, 8), s.dn.x)) : new N("sa", null, (1, 8), s.dn.mem.so);
                     (s.kind, s.e, s.d) = ("eff", new N("in", [a, C(0, 4), C(n.Value, 8)], (8, 0), "memset"), default);
                     clears += 1;
@@ -370,20 +503,44 @@ public static partial class rclow {
                 foreach (var (p, s) in enumerate(B[i].S))
                     foreach (var n in s.nodes()) {
                         if (n.op != "cmp" || n.T.c == 5 || n.T.n != 1) continue;
-                        long top = n.T.c == 1 ? 7 : 8; Lst<(long v, N? q)?> W = [];
+                        long top = n.T.c == 1 && !(n.i is 1 or 2) ? 7 : 8; Lst<(long v, N? q)?> W = []; Lst<St> own = [];
                         foreach (var q in n.a) {
                             if (q!.op == "c") {
                                 long v = (long)((Int)q.x & 255);
                                 W.Add(bitlen(v) <= top ? (v, null) : null);
                             } else if (q.op == "cv" && q.a[0]!.T.c is 0 or 1 or 2 && q.a[0]!.T.n is 4 or 8 && topbits(q.a[0]!, i, p) <= top) W.Add((0, q.a[0]));
+                            // `mov eax,[m]; and al,K; cmp al,P`: here the `and` was cut as well (one reader, a compare with 0 or with a single bit that is not K), the load was not: the place has 4 bytes
+                            else if (q.op == "b" && q.i == AND && q.T.n == 1 && n.i is 1 or 2 && q.a[1] is { op: "c" } K && q.a[0] is { op: "cv" } low && low.a[0] is { op: "m" } M4 && M4.T.n == 4 && M4.T.c != 5 &&
+                                     n.a.FirstOrDefault(z => z!.op == "c") is { } P && ((Int)P.x & 255) is var pv && ((long)pv & ((long)pv - 1)) == 0 && pv != ((Int)K.x & 255))
+                                W.Add((0, B(AND, M4, C((Int)K.x & 255, 4), 4)));
+                            // the value in a variable of its own, cut to the byte this compare reads
+                            else if (q.op == "r" && q.T.n == 1 && dfnof(q.i) is { Count: 1 } D && D[0].Item1 == i && D[0].Item2 < p && D[0].Item3 is { kind: "def", e: { op: "cv" } } d && d.e.a[0]!.T.c is 0 or 1 or 2 &&
+                                     d.e.a[0]!.T.n is 4 or 8 && topbits(d.e.a[0]!, i, D[0].Item2) <= top && sts().Sum(t => t.nodes().Count(x => x.op == "r" && x.i == q.i)) == 1) {
+                                var wide = q.copy(); wide.T = d.e.a[0]!.T; own.Add(d); W.Add((0, wide));
+                            }
                             else W.Add(null);
                         }
                         if (any(W, q => q is null) || all(W, q => q!.Value.q is null) || set(W.Where(q => q!.Value.q is not null).Select(q => q!.Value.q!.T.n)).Count > 1) continue;
                         long z = next(W.Where(q => q!.Value.q is not null).Select(q => q!.Value.q!.T.n));
+                        foreach (var d in own) { d.e = d.e!.a[0]; size[d.dw] = d.e!.T.n; }
                         n.a = [.. W.Select(t => t!.Value.q is null ? new N("c", null, (n.T.c, z), t.Value.v) : t.Value.q)];
                         n.T = (n.T.c, z);
                         squeezes += 1;
                     }
+        }
+        /// <summary>`mov eax,[m]; shr rax,n` (also `sar`, `bt rax,n`), of which only bits below 32 are read: the place has 8 bytes.  The size pass reads a memory operand narrower, but never cuts an 8-byte shift to 4
+        /// (SmdResizeWorthIt 10142330: of 8 bytes to 4 only add, sub, mul, and, or, xor and moves); the shift of a 4-byte place that was widened is `shr eax,n` (probes shr2.cpp, shr3.cpp: 13 spellings each).
+        /// Option wfld</summary>
+        public void widefields() {
+            if (opts.Get("wfld") == "0") return;
+            static bool low(N q) => q.op == "cv" && q.T.n == 8 && q.T.c != 5 && q.a[0] is { op: "m" } m && m.T.n == 4 && m.T.c != 5 && (q.T.c == 2 || m.T.c == 2);
+            static void open(N q, long c) { var m = q.a[0]!.copy(); m.T = (c == 1 ? 1 : 2, 8); q.set(m); }
+            foreach (var s in sts())
+                foreach (var n in s.nodes().ToLst()) {
+                    if (n.op == "b" && n.i == AND && n.T.n == 8 && n.a[1]!.op == "c" && bitlen((long)((Int)n.a[1]!.x & 0x7fffffffffffffff)) <= 32 && low(n.a[0]!) && ins[s.k].mn != "call") { open(n.a[0]!, 2); continue; }
+                    long have = n.op == "cv" && n.T.c != 5 ? n.T.n * 8 : n.op == "b" && n.i == AND && n.a[1]!.op == "c" ? bitlen((long)((Int)n.a[1]!.x & 0x7fffffffffffffff)) : 99;
+                    if (have <= 32 && n.a[0] is { op: "b" } h && h.i == SHR && h.T.n == 8 && h.a[1]!.op == "c" && h.a[1]!.i + have <= 32 && low(h.a[0]!)) open(h.a[0]!, h.T.c);
+                }
         }
         /// <summary>`xor eax,eax; cmp ..; setcc al; ret`: the register is cleared for a result that is widened to int (`return a == b`
         /// in C++ is made as int); a byte result has no use for it.  The text writes the way over int down.
@@ -551,6 +708,31 @@ public static partial class rclow {
             (p.succ, j.succ) = (goes(q), goes(j.id));
             return true;
         }
+        /// <summary>`cdq; xor eax,edx; sub eax,edx` (`cqo` with 8 bytes): CgiAbs 101ad480 writes these three for the intrinsics 0xf and 0x32f, that is abs(x), _abs64(x) and `x < 0 ? -x : x`, which
+        /// MscQuestionToAbs 1018ed30 makes into them.  `(x ^ (x >> 31)) - (x >> 31)` written out keeps its shift: `sar r,31`.  So the mask must come from cdq / cqo</summary>
+        // probe: runs/low/claude/pr/B_c6.cpp a1 to a6
+        public bool absolute() {
+            if (opts.Get("abs") == "0") return false;
+            foreach (long i in order)
+                foreach (var s in B[i].S)
+                    foreach (var n in s.nodes()) {
+                        if (n.op != "b" || n.i != SUB || n.a[0]!.op != "b" || n.a[0]!.i != XOR || n.a[1]!.op != "r" || n.T.n is not (4 or 8)) continue;
+                        var (x, m) = (n.a[0]!, n.a[1]!);
+                        var D = dfnof(m.i);
+                        if (D.Count != 1 || pweb.Contains(m.i) || D[0].Item3 is not { kind: "def" } d || ins[d.k].mn is not ("cdq" or "cqo") || useof(m.i).Count != 2) continue;
+                        N? v = x.a[0]!.op == "r" && x.a[0]!.i == m.i ? x.a[1] : x.a[1]!.op == "r" && x.a[1]!.i == m.i ? x.a[0] : null;
+                        if (v is null || d.e! is not { op: "b" } sh || sh.i != SHR || sh.T.n != n.T.n || !(sh.a[0]! is { op: "r" } z ? v.op == "r" && z.i == v.i : v.op != "r" && like(sh.a[0]!, v))) continue;
+                        n.set(new N("in", [v], (1, n.T.n), n.T.n == 8 ? "_abs64" : "abs"));
+                        B[D[0].Item1].S = [.. B[D[0].Item1].S.Where(q => !ReferenceEquals(q, d))];
+                        absd += 1;
+                        return true;
+                    }
+            return false;
+        }
+        /// <summary>the same expression, the class of its top aside</summary>
+        static bool like(N a, N b) => a.op == b.op && Equals(a.x, b.x) && a.T.n == b.T.n && a.a.Count == b.a.Count && a.a.Zip(b.a).All(q => repr(q.Item1!) == repr(q.Item2!));
+        /// <summary>how many absolute values were read (`absolute`)</summary>
+        public long absd;
         /// <summary>the comparison goes to the jumps and choices that read it, operands in memory first into a variable</summary>
         // rclow.py:4513
         public bool flagfold() {
@@ -607,6 +789,7 @@ public static partial class rclow {
                 slotof();
                 if (fold()) continue;
                 if (flagfold()) continue;
+                if (absolute()) continue;
                 break;
             }
         }
@@ -997,7 +1180,8 @@ public static partial class rclow {
             }
         }
         /// <summary>constant stores that were joined (PpSsaCombineStores 1007de40: two neighbours of one size become one store, in the
-        /// place of the first: PpSsaBlockSIMD 1007e0e0 lines 64-71); bit tests and remainders that would look different had they been written as masks</summary>
+        /// place of the first: PpSsaBlockSIMD 1007e0e0 lines 64-71).  A place in the frame is joined like any other (option fsplit; probe A1.cpp f1, f7, f8
+        /// against f2): only a word written as an immediate, or a place that is not aligned for its size; bit tests and remainders that would look different had they been written as masks</summary>
         // rclow.py:4967
         public void unmerge() {
             bool full = opts.Get("split") == "1";
@@ -1009,16 +1193,19 @@ public static partial class rclow {
                 var (sc, disp, va, so) = m.mem;
                 var x = s.k < ins.Count ? ins[s.k] : null;
                 long at = m.a[0] is null ? (va ?? 0) + disp : disp;
-                if (e.op != "c" || n is not (2 or 4 or 8) || so is not null || m.a[1] is not null || m.T.c == 5) return [s];
+                bool frame = so is not null;
+                if (frame && opts.Get("fsplit") == "0") return [s];
+                if (frame) at = so!.Value + disp;
+                if (e.op != "c" || n is not (2 or 4 or 8) || frame && so >= PUN || m.a[1] is not null || m.T.c == 5) return [s];
                 bool imm = n == 2 && x is not null && x.mn == "mov" && x.ops[0].k == "m" && x.ops[0].w == 16 && x.ops[1].k == "i";
-                wide8 += n == 8 ? 1 : 0;
-                if (!(imm || mod(at, n) != 0 || full && n == 8)) return [s];
+                wide8 += n == 8 && !frame ? 1 : 0;
+                if (!(imm || mod(at, n) != 0 || full && n == 8 && !frame)) return [s];
                 long h = fdiv(n, 2);
                 Int v = (Int)e.x & Py.mask(8 * n);
                 Lst<St> @out = [];
                 foreach (long j in (long[])[0, 1]) {
                     long w = sx(shr(v, 8 * h * j) & Py.mask(8 * h), h);
-                    Mem a = Py.on(va) ? new(sc, disp, va + h * j, so) : new(sc, disp + h * j, va, so);
+                    Mem a = frame ? new(sc, disp, va, so + h * j) : Py.on(va) ? new(sc, disp, va + h * j, so) : new(sc, disp + h * j, va, so);
                     @out += split(new St("store", Val.Of(new N("m", m.a.Select(y => y?.copy()), (m.T.c, h), a)), new N("c", null, (e.T.c, h), w), s.k, s.x));
                 }
                 return @out;
@@ -1422,28 +1609,109 @@ public static partial class rclow {
             foreach (var b in B) V += [.. V.Select(v => v + b & top)];
             return (t.a[0]!, sorted(V.Select(v => sx(v, n))), n);
         }
+        /// <summary>the third form of BtCodeGen 10043d60 (BtOptimalSplit 100436f0, written by BtCodeGenBasedOnMatch 10043370): `w = v - base; w above the highest bit of the mask -> out; bt mask, w`.  The set is
+        /// base plus the number of every bit of the mask; base is 0 when the lowest value is not negative and the highest below 64.  The source is a chain of equality tests or the cases of a switch: which one and in
+        /// which order does not show.  A test `(mask >> x) & 1` written in the source stays `shr; test` (PpGenBitTest 10080fb0 wants the 1 shifted), so `bt constant,r` behind the range test proves the pass.
+        /// </summary>
+        // probe: runs/low/claude/pr/B_c6.cpp b1, b4, b5
+        Mask? maskset(Blk b) {
+            if (opts.Get("mask") == "0" || b.S.Count == 0 || b.S[-1] is not { kind: "br" } s || b.next is not long nx || s.e!.op != "cmp" || s.e.a.Count != 2 || s.e.a[1]!.op != "c" || s.e.T.c != 2 || s.e.i is not (4 or 5)) return null;
+            var (m, o) = s.e.i == 4 ? (nx, (long)s.x) : ((long)s.x, nx);
+            if (m == o || !B.Has(m) || B[m].S.Count != 1 || B[m].S[0] is not { kind: "br" } t || B[m].next is not long mx || order.Count(i => goes(i).Contains(m)) != 1) return null;
+            if (t.e!.op != "cmp" || t.e.i is not (1 or 2) || t.e.a[1]!.op != "c" || Py.on(t.e.a[1]!.x) || t.e.a[0]! is not { op: "b" } q || q.i != AND) return null;
+            N? mask = null, by = null;
+            if (q.a[0]!.op == "c" && q.a[1]! is { op: "b" } l && l.i == SHL && l.a[0]!.op == "c" && (Int)l.a[0]!.x == 1) (mask, by) = (q.a[0], l.a[1]);
+            else if (q.a[1]!.op == "c" && (Int)q.a[1]!.x == 1 && q.a[0]! is { op: "b" } r && r.i == SHR && r.a[0]!.op == "c") (mask, by) = (r.a[0], r.a[1]);
+            if (mask is null || by is null) return null;
+            var (yes, no) = t.e.i == 2 ? ((long)t.x, mx) : (mx, (long)t.x);
+            if (no != o || yes == no) return null;
+            // the instruction in front of `bt` that widens the number tells its sign
+            long at = next(range(B0[blk[t.k]].start, t.k + 1).Where(k => ins[k].mn == "bt"), -1), c = 0;
+            if (at < 0 || ins[at].ops[1].k != "r") return null;
+            for (long k = at - 1; k >= B0[blk[t.k]].start; k--)
+                if (written(ins[k]).Contains(ins[at].ops[1].reg!)) {
+                    c = ins[k].mn is "movsxd" or "movsx" ? 1 : ins[k].mn == "movzx" || ins[k].mn == "mov" && ins[k].ops[1].k == "r" ? 2 : 0;
+                    break;
+                }
+            // .. or the load of the value itself, followed back over what is taken off (`movzx ecx,[p]; lea eax,[rcx-base]`, `sub al,base`)
+            if (c == 0) {
+                string g = ins[at].ops[1].reg!; long bk = blk[t.k];
+                for (long k = at - 1, left = 40; left > 0; k--, left--) {
+                    if (k < B0[bk].start) {
+                        if (B0[bk].pred.Count != 1 || B0[B0[bk].pred[0]].end > B0[bk].start) break;
+                        bk = B0[bk].pred[0]; k = B0[bk].end - 1;
+                    }
+                    if (!written(ins[k]).Contains(g)) continue;
+                    var y = ins[k];
+                    if (y.mn is "movzx" or "movsx" or "movsxd") { c = y.mn == "movzx" ? 2 : 1; break; }
+                    if (y.mn == "lea" && y.ops[1].index is null && y.ops[1].@base is string g1 && g1 is not ("rsp" or "rip")) g = g1;
+                    else if (y.mn == "mov" && y.ops[1].k == "r") g = y.ops[1].reg!;
+                    else if (!(y.mn is "add" or "sub" && y.ops[1].k == "i" || y.mn is "inc" or "dec")) break;
+                }
+            }
+            static N bare(N e) { while (e.op is "cv" or "bits") e = e.a[0]!; return e; }
+            var (v, u) = (bare(s.e.a[0]!), bare(by));
+            if (v.op == "r" ? u.op != "r" || u.i != v.i : repr(v) != repr(u)) return null;
+            Int hi = (Int)s.e.a[1]!.x, M = (Int)mask.x & Py.mask(8 * q.T.n), @base = 0;
+            if (hi >= 8 * q.T.n || M == 0 || bitlen(M) - 1 != hi) return null;                // the range test ends at the highest bit
+            long n = s.e.a[0]!.T.n; St? diff = null;
+            if (v.op == "r" && !pweb.Contains(v.i) && dfnof(v.i) is { Count: 1 } D && useof(v.i).Count == 2 && b.S.Contains(D[0].Item3) && D[0].Item3.e is { } de) {   // v - base, a value made for the two tests
+                de = bare(de);
+                if (de.op == "b" && de.i is ADD or SUB && de.a[1]!.op == "c") {
+                    @base = de.i == ADD ? -(Int)de.a[1]!.x : (Int)de.a[1]!.x;
+                    if ((M & 1) == 0) return null;                                            // the lowest value is the base
+                    (v, diff) = (de.a[0]!, D[0].Item3);
+                }
+            }
+            while (v.op == "cv" && v.T.n >= n && v.a[0]!.T.n >= n && v.a[0]!.T.c != 5) v = v.a[0]!;       // the low bytes of a widened value are the value
+            Lst<long> V = [.. range((long)hi + 1).Where(k => (shr(M, k) & 1) != 0).Select(k => sx(@base + k & Py.mask(8 * n), n))];
+            return new(v, V, n, c, m, yes, no, diff);
+        }
+        /// <summary>a bit test by a mask: variable or expression, values, bytes, class, block of the bit test, way of the set, other way, the statement that takes the base off</summary>
+        sealed record Mask(N e, Lst<long> V, long n, long c, long m, long yes, long no, St? diff);
+        /// <summary>how many masks were read back</summary>
+        public long masks;
+
         /// <summary>the bit-test pass (btopt 10102b70, once behind the sweeps) looks at a chain of blocks that compare one variable
         /// with constants and leave it by two ways, works out the set of values of one way and asks for all of them at once.
         /// Any chain with the same set gives the same code: equality tests one after the other</summary>
         // rclow.py:5388
         public void bitsets() {
             foreach (long i in order.Copy()) {
+                if (!order.Contains(i)) continue;             // the bit test of a mask, gone with its range test
                 var b = B[i];
                 var s = b.S.Count > 0 ? b.S[-1] : null;
                 var q = s is not null && s.kind == "br" && b.next is not null && s.x != b.next ? values(s.e!) : null;
-                if (q is null) continue;
-                var (e, V, n) = q.Value;
-                var (yes, no) = s!.e!.i == 1 ? ((long)s.x, b.next!.Value) : (b.next!.Value, (long)s.x);
+                var w0 = q is null ? maskset(b) : null;
+                if (q is null && w0 is null) continue;
+                var (e, V, n) = q ?? (w0!.e, w0.V, w0.n);
+                var (yes, no) = q is null ? (w0!.yes, w0.no) : s!.e!.i == 1 ? ((long)s.x, b.next!.Value) : (b.next!.Value, (long)s.x);
+                long cl = w0?.c ?? 0;
+                if (w0 is not null) {
+                    masks += 1;
+                    order = [.. order.Where(j => j != w0.m)];
+                    B.Pop(w0.m);
+                    if (w0.diff is { } d) {
+                        if (e.op == "r" && dfnof(e.i).Count + (pweb.Contains(e.i) ? 1 : 0) <= 1) b.S.Remove(d);
+                        else (d.e, e) = (e, new N("r", null, (0, n), d.d));           // the value itself stays in the variable that held the difference
+                    }
+                }
                 b.S.Pop();
                 if (e.op != "r") {
                     long w = @new((0, n));
-                    b.S.Add(new St("def", w, e.copy(), s.k));
+                    b.S.Add(new St("def", w, e.copy(), s!.k));
                     e = new N("r", null, (0, n), w);
                 }
                 sets += 1;
-                foreach (var (k, v) in enumerate(V)) {
-                    bool last = k == V.Count - 1;
-                    b.S.Add(new St("br", default, new N("cmp", [e.copy(), C(v, n)], (0, n), last ? 2 : 1), s.k, last ? no : yes));
+                Lst<(long, long)> runs = [];                  // mask=run: three and more neighbours as a range (two order tests).  Not the default: six functions, all with more rows than one test per value
+                foreach (long v in V)
+                    if (w0 is not null && opts.Get("mask") == "run" && runs.Count > 0 && runs[-1].Item2 + 1 == v) runs[-1] = (runs[-1].Item1, v);
+                    else runs.Add((v, v));
+                runs = [.. runs.SelectMany(q => q.Item2 - q.Item1 >= 2 ? [q] : range(q.Item1, q.Item2 + 1).Select(v => (v, v)))];
+                foreach (var (k, (v, v2)) in enumerate(runs)) {
+                    bool last = k == runs.Count - 1;
+                    b.S.Add(v < v2 ? new St("br", default, new N("cmp", [e.copy(), C(v, n), C(v2, n)], (cl == 0 ? 1 : cl, n), last ? 4 : 5), s!.k, last ? no : yes)
+                        : new St("br", default, new N("cmp", [e.copy(), C(v, n)], (cl, n), last ? 2 : 1), s!.k, last ? no : yes));
                     if (last) b.next = yes;
                     else {
                         var x = new Blk(max(B) + 1);

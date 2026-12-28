@@ -16,6 +16,12 @@ public static partial class rcjoin {
     public static long diamonds(rcfn.Fn fn) {
         var ins = fn.ins; var B = fn.blocks.ToDict(b => b.idx, b => b);
 
+        // an instruction that fills an argument register: a register, a constant or the address of a variable
+        bool fills(rcfn.Ins x) => x.ops is { Count: 2 } o && o[0].k == "r" && ARG.Contains(o[0].reg!) && (x.mn == "mov" && o[1].k is "r" or "i" || x.mn == "xor" && o[1].k == "r" && o[1].reg == o[0].reg ||
+            x.mn == "lea" && !on(o[1].index) && (o[1].@base is "rsp" or "rip" || !on(o[1].@base)));
+        // `lea r,[A]; jcc J; lea r,[B]; J: .. call`: the arm that falls into J was taken in front of the jump (its one instruction needs no jump of its own then).  Written as `f(c ? A : B)`, or as a variable
+        // set in two arms, it is a cmov: QuesTryCMovPattern 100468b0 / SsaSearchCmovs.  So each arm held a call; FgDoCommonTailMerge 100b4e10 joined the two (probe: runs/low/claude/pr/B_q1.cpp q4 against q0 to q3)
+        bool ahead(rcfn.Block b, Set<string> p) => p.All(r => next(range(b.end - 1, b.start - 1, -1).Where(k => ins[k].ops.Count > 0 && ins[k].ops[0] is { k: "r" } d && d.reg == r && ins[k].mn is not ("cmp" or "test")), -1) is var k && k >= 0 && fills(ins[k]));
         // {register: source} of a block that only fills argument registers, else None
         Set<string>? arm(rcfn.Block b) {
             var @out = new Set<string>();
@@ -25,7 +31,7 @@ public static partial class rcjoin {
                 var o = x.ops;
                 if (o.Count != 2 || o[0].k != "r" || !ARG.Contains(o[0].reg!) || @out.Has(o[0].reg!)) return null;
                 if (!(x.mn == "mov" && o[1].k is "r" or "i" || x.mn == "xor" && o[1].k == "r" && o[1].reg == o[0].reg ||
-                    x.mn == "lea" && !on(o[1].index) && (o[1].@base == "rsp" || !on(o[1].@base)))) return null;      // the address of a variable
+                    x.mn == "lea" && !on(o[1].index) && (o[1].@base == "rsp" || o[1].@base == "rip" && env("RCOBJ_ahead") != "0" || !on(o[1].@base)))) return null;      // the address of a variable, of a function
                 @out.Add(o[0].reg!);
             }
             return @out;
@@ -34,6 +40,11 @@ public static partial class rcjoin {
         foreach (var b in fn.blocks) {
             if (b.term != "jcc" || b.succ.Count != 2) continue;
             var (x, y) = (B[b.succ[0]], B[b.succ[1]]);
+            if (env("RCOBJ_ahead") != "0")
+                foreach (var (a, j) in new[] { (x, y), (y, x) })
+                    if (!ReferenceEquals(a, j) && a.pred.Count == 1 && a.succ.Count == 1 && a.succ[0] == j.idx && j.pred.Count == 2 && arm(a) is { Count: > 0 } r1 && ahead(b, r1) &&
+                        next(range(j.start, j.end).Where(k => ins[k].mn is "call" or "jmp"), -1) is var c1 && c1 >= 0 &&
+                        !any(range(j.start, c1), k => ins[k].ops.Count > 0 && ins[k].ops[0].k == "r" && r1.Has(ins[k].ops[0].reg!) && ins[k].mn is not ("cmp" or "test"))) { n++; break; }
             if (ReferenceEquals(x, y) || x.pred.Count != 1 || y.pred.Count != 1 || x.succ.Count != 1 || x.succ != y.succ) continue;
             var (p, q) = (arm(x), arm(y));
             if (!on(p) || !on(q) || p! != q!) continue;

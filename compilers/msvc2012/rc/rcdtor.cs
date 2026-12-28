@@ -684,10 +684,22 @@ public static partial class rcdtor {
     public static readonly Lst<long> _LOW = [1 << 30];
     static readonly Rx JUMPS = re.compile(@"\bgoto\b|^\s*L\d+:", re.M);
 
+    static readonly Rx BARE = re.compile(@"\brt_fn\(\)\s*\{\s*(return )?(\w*FUN_[0-9a-f]+)\(\);\s*\}"), PROTO = re.compile(@"(\w*FUN_[0-9a-f]+)\(\);");
+    /// <summary>a destructor that is one jump to another function hands its object on, also when that function never reads it (then the text has no argument): the body is the destructor of a base or
+    /// of the first member, expanded (option dthis)</summary>
+    static string handed(string t) {
+        if (!on("dthis") || BARE.search(t) is not { } m) return t;
+        string f = m.g(2);
+        return t.Replace(m[0]!, $"rt_fn(s8 a0)\n{{\n{m[1]}{f}(a0);\n}}").Replace(f + "();", f + "(s8);");
+    }
+
     /// <summary>the lifted body of the destructor at an address (text), None when it cannot be used</summary>
     // rcdtor.py:581
-    public static Body? body(string call) {
-        if (_BODY.TryGet(call, out var known)) return known;
+    public static Body? body(string call) => body(call, false);
+    /// <summary>bare: the text as it is, without the argument `handed` puts in</summary>
+    public static Body? body(string call, bool bare) {
+        string key = bare ? call + "!" : call;
+        if (_BODY.TryGet(key, out var known)) return known;
         if (_OPEN.Contains(call)) {                           // a destructor that calls itself; what was worked out with this answer is not kept
             _LOW[0] = min(_LOW[0], _OPEN.Index(call));
             return null;
@@ -697,7 +709,7 @@ public static partial class rcdtor {
         _OPEN.Add(call);
         Body? @out = null;
         try {
-            string t = rcread.start(call);
+            string t = bare ? rcread.start(call) : handed(rcread.start(call));
             if (rcobj.split(rcobj.flat(t)) is var (head, _, par, decl, B) && par.Count <= 1 && !JUMPS.Has(t)) {
                 var tree = voided(rcalt.parse(B));
                 @out = new Body(call, head, par, decl, tree, tree) { cls = null };
@@ -714,7 +726,7 @@ public static partial class rcdtor {
         }
         _OPEN.Pop();
         if (_LOW[0] >= _OPEN.Count) {                         // it asked for nothing that is still being worked out further up
-            _BODY[call] = @out;
+            _BODY[key] = @out;
             _LOW[0] = low;
         }
         else _LOW[0] = min(low, _LOW[0]);

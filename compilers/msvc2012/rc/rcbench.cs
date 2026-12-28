@@ -51,6 +51,7 @@ public static partial class rcbench {
     public static string? fpmode(Val addr) {
         if (env("RC_FPMODE") == "0") return null;
         if (env("RC_FPMODE") is "fast" or "precise") return env("RC_FPMODE");           // own probes: their code lies at addresses the table knows as the game's
+        if (rcpe.EXT is not null) return null;                                          // the table holds the game's addresses: an outside program has the flags it was built with (rcread.L0_flags)
         if (_FP is null) {
             string p = rcpath.in_project("data/flt_fpruns.json");
             var T = new Lst<(long, long, string)>();

@@ -14,6 +14,6 @@ public static class ehwhy {
             rcobj.raised(t, va); string w = rcobj.WHY.Has(va) ? rcobj.WHY.Get(va) is { Length: > 0 } y ? y : "RAISED" : "not asked";
             C[w][n == 0 ? "exact" : on(n) && n < 9 ? "1-8" : "more"] += 1; E[w].Add(new(a, size, n));
         }
-        foreach (var k in sorted(C, k => -sum(C[k].Values))) print(F("%-42s %4d %s  %s", k, sum(C[k].Values), dict(C[k].Items), " ".Join(sorted(E[k], x => x[1]).Cut(null, 9).Select(x => F("%s:%s:%s", x[0], x[1], x[2])))));
+        foreach (var k in sorted(C, k => -sum(C[k].Values))) print(F("%-42s %4d %s  %s", k, sum(C[k].Values), dict(C[k].Items), " ".Join(sorted(E[k], x => x[1]).Cut(null, argv.Count > 1 ? int64(argv[1]) : 9).Select(x => F("%s:%s:%s", x[0], x[1], x[2])))));
     }
 }

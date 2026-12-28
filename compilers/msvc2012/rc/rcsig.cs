@@ -21,6 +21,17 @@ public static partial class rcsig {
         return n is not null && rcfn.REG.TryGet(n, out var c) ? c.Item1 : null;
     }
 
+    /// <summary>where the jump through a table at `at` goes in the function va (LoSwitch 10155030 writes it); null when it is no such jump.  A parameter that only the cases of a switch read was not seen without
+    /// this, and what stands in its register then counted as 0</summary>
+    // probe: runs/low/claude/pr/B_sw3.cpp t1, t2 (k is read behind the table only)
+    static Set<long>? tables(long va, long at) {
+        try {
+            if (rctruth.size_of(Fmt.F("0x%x", va)) is not long size || at < va || at >= va + size) return null;
+            var f = new rcfn.Fn(va, size);
+            return f.at.TryGet(at, out long j) && f.switches.TryGet(j, out var s) ? new(s.targets.Select(k => f.ins[(int)k].addr)) : null;
+        } catch (Exception e) when (e is rcfn.Unsupported or ValueError or KeyError or IndexError) { return null; }
+    }
+
     /// <summary>(set of argument registers read before written, number of stack parameters read, complete) for the code at
     /// va. complete is False when an indirect jump / call hides further reads.</summary>
     // rcsig.py:31
@@ -101,6 +112,10 @@ public static partial class rcsig {
                         // a tail call (the frame is gone) or a jump inside the function: follow it either way
                         addr = ops[0].imm;
                         continue;
+                    }
+                    if (tables(va, addr) is { } T) {                                                                   // the cases of a switch are ways like any other
+                        foreach (long to in T) work.Add((to, written.Copy(), rsp, alias.Copy()));
+                        break;
                     }
                     complete = false;
                     break;

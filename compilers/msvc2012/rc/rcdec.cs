@@ -1277,6 +1277,10 @@ public static partial class rcdec {
         public void _call_args(V c) {
             var sig = callsig(c);
             var (argv, wr, rsp) = (c.call.argv, c.call.wr, c.call.rsp);
+            if (opt.Get("signs") != "0" && wr.TryGet("rdx", out long sg) && fn.ins[(int)sg].mn is "cdq" or "cqo") {
+                wr = wr.Copy();                              // the sign in edx belongs to an absolute value (CgiAbs 101ad480) or a division (LoDivOrRemByPow2 1014d5f0): `x >> 31` as an argument is `sar`
+                wr.Pop("rdx");
+            }
             Lst<Lst<Val>> args = [];
 
             V? slot(long i) => rsp is not null ? argv.Get(new Tup("s", rsp + 0x20 + 8 * (i - 4))) : null;

@@ -390,7 +390,35 @@ public static partial class rcext {
         public Set<long> handlers => new(new[] { "__CxxFrameHandler3", "__GSHandlerCheck_EH" }.Where(symbols.Has).Select(n => symbols[n] - BASE));
 
         // rcext.py:290
-        public long? size(Val addr) => sizes.TryGet(addr.IsStr ? int64((string)addr, 16) : (long)addr, out long n) ? n : null;
+        public long? size(Val addr) {
+            long a = addr.IsStr ? int64((string)addr, 16) : (long)addr;
+            return sizes.TryGet(a, out long n) ? n : leaf(a);
+        }
+        readonly Dict<long, long?> _leaf = new(); Lst<long>? _starts;
+        /// <summary>length of a function the program has no record of.  Without debug information the sizes come from the unwind records, and a function that neither moves the stack pointer nor
+        /// saves a register nor calls has none (x64 calling convention): small destructors, `jmp` to another function, getters.  Its code is followed from the start: it ends at the first `ret` or
+        /// jump to another function no branch leads past.  Null when the place lies in a function with a record or the code runs into the next one.  RC_LEAF=0: off</summary>
+        long? leaf(long a) {
+            if (env("RC_LEAF") == "0" || !on(symbols) && !on(sizes)) return null;
+            lock (_leaf) {
+                if (_leaf.TryGet(a, out var known)) return known;
+                _starts ??= sorted(sizes.Keys);
+                int i = _starts.BinarySearch(a); i = ~i;                         // the first function behind a
+                long? got = null; long end = i < _starts.Count ? _starts[i] : a;
+                if (i > 0 && _starts[i - 1] + sizes[_starts[i - 1]] <= a && end > a && !stubs.Has(a)) {
+                    long far = a; end = min(end, a + 0x400);
+                    foreach (var y in rcfn.MD.disasm(image().read(a, end - a), a)) {
+                        long next = y.address + y.size; string mn = y.mnemonic;
+                        long? to = mn[0] == 'j' && y.op_str.StartsWith("0x") ? int64(y.op_str, 16) : null;
+                        if (mn is "int3" or "push" or "call" || mn[0] == 'j' && mn != "jmp" && !(to >= a && to < end)) break;
+                        if (mn != "jmp" && to is long t && t > far) far = t;
+                        if (mn == "jmp" && to is long u && u > next && u < end && u - next < 0x80) { far = max(far, u); continue; }
+                        if ((mn is "ret" or "jmp") && next > far) { got = next - a; break; }
+                    }
+                }
+                return _leaf[a] = got;
+            }
+        }
 
         /// <summary>debug record in the form of pdbfull.get</summary>
         // rcext.py:293

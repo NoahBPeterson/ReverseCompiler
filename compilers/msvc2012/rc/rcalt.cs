@@ -52,7 +52,7 @@ public static partial class rcalt {
             while (i < B.Count) {
                 string ln = B[i];
                 if (ln.StartsWith('}')) return (L, i);
-                if (ln.EndsWith('{')) {
+                if (rcread.opens(ln)) {
                     var (T, j) = seq(i + 1);
                     Lst<Nd>? E = null;
                     if (j < B.Count && B[j] == "} else {") (E, j) = seq(j + 1);

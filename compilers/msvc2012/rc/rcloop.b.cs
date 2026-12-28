@@ -120,6 +120,31 @@ public static partial class rcloop {
         return d < 2 ? null : (bare(e), one ? 1 : 1 - d, d);
     }
 
+    /// <summary>is v a counter whose guard is `v > 0` and whose loop test is `v != 0`, started once and read nowhere else?  The source's own `for (; n > 0; --n)` tests `n > 0` in the loop as well: two different tests
+    /// are the pass's (LoptCountedLoop 10157900).  The index started at 0, so the count is the limit itself, extended to 8 bytes in front of the guard (LurHoistConverts 10049d40)</summary>
+    // probe: runs/low/claude/pr/B_neg3.cpp z1, z2
+    static readonly Rx STEPS = re.compile(@"^(v\d+) = \(P\)\(\(s8\)(v\d+) \+ \d+i64\);$");
+    static bool raised(Src s, string v) {
+        var rw = word(v); var U = s.body.Where(y => rw.Has(y)).ToLst();
+        if (U.Count != 4 || !U[0].StartsWith($"{v} = (s8)") || U[1] != $"if ({v} > 0i64) {{" || U[2] != $"{v} = {v} - 1i64;" || U[3] != $"}} while ({v} != 0i64);") return false;
+        // the index was widened because the address of a load or store read (s8)i; an address that is only handed on leaves a 4-byte count (z1), so the 8 bytes would be the source's own (z2)
+        long e = s.body.Index(U[3]), a = range(e, -1, -1).FirstOrDefault(k => s.body[k] == "do {", 0);
+        return s.body.Cut(a, e).Any(y => STEPS.match(y) is M m && m[1] == m[2] && re.compile($@"\*\(\w+\*\)\(*(?:\(s8\))?{m.g(1)}\b") is var D && s.body.Cut(a, e).Any(z => D.Has(z)));
+    }
+    /// <summary>the extended limit of such a loop gets a 4-byte variable: the value was read once, in front of the loop (an argument of an expanded function: `copy(0, size(), p)`)</summary>
+    static Src widelimit(Src s) {
+        foreach (string d in s.decl.ToLst()) {
+            if (d.StartsWith("s8 ") && plain(d.Cut(3, -1)) is var v && ISV.Is(v) && raised(s, v)) {
+                long i = range(s.body.Count).First(k => s.body[k].StartsWith($"{v} = "));
+                if (extended(s, rcalt.DEF.match(s.body[i])!.g(2)) is not ("s4", var e) || ISV.Is(plain(e))) continue;
+                var o = s.copy(); string n = o.@new();
+                o.decl.Add($"s4 {n};"); o.body[i] = $"{n} = {e};"; o.body.Insert((int)i + 1, $"{v} = (s8){n};");
+                s = o;
+            }
+        }
+        return s;
+    }
+
     static Index? index(Loop q, Func<string, bool> use, out string why) {
         var s = q.s; why = "";
         string? gc = q.G is var (gl, gi) ? rcalt.cond(gl[gi]) : null;
@@ -147,10 +172,11 @@ public static partial class rcloop {
         // the variable is the source's index and runs down to 0 itself (limit 0 and step -1: the pass leaves such a loop alone).
         // An 8-byte variable whose start is the zero extension of 4 bytes is the pass's counter in any case: LurLinearTestWithAnalysis 10088d90 takes no `!=` (only for the vectorizer, flag tls+0xf5ad set
         // by VNF_Init 10164c60), so LurHoistConverts widens no unsigned index that runs to `!= 0`
-        bool counter(string v) { var rw = word(v); return !q.far.Has(v) && !q.after(v) && count(q.inside, y => rw.Has(y)) == 1; }
+        // .. or the start stands in front of the guard, which reads the counter itself: `n = (s8)limit; if (n > 0) { do { .. n = n - 1; } while (n != 0); }` (`widelimit`)
+        bool counter(string v) { var rw = word(v); return (use("far") && raised(s, v) || !q.far.Has(v) && !q.after(v)) && count(q.inside, y => rw.Has(y)) == 1; }
         if (NIL0.Is(plain(r)) && rel == "!=" && q.iv.TryGet(lv, out var iv) && iv.d == -1 && s.type(lv).Item1 is "P" or "s8" or "u8" && (counter(lv) || !use("self") || extended(s, q.init(lv)) is ("u4", _))) {
             var rx = word(lv);
-            if (q.far.Has(lv)) { why = "count starts further away"; return null; }
+            if (q.far.Has(lv) && !(use("far") && raised(s, lv))) { why = "count starts further away"; return null; }
             if (!counter(lv)) { why = "count is read"; return null; }
             string x = q.init(lv); Int step = 1, plus = 0; bool by = false;
             if (bystep(x) is var (xe, xc, xd)) (x, plus, step, by) = (xe, xc, xd, true);
@@ -407,6 +433,11 @@ public static partial class rcloop {
         return false;
     }
 
+    static readonly Rx NEGATED = re.compile(@"^\(?-((?:\(s8\))?\(?(?:\(s8\))?[av]\d+\)?)\)?$"), NEGATED2 = re.compile(@"^-(\d+)i64 - ((?:\(s8\))?\(?(?:\(s8\))?[av]\d+\)?)$");
+    /// <summary>-base, or -K - base (the stepped address kept a member's distance K, which went into the difference): the sum behind the minus</summary>
+    static Lin? negated(Src s, string e) => NEGATED.match(e) is M m ? linear(s, m.g(1)) : NEGATED2.match(e) is M n && linear(s, n.g(2)) is Lin X ? X.add(new Lin { c = int64(n.g(1)) }, 1) : null;
+    /// <summary>the sum of a difference d and the stepped address v; bare: two operands of a longer sum</summary>
+    static string paired(string d, string v, bool bare) => $@"{(bare ? @"(?<=[(] ?|[+] )" : @"\(")}(?:\(s8\))?({d}|{v}) \+ (?:\(s8\))?({d}|{v})\b(?: \+ (-?\d+)i64)?{(bare ? @"(?! \*)" : @"\)")}";
     /// <summary>one do loop as the source had it, null with the reason when it does not show what it was</summary>
     static Src? back(Src s, Lst<Nd> t, Lst<Nd> L0, long at, Func<string, bool> use, out string why) {
         var n0 = L0[at];
@@ -428,6 +459,7 @@ public static partial class rcloop {
         var q = new Loop(s, t, L0, at);
         if (!q.ok) { why = "continue"; return null; }
         if (index(q, use, out why) is not { } x) return null;
+        if (x.gone.Count == 1 && q.far.Has(x.gone[0]) && x.lim is null) x = x with { lim = x.gone[0] };        // its start is the extended limit: nothing reads it any more
         var ctx = rcmem.of(s); var extra = new Lst<string>();
         string kind = x.gone.Count > 0 && x.v is null && x.wide is null ? "down" : x.wide is not null ? "wide" : "keep";
         if (!use(kind)) { why = "off"; return null; }
@@ -467,6 +499,7 @@ public static partial class rcloop {
         bool copied = x.own && q.G is var (g3, g4) && (skipped || ends(behind, g3.Cut(g4 + 1), ReferenceEquals(g3, t)));
         long reads(string v) { var rx = word(v); return enumerate(n0b).Where(y => !(W.TryGet(v, out var w) && w.j == y.Item1)).Sum(y => rcalt.lines(new([y.Item2])).Sum(z => rx.findall(z).Count)); }
         var clean = (extra: extra.Copy(), sub: sub.Copy(), fresh); bool bound = false, above = false, atop = false;
+        var basis = new Dict<string, Lin>();                       // the start of a stepped address without the index's own start
     again:
         foreach (var (v, w) in W.Items) {
             string? tv = v[0] == 'a' ? s.formals().Get(v) : s.type(v).Item1; var rv = word(v);
@@ -524,6 +557,7 @@ public static partial class rcloop {
             }
             string e = S == 1 ? ix : $"{ix} * {S}i64";
             sub.Add(v);
+            basis[v] = X;
             word1.Add((v, tv, e1 == "" ? e : $"{e1} + {e}", ahead ? X.c - w.D : X.c, w.D, w.j));
             atop = ahead;
         }
@@ -539,21 +573,35 @@ public static partial class rcloop {
         }
         if (above && word1.Count > 0) x = x with { rel = ">" };
         // LoptCombineInductionVariables: the difference of two starts plus the one address that is left is the other address
+        // (`lp_twin`: the starts hold the index's own start value, which drops out of the difference.  `lp_nega`: LoptGetCommonBase 10159c60, second way, takes the negated start of the
+        // address as the difference when the other stepped value is the bare index * S, because the source's base is read in the loop: `p = &d[i]; if (p) *p = a->m[i]`, probe pr/B_neg1.cpp)
         var twin = new Lst<(string d, string v, string e, Int c, Int D, long j)>();
+        var link = new Lst<(string w, string d, string v, string e, Int c, Int D, long j)>();      // w = base + d, read as w + v only: the address of the other element had a variable (a reference)
         foreach (var y in before.Where(y => rcalt.isset(y))) {
             var m = rcalt.DEF.match(y.h)!; string d = m.g(1); var rd = word(d);
-            if (word1.Count == 0 || single(q, d) is null || linear(s, m.g(2)) is not Lin X || X.at.Count != 2 && X.at.Count != 1) continue;
+            if (word1.Count == 0 || single(q, d) is null) continue;
+            bool bare = use("nega") && negated(s, m.g(2)) is not null;                                   // 0 - start: only the index times S is left
+            if ((bare ? negated(s, m.g(2)) is Lin X9 ? new Lin().add(X9, -1) : null : linear(s, m.g(2))) is not Lin X || X.at.Count != 2 && X.at.Count != 1 && !bare) continue;
             foreach (var (v, _, e, c, D, j) in word1.Copy()) {
-                if (linear(s, W[v].a) is not Lin A1) continue;
+                if ((use("twin") ? basis[v] : linear(s, W[v].a)) is not Lin A1) continue;
                 var both = X.add(A1, 1);
-                if (both.at.Count != 1 || both.at.Values.First().n != 1 || X.at.Values.All(p => p.n > 0)) continue;
-                var P1 = re.compile($@"\((?:\(s8\))?({d}|{v}) \+ (?:\(s8\))?({d}|{v})\b(?: \+ (-?\d+)i64)?\)");
+                if (bare ? both.at.Count != 0 : both.at.Count != 1 || both.at.Values.First().n != 1 || X.at.Values.All(p => p.n > 0)) continue;
+                var P1 = re.compile(paired(d, v, bare));
                 long all1 = q.inside.Sum(z => rd.findall(z).Count), hit = q.inside.Sum(z => P1.finditer(z).Count(u => u[1] != u[2]));
-                if (all1 == 0 || all1 != hit) continue;
-                string e2 = both.text()!.Replace("(P)", "(s8)");
-                if (any(q.inside, z => rcmem.kills(z, e2, rcmem.refs(e2, ctx), ctx))) continue;
+                var ws = new Lst<string>();
+                if (bare && all1 != hit) foreach (var z in q.inside) {
+                    if (!rd.Has(z) || P1.Has(z)) continue;
+                    if (rcalt.DEF.match(z) is not M mw || word(mw.g(1)) is var rw && count(q.all, y => sets(mw.g(1)).Has(y)) != 1 | !re.compile($@"^\(P\)\(.* \+ (?:\(s8\))?{d}\)$").Is(mw.g(2)) || rd.findall(z).Count != 1) { ws.Clear(); break; }
+                    var P2 = re.compile(paired(mw.g(1), v, true));
+                    if (q.all.Sum(y => rw.findall(y).Count) != 1 + q.inside.Sum(y => P2.finditer(y).Count(u => u[1] != u[2]))) { ws.Clear(); break; }
+                    ws.Add(mw.g(1));
+                }
+                if (all1 == 0 || all1 != hit + ws.Count) continue;
+                foreach (string w in ws) link.Add((w, d, v, W[v].D / x.d is var S1 && S1 == 1 ? ix : $"{ix} * {S1}i64", c - A1.c + both.c, D, j));
+                string e2 = bare ? "" : both.text()!.Replace("(P)", "(s8)");
+                if (!bare && any(q.inside, z => rcmem.kills(z, e2, rcmem.refs(e2, ctx), ctx))) continue;
                 Int S = W[v].D / x.d;
-                twin.Add((d, v, $"{e2} + {(S == 1 ? ix : $"{ix} * {S}i64")}", c - A1.c + both.c, D, j));
+                twin.Add((d, v, $"{(bare ? "" : e2 + " + ")}{(S == 1 ? ix : $"{ix} * {S}i64")}", c - A1.c + both.c, D, j));
                 break;
             }
         }
@@ -610,10 +658,14 @@ public static partial class rcloop {
         // the loop
         string w0(string y, long u) {
             if (x.wide is not null && x.wide != iv) y = re.sub($@"(\(s8\))?\b{x.wide}\b", m => on(m[1]) || s.type(x.wide).Item1 != "P" ? (s.type(x.wide).Item1 == "u8" ? $"((u8){iv})" : ix) : $"((P){ix})", y);
+            foreach (var (w, d, v, e, c, D, j) in link) {
+                y = re.sub($@"^({w} = \(P\)\(.* \+ )(?:\(s8\))?{d}\);$", m => $"{m.g(1)}{e}{(c == 0 ? "" : $" + {c}i64")});", y);
+                y = re.sub(paired(w, v, true), m => m[1] == m[2] ? m.g(0) : $"(s8){w}{((u > j ? D : 0) + (on(m[3]) ? int128(m.g(3)) : 0) is var k && k == 0 ? "" : $" + {k}i64")}", y);
+            }
             foreach (var (d, v, e, c, D, j) in twin)
-                y = re.sub($@"\((?:\(s8\))?({d}|{v}) \+ (?:\(s8\))?({d}|{v})\b(?: \+ (-?\d+)i64)?\)", m => {
+                y = re.sub(paired(d, v, e.StartsWith(ix)), m => {
                     Int k = c + (u > j ? D : 0) + (on(m[3]) ? int128(m.g(3)) : 0);
-                    return m[1] == m[2] ? m.g(0) : k == 0 ? $"({e})" : $"({e} + {k}i64)";
+                    return m[1] == m[2] ? m.g(0) : e.StartsWith(ix) ? k == 0 ? e : $"{e} + {k}i64" : k == 0 ? $"({e})" : $"({e} + {k}i64)";
                 }, y);
             return y;
         }
@@ -685,11 +737,11 @@ public static partial class rcloop {
 
     /// <summary>a variable all of whose definitions are one and the same load, which nothing changes before a read: SsaGoptPartial 1008eb30 / SsaPotentialPRE 1008ee20 load a place
     /// that is only partly known (before the loop, and again behind the call that may change it); the source read the place itself where the variable is read</summary>
-    static Src reloaded(Src s) {
+    static Src reloaded(Src s, string? one = null) {
         var by = new Dict<string, Lst<string>>();
         foreach (string y in s.body) if (rcalt.DEF.match(y) is M m && m.g(1)[0] == 'v') { if (!by.Has(m.g(1))) by[m.g(1)] = []; by[m.g(1)].Add(m.g(2)); }
         foreach (var (v, E) in by.Items) {
-            if (E.Count < 2 || E.Any(e => e != E[0]) || rcmem.CALL.Has(E[0]) || word(v).Has(E[0])) continue;
+            if (one is not null && v != one || E.Count < 2 || E.Any(e => e != E[0]) || rcmem.CALL.Has(E[0]) || word(v).Has(E[0])) continue;
             var ctx = rcmem.of(s); var P = rcmem.refs(E[0], ctx);
             if (P.Count == 0 || s.type(v) is not (string T, false) || any(s.body, y => y.Contains("&" + v))) continue;
             var fl = new rcalt.Flow(rcalt.parse(s.body)); var rx = word(v); string ln = $"{v} = {E[0]};"; bool good = true;
@@ -713,6 +765,51 @@ public static partial class rcloop {
         return s;
     }
 
+    /// <summary>`v = *p; while (.. v ..) { p = v; v = *v; }`: the source reads the place through p each time, `while (.. *p ..) p = *p;`.  The load is known from the turn before and from the front of the loop on all ways but
+    /// the first (SsaGoptPartial 1008eb30 / SsaPotentialPRE 1008ee20): one value kept over the back edge.  Behind `p = v` the loads *v and *p are the same, so all definitions of v are one load of p, and
+    /// `reloaded` writes the place itself where v is read</summary>
+    // probe: runs/low/claude/pr/B_rep1.cpp w2 (written through p) against w1, w3 (a variable of its own: other registers and a `repz ret`)
+    public static Src walked(Src s) {
+        foreach (long i in range(1, s.body.Count).ToLst()) {
+            if (i >= s.body.Count || rcalt.DEF.match(s.body[i]) is not M m || rcalt.DEF.match(s.body[i - 1]) is not M c || m.g(1)[0] != 'v' || !m.g(2).Contains("*(")) continue;
+            string v = m.g(1), p = c.g(1); var rv = word(v);
+            if (v == p || plain(c.g(2)) != v || !rv.Has(m.g(2)) || word(p).Has(m.g(2)) || s.type(v).Item1 != "P") continue;
+            string e = rv.sub(_ => p, m.g(2)); var rs = sets(v);
+            var D = s.body.Where(y => rs.Has(y)).ToLst();
+            if (D.Count != 2 || !D.Contains($"{v} = {e};")) continue;
+            if (s.body.Skip((int)i + 1).Any(y => rv.Has(y))) continue;   // read behind the loop as well: a variable of the source (six functions of the programs lose their match otherwise)
+            var o = s.copy(); o.body[i] = $"{v} = {e};";
+            var u = reloaded(o, v);
+            if (!ReferenceEquals(u, o)) s = u;
+        }
+        return s;
+    }
+
+    static readonly Rx MEMBER = re.compile(@"^\*\((\w+)\*\)\(?\(s8\)([av]\d+)(?: \+ (\d+)i64\))? = \*\(\1\*\)\(?\(s8\)([av]\d+)(?: \+ (\d+)i64)?\)?;$"), STEPPED = re.compile(@"\(s8\)(v\d+) \* (\d+)i64\)$");
+    /// <summary>an element of an array copied piece by piece, all of it: `*(T*)d = *(T*)s; *(T*)(d + 4) = *(T*)(s + 4); ..` with `d = &amp;a[i]`, `s = &amp;b[i]` and the pieces as long as one element is `*d = *s` of a struct.
+    /// LoMBAssign 10045f80 (step 4) makes the block copy from the two addresses, so the stepped pointer stands at the start of the element; with one statement per member each address is a candidate of its own and
+    /// LoptGetCommonBase 10159c60 takes one from the middle (`lea r,[p-8]; test r,r`)</summary>
+    // probe: runs/low/claude/pr/B_neg2.cpp n3, m1 (struct) against n2, m2 (members)
+    public static Src elements(Src s) {
+        foreach (long i in range(s.body.Count).ToLst()) {
+            if (i >= s.body.Count || MEMBER.match(s.body[i]) is not M m || on(m[3]) || on(m[5]) || (m.g(1) == "__m128" ? 16 : rcread.SIZE.Get(m.g(1), 0)) is var n && n == 0) continue;
+            string T = m.g(1), d = m.g(2), e = m.g(4); long k = 1;
+            while (i + k < s.body.Count && MEMBER.match(s.body[i + k]) is M q && q[1] == T && q[2] == d && q[4] == e && on(q[3]) && on(q[5]) && int64(q.g(3)) == k * n && int64(q.g(5)) == k * n) k++;
+            if (k < 3) continue;
+            // the address of element i, or a pointer that steps from element to element (std::vector: `for (; p != e; ++q, ++p) if (q) new (q) T(*p)`)
+            bool whole(string v) => s.body.Where(y => sets(v).Has(y)).ToLst() is var D && (D.Count == 1 && STEPPED.search(rcalt.DEF.match(D[0])!.g(2)) is M z && int64(z.g(2)) == k * n ||
+                D.Any(y => y == $"{v} = (P)((s8){v} + {k * n}i64);" || y == $"{v} = (P)((s8){v} - {k * n}i64);"));
+            if (!whole(d) || !whole(e)) continue;
+            string S = $"M{k}{T.Replace("_", "")}", decl = $"struct {S} {{ {T} q[{k}]; }};";
+            var o = s.copy();
+            if (!o.head.Contains(decl)) { o.head = o.head.Copy(); o.head.Insert(o.head.Count - 1, decl); }
+            o.body[i] = $"*({S}*)(s8){d} = *({S}*)(s8){e};";
+            o.body.RemoveRange((int)i + 1, (int)k - 1);
+            s = o;
+        }
+        return s;
+    }
+
     /// <summary>RC_WHY=1: every loop with what became of it goes to stderr</summary>
     public static readonly bool WHY = Environment.GetEnvironmentVariable("RC_WHY") is not null;
     public static readonly ThreadLocal<string> FOR = new(() => "");
@@ -721,6 +818,7 @@ public static partial class rcloop {
         long skip = 0;
         if (use("again")) s = reloaded(s);
         if (use("chain")) s = unchained(s);
+        if (use("far")) s = widelimit(s);
         while (true) {
             var t = rcalt.parse(s.body);
             var W = rcalt.walk(t).Where(w => !w.L[w.i].line && w.L[w.i].h == "do {").ToLst();

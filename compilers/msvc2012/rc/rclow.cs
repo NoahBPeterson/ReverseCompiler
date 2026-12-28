@@ -463,6 +463,8 @@ public static partial class rclow {
         public long fits;  // rclow.py:1428
         public long nid;  // rclow.py:1652
         public long sinks;  // rclow.py:1660
+        /// <summary>start values that both arms set for themselves (sunk, twolives)</summary>
+        Set<long> ownstart = [];
         /// <summary>instructions that stood in front of the function's first test (`infront`)</summary>
         public long fronts;
         /// <summary>a register that may hold a parameter first and its value behind the test</summary>
@@ -611,6 +613,7 @@ public static partial class rclow {
             notes = [];
             unordered();
             blockcopies();
+            nears = 0; nearby();
             B0 = fn.blocks.ToDict(b => b.idx, b => b);
             (_vf, ranks, passon, keeps) = (null, 0, 0, 0);
             (_fast, fturned) = (null, 0);
@@ -657,10 +660,12 @@ public static partial class rclow {
             vains = vain((string)this.opts.Get("vain", ""));
             var thr = this.opts.Get("thr", "");
             known = unthread(thr == "1" ? true : thr == "0" ? false : (Val)"kept");
+            copyjoin();
             if (this.opts.Get("set") != "0") bitsets();
             if (this.opts.Get("prior") != "0") prior();
             zeros = 0;
             if (this.opts.Get("zero") != "0") zerofirst();
+            armcells();
             linked();
             onplace();
             ownptr();
@@ -685,9 +690,12 @@ public static partial class rclow {
                 vanish = vanished();
                 plain();
             }
+            indexes();
+            stepped2();
             byvalue();
             hcopy();
             squeezed();
+            widefields();
             types();
             hold();
             widened();
@@ -703,6 +711,7 @@ public static partial class rclow {
             selftest();
             vinit();
             bycopy();
+            blockmoves();
             backread();
             ranges();
             rmws();
@@ -711,6 +720,12 @@ public static partial class rclow {
             callto();
             vecs = vecs1 = 0;
             if (this.opts.Get("vec") != "0") vecs = rcpoint.choose(this, (string)this.opts.Get("vec", ""));
+            casts();
+            outward();
+            between();
+            lateaddress();
+            joinstore();
+            swapped();
             apart();
         }
 
@@ -1773,7 +1788,7 @@ public static partial class rclow {
             // of 8 bytes, which end up in registers.  Such an object was handed by value to an expanded function (MdmTransformArgs 100dfda0 makes a temporary of that alignment) or declared so: the same code
             if (opts.Get("x16") != "0")
                 foreach (var c in C)
-                    if (c.w == 16 && c.hold && !c.esc && c.mix == 0 && c.rd != 0 && c.wr != 0 && mod(floor + c.off + 8, 16) == 0 && whole16(floor + c.off)) {
+                    if (c.w == 16 && (c.esc ? opts.Get("x16") != "own" : c.hold && c.rd != 0) && c.mix == 0 && c.wr != 0 && mod(floor + c.off + 8, 16) == 0 && whole16(floor + c.off, c.esc)) {
                         byv.Add(floor + c.off);
                         c.hold = false;                       // it may stand alone; a member of a larger object it is when the partition says so
                     }
@@ -1816,17 +1831,20 @@ public static partial class rclow {
         /// <summary>own structs of 16 bytes aligned to 16 that are only copied as a whole (option x16)</summary>
         public Set<long> byv = [];
         /// <summary>is the cell at the frame offset e only moved, 16 bytes at a time, from and to memory</summary>
-        bool whole16(long e) {
+        bool whole16(long e, bool esc = false) {
             for (int k = 0; k < ins.Count; k++) {
                 var x = ins[k];
                 foreach (var (i, o) in enumerate(x.ops)) {
                     if (o.k != "m" || soff(o, k) is not long at || at >= e + 16 || at + max(fdiv(o.w, 8), 1) <= e) continue;
+                    if (x.mn == "lea" && at == e) continue;                     // its address is handed on
                     if (at != e || !x.mn.StartsWith("mova", "movu", "movdq") || x.ops[1 - i] is not { k: "r" } r || !r.reg!.StartsWith("xmm")) return false;
                     int step = i == 0 ? -1 : 1; bool ok = false;                 // the other half of the copy: the next instruction with this register
                     for (int j = k + step; 0 <= j && j < ins.Count && !ok; j += step) {
                         var y = ins[j];
                         if (y.mn is "call" or "ret" || !y.ops.Any(p => p.k == "r" && p.reg == r.reg)) { if (y.mn is "call" or "ret") break; continue; }
                         if (!y.mn.StartsWith("mova", "movu", "movdq") || y.ops[i == 0 ? 1 : 0].k != "m") return false;
+                        // movaps on both sides is a vector value or a constant (RdrConstantVectorInitToIntrin 1004f200) in a variable: only a block copy reads with movups and stores with movaps
+                        if (esc && !(x.mn is "movaps" && y.mn is "movups")) return false;
                         ok = true;
                     }
                     if (!ok) return false;
@@ -2054,6 +2072,35 @@ public static partial class rclow {
                 fn.blocks.Remove(q);
             }
         }
+        /// <summary>`jne L; lea r,[h+d]` where the jump makes h known: MscClean 1013fa90 (20.30 of the reading notes, steps 11 and 12) knows behind a jump on "not equal" that `cmp h,c` leaves c in h, and that `test h,h`, `add`, `sub`,
+        /// `inc`, `dec`, `and`, `or`, `xor` leave 0, and writes `mov r,K` as `lea r,[h + (K - known value)]` when the difference fits in a signed byte.  A label empties what it knows.  The source has the constant K:
+        /// the last case of a small switch (a chain of differences) would otherwise read a value of the chain</summary>
+        // probe: runs/low/claude/pr/B_sw2.cpp t1, t2 (cmp), t5 (dec); t3, t4: no register is known, `mov`
+        void nearby() {
+            if (opts.Get("near") == "0") return;
+            bool own = false;
+            foreach (var (P, Q) in fn.blocks.Zip(fn.blocks.Skip(1)).ToList()) {
+                if (P.end - P.start < 2 || Q.start != P.end || Q.pred.Count != 1 || Q.pred[0] != P.idx || ins[P.end - 1].mn != "jne") continue;
+                var x = ins[P.end - 2];
+                if (x.ops.Count == 0 || x.ops[0] is not { k: "r" } h || h.w is not (32 or 64) || x.rep) continue;
+                long c;
+                if (x.mn == "cmp" && x.ops[1].k == "i") c = x.ops[1].val;
+                else if (x.mn == "test" && x.ops[1].k == "r" && x.ops[1].reg == h.reg || x.mn is "add" or "inc" or "dec" or "and" or "or" or "sub" or "xor") c = 0;
+                else continue;
+                for (long k = Q.start; k < Q.end; k++) {
+                    var y = ins[k];
+                    if (y.mn == "lea" && y.ops[0].w is 32 or 64 && y.ops[1] is { } m && m.@base == h.reg && !Py.on(m.index) && m.disp is >= -128 and < 128 && m.disp != 0) {
+                        if (!own) { ins = list(ins); own = true; }           // a list of our own: the function itself stays whole
+                        long v = c + m.disp;
+                        ins[k] = new rcfn.Ins { idx = k, addr = y.addr, size = y.size, mn = "mov", ops = [y.ops[0], new rcfn.Op("i") { val = v, w = y.ops[0].w }], raw = y.raw, text = $"mov {y.text.Split(' ', ',')[1]}, {v}" };
+                        nears += 1;
+                    }
+                    if (written(y).Contains(h.reg!)) break;
+                }
+            }
+        }
+        /// <summary>how many constants were read back out of `lea r,[known register + d]` (`nearby`)</summary>
+        public long nears;
         /// <summary>the calls of memcpy whose way through the loop of 16-byte moves is cut off (blockcopies): instruction numbers</summary>
         readonly Set<long> mcpy = [];
         /// <summary>the instructions of the ways taken out (blockcopies)</summary>
@@ -2137,7 +2184,17 @@ public static partial class rclow {
                 if (n != 0) lead[b.idx] = list(range(b.start, b.start + n));
                 var K = list(range(b.start + n, b.end).Where(k => !fn.sw_ins.Has(k) &&
                     !fn.chkstk.Has(k) && !guards.Has(k)));
-                foreach (var k in front.Get(b.idx, [])) step(ins[k], k, b);           // what both arms had at their head
+                var heads = front.Get(b.idx, []);                                     // what both arms had at their head
+                // an expanded function: the address of its object comes first, then the start values of its variables.  FgTryHeadMerge 100b4540 takes them out in any order the dependences allow, so the bytes do not show it;
+                // NColPrioritizeCandidates 10184d70 does: an argument register is reserved for 15 instructions behind its copy, the start value stands behind that
+                if (heads.Count > 0 && heads.All(ownstart.Has) && opts.Get("sink2") != "front") {
+                    long m = 0; var W = heads.SelectMany(k => written(ins[k])).ToSet();
+                    while (m < K.Count && ins[K[m]] is { mn: "lea" } x && x.ops[1].@base is { } bs && bs != "rip" && !W.Has(bs) && !heads.Any(k => touches(ins[k], x.ops[0].reg!)) && !W.Has(x.ops[0].reg!) &&
+                        !folded.Contains(K[m]) && !marks.Has(K[m]) && fn.eh?.pin?.Has(K[m]) != true && fn.eh?.flag?.Has(K[m]) != true) m++;
+                    foreach (var k in K.Cut(null, m)) step(ins[k], k, b);
+                    K = K.Cut(m, null);
+                }
+                foreach (var k in heads) step(ins[k], k, b);
                 if (b.idx == fn.blocks[0].idx) foreach (var k in early) { blk[k] = b.idx; step(ins[k], k, b); }
                 else if (early.Count > 0) K = list(K.Where(k => !early.Contains(k)));
                 if (sunk.Has(b.idx)) K = list(K.Where(k => !sunk[b.idx].Item1.Contains(k)));
@@ -2248,7 +2305,7 @@ public static partial class rclow {
         /// 87 texts change, exact with the value left in front 17, moved into the arms 13 (axis 1)</summary>
         // rclow.py:1768
         public Dict<long, (Lst<long>, long, long)> sunk(Dict<long, (long, bool)> cross) {
-            var (how, @out) = ((string)opts.Get("sink", ""), new Dict<long, (Lst<long>, long, long)>());
+            var (how, @out) = ((string)opts.Get("sink", ""), new Dict<long, (Lst<long>, long, long)>()); ownstart = [];
             if (how == "0" || fn.eh is not null && how != "1") return @out;
             foreach (var b in fn.blocks) {
                 if (b.term != "jcc" || b.succ.Count != 2 || b.succ[0] == b.succ[-1] || cross.Has(b.idx)) continue;
@@ -2264,10 +2321,12 @@ public static partial class rclow {
                     var W = written(x);
                     var r = W.Count == 1 ? W[0] : null;
                     bool copy = x.mn is "mov" or "movaps" && x.ops.Count == 2 && x.ops[1].k == "r";              // the allocator's own, or an argument: written out anyway
-                    bool ok = k != f && !copy && r is not null && !(r is "rsp" or "rbp") && HEADS.Has(x.mn) && x.ops[0].k == "r" && x.ops[0].w >= 32;
+                    bool two = k != f && r is not null && x.ops.Count == 2 && x.ops[0].k == "r" && x.ops[0].w >= 32 && opts.Get("sink2") != "0" &&
+                        (x.mn == "xor" && x.ops[1].k == "r" && x.ops[1].reg == r || ones(x) || x.mn == "mov" && (x.ops[1].k == "i" || copy && setto(x.ops[1].reg!, b.idx, k - 1))) && twolives(A.idx, T.idx, r);
+                    bool ok = k != f && (!copy || two) && r is not null && !(r is "rsp" or "rbp") && HEADS.Has(x.mn) && x.ops[0].k == "r" && x.ops[0].w >= 32;
                     if (ok) {
                         var R = reads(x.ops.Cut(1), x.ops);
-                        if (touches(x, r!)) R.Add(r!);
+                        if (touches(x, r!) && !ones(x)) R.Add(r!);
                         bool load = any(x.ops.Cut(1), o => o.k == "m") && x.mn != "lea";
                         ok = !(load && store) && !R.Has("rsp") &&
                             !any(Z, z => touches(z, r!) || written(z).Contains(r!) || Py.on(R & set(written(z)))) &&
@@ -2275,9 +2334,9 @@ public static partial class rclow {
                     }
                     if (ok) {                                 // certain: it overwrites what the compare in front of it reads
                         bool sure = k > f && touches(ins[f.Value], r!);
-                        ok = sure || how == "1";
+                        ok = sure || how == "1" || two;
                     }
-                    if (ok) take.Add(k);
+                    if (ok) { take.Add(k); if (two) ownstart.Add(k); }
                     else {
                         Z.Add(x);
                         store = store || Py.on(x.ops) && x.ops[0].k == "m" && !(x.mn is "cmp" or "test" or "bt" or "push") && !x.mn.Contains("comis");
@@ -2286,6 +2345,29 @@ public static partial class rclow {
                 if (Py.on(take)) @out[b.idx] = (list(reversed(take)), A.idx, T.idx);
             }
             return @out;
+        }
+        /// <summary>`or r,-1`: the constant -1, nothing is read</summary>
+        static bool ones(rcfn.Ins x) => x.mn == "or" && x.ops[1].k == "i" && x.ops[1].val is -1 or 0xffffffff;
+        /// <summary>two variables, one start value: the constant in register r goes into both arms, is changed again in each (`r = r op ..`: a counter), and the two lives never meet.  One variable set once
+        /// above gives the same instructions, but two loops with a start value of their own are what a source holds; the register allocator sees two short lives instead of one over the branch (option sink2)</summary>
+        public bool twolives(long i, long t, string r) {
+            (Set<long>, bool) life(long n) {
+                Set<long> seen = [], all = []; bool again = false; Lst<long> W = [n];
+                while (W.Count > 0) {
+                    long q = W[-1L]; W.RemoveAt(W.Count - 1); if (!B0.Has(q) || !seen.Add(q)) continue;
+                    bool ends = false; var b = B0[q];
+                    foreach (var k in range(b.start, b.end)) {
+                        var x = ins[k]; bool t = touches(x, r) && !ones(x), w = written(x).Contains(r);
+                        if (t) { all.Add(q); if (w && x.ops.Count > 0 && x.ops[0].k == "r" && x.ops[0].reg == r) again = true; }
+                        else if (w || x.mn is "call" or "ret") { ends = true; break; }
+                    }
+                    if (!ends) W.AddRange(b.succ);
+                    else if (!all.Has(q)) all.Add(-1 - q);
+                }
+                return (all, again);
+            }
+            var ((a, x1), (c, x2)) = (life(i), life(t));
+            return x1 && x2 && !a.Any(q => q >= 0 && c.Has(q));
         }
         /// <summary>the value in register r is read behind the beginning of block i before it is written; a call reads its argument registers</summary>
         // rclow.py:1818
