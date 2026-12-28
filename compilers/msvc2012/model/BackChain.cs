@@ -238,23 +238,48 @@ public static class BackChain {
         // and pin them in B[1] with a 0x577 mark right after 0x595 so ShrinkWrap does not shrink-wrap them on re-run
         // (LateSsa removes this 0x577 automatically before MdmEarlyExits).
         var prologSaved = new List<Sy>();
+        int minHomeSlot = 4;
         var prologMark = m.list().FirstOrDefault(t => t.kind == 0x16 && t.op == 0x595);
         if (prologMark is { no: false }) {
+            bool rspMoved = false;
             for (var t = m.list().First(x => x.kind == 0x17).next; !t.no && t != prologMark; t = t.next) {
                 if (!t.instr) continue;
                 Sy? r = null;
-                if (t.op is 0x81 or 0x1fd && !t.src.no && t.src.kind == 1 && !t.src.phys.no && t.src.sym == t.src.phys) r = t.src.phys;
-                else if ((t.op == m.vex(0x7e) || t.op == m.vex(0x141) || t.op == 0x13b) &&
+                if (t.op is 0x81 or 0x1fd && !t.src.no && t.src.kind == 1 && !t.src.phys.no && t.src.sym == t.src.phys) {
+                    r = t.src.phys;
+                    rspMoved = true;
+                } else if ((t.op == m.vex(0x7e) || t.op == m.vex(0x141) || t.op == 0x13b) &&
                     !t.src.no && t.src.kind == 1 && !t.src.phys.no && t.src.sym == t.src.phys &&
-                    !t.dst.no && t.dst.kind == 6 && !t.dst.@base.no && t.dst.@base.kind == 1 && !t.dst.@base.phys.no && t.dst.@base.phys.id is 5 or 6) r = t.src.phys;
+                    !t.dst.no && t.dst.kind == 6 && !t.dst.@base.no && t.dst.@base.kind == 1 && !t.dst.@base.phys.no && t.dst.@base.phys.id is 5 or 6) {
+                    r = t.src.phys;
+                    if (!rspMoved && t.dst.@base.phys.id == 5 && t.dst.index.no && t.dst.disp is 8 or 16 or 24 or 32 && Saved.kept(m, Saved.full(r).id)) {
+                        int slot = (int)(t.dst.disp / 8) - 1;
+                        if (slot < minHomeSlot) minHomeSlot = slot;
+                    }
+                } else if (t.op is 0x29e or 3 or 0x114 && !t.dst.no && t.dst.kind == 1 && !t.dst.phys.no && t.dst.phys.id == 5) {
+                    rspMoved = true;
+                }
                 if (r is { no: false } && Saved.kept(m, Saved.full(r).id) && !prologSaved.Any(s => s.p == r.p)) prologSaved.Add(r);
             }
         }
+        bool noShrinkWrap = m.u32(m.func + 0xac) == 0;
         FrameBack.back(m);
-        if (prologSaved.Count > 0 && prologMark is { no: false }) {
+        var skippedParams = new List<Tu>();
+        if (noShrinkWrap && minHomeSlot is > 0 and < 4) {
+            var ps = MdmInitParamShadowUsage.parameters(m).ToArray();
+            for (int i = 0; i < minHomeSlot && i < ps.Length; i++) {
+                if (!ps[i].sym.no && ps[i].sym.@base.cls == 5) skippedParams.Add(ps[i]);
+            }
+        }
+        if ((prologSaved.Count > 0 || skippedParams.Count > 0) && prologMark is { no: false }) {
             var pin = m.make(0x14, 0x577, m.glob(0x103fa7b8));
             pin.bd |= 1; pin.line = prologMark.line;
             foreach (var r in prologSaved) pin.appendDst(Phys.leaf(m, r, r.type));
+            foreach (var sp in skippedParams) {
+                var u = m.make(2, 0x4fc, sp.type);
+                u.sym = sp.sym;
+                pin.append(u);
+            }
             pin.after(prologMark);
         }
     }
@@ -284,6 +309,13 @@ public static class BackChain {
     /// <summary>Undo ToBytes steps 0..8 (all the way back to pre-Codegen IR).</summary>
     public static void undoAll(Mem m) {
         undoFromReg(m);
+        // Drop any skipped-home-slot formal-param srcs added to the 0x577 pin in undoFromFrame so they do not
+        // prevent regToParam re-binding or keep formal params live through Codegen + Globregs.
+        var pm = m.list().FirstOrDefault(t => t.kind == 0x16 && t.op == 0x595);
+        if (pm is { no: false } && !pm.next.no && pm.next.kind == 0x14 && pm.next.op == 0x577) {
+            foreach (var s in pm.next.srcs().ToList()) if (s.kind == 2) pm.next.drop(s);
+            if (pm.next.dst.no && pm.next.src.no) pm.next.remove();
+        }
         // Lower any Globregs 0x518/0x519 explicit moves emitted by RegistersBack back to machine moves before PeepsBack/CodegenBack
         var L = new Lowering(m);
         foreach (var t in m.list()) {
