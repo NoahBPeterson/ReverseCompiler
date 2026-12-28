@@ -23,6 +23,32 @@ Single-build verification (`rc prove BytesFromStream ... deep=1`):
 - **Mutation testing:** 54 / 54 deliberate mistakes detected across all 48 model files.
 - **Outside the `c2.dll` forward model:** Module 01 startup/table init (tables read from `c2.dll`), Module 21 `.asm` listing printing, Module 22 whole-file COFF/debug serialization, the C++ front end (`c1xx.dll`), and cold/unreached branches (e.g., `/arch:AVX`, `/Od`, `/GL`). See `docs/FORWARD.md`.
 
+## Backward model (back-to-front, `t42c..f`, 417 functions)
+
+Pass-by-pass inverses and chained backward pipelines verified against the forward model (`docs/BACKWARD.md`):
+
+| Pass / chain (last to first) | Right | Of | Share | Notes |
+|---|---:|---:|---:|---|
+| Raw bytes → post-Encode `Mem` (`DecodeBack`) | 417 | 417 | 100.0% | `deep=1`, 0 diffs, 0 failed |
+| `dop2_EncodeAndRelated` (`EncodeBack`) | 414 | 417 | 99.3% | 3 EH funclet diffs |
+| `LoFinalRunAtEnd` (`LoFinalRunAtEndBack`) | 417 | 417 | 100.0% | 0 diffs |
+| `Schedule` (`ScheduleBack`) | 399 | 414 | 96.4% | 15 stretches left |
+| `dop2_PreEncode` (`PreEncodeBack`) | 393 | 417 | 94.2% | `MscClean` + `Schedule` + `LoFinalRunAtEnd` |
+| Tail chain behind frame (`TailBehindFrameBack`, steps 4–7) | 357 | 417 | 85.6% | — |
+| `dop2_CodegenUpdate` (`FrameBack`) | 417 | 417 | 100.0% | 0 diffs |
+| Chained frame → bytes (`FrameToBytesBack`, steps 3–8) | 253 | 417 | 60.7% | `t42c` 138/147 (93.9%), 1 failed |
+| Chained regalloc → bytes (`RegToBytesBack`, steps 2–8) | 244 | 417 | 58.5% | `t42c` 135/147 (91.8%) |
+| Chained post-lower → bytes (`PostLowerToBytesBack`, steps 1–8) | 244 | 417 | 58.5% | `t42c` 135/147 (91.8%), 0 loss from `RegToBytesBack` |
+| Full 9-pass backend chain (`CodegenToBytesBack`, steps 0–8) | 198 | 417 | 47.5% | `t42c` 121/147 (82.3%) |
+| `dop2_GlobalRegAlloc` (`RegistersBack`) | 404 | 417 | 96.9% | `t42c` 147/147, `t42d` 137/137 |
+| `Peeps` (`PeepsBack`) | 417 | 417 | 100.0% | 0 diffs |
+| `dop2_PostLowerPreRegAllocGlobalOpts` (`PostLowerBack`) | 416 | 417 | 99.8% | 1 acyclic `0x577` diff |
+| `dop2_Codegen` (`CodegenBack`) | 417 | 417 | 100.0% | 0 diffs |
+| `ChainToLower` (`ChainToLowerBack`) | 386 | 417 | 92.6% | 0 failed |
+| `GlobalOptimize` (`GlobalOptimizeBack`) | 231 | 417 | 55.4% | `t42c` 137/147 (93.2%), 0 failed |
+| Recovered IR → C++ (`BackToC` + `rcil2c`) | 408 | 417 | 97.8% | `deep=1`, 0 failed |
+| End-to-end post-Encode → C++ (`FullBackToC`) | 259 | 417 | 62.1% | `t42c` 135/147 (91.8%), 0 failed |
+
 ## Reverse reader
 
 Current performance of the C# reverse compiler (`compilers/msvc2012/rc/`):
@@ -45,6 +71,6 @@ Current performance of the C# reverse compiler (`compilers/msvc2012/rc/`):
 
 ## Next steps
 
-1. **Backward path (`docs/BACKWARD.md`):** Now that the forward `c2.dll` model is complete, resume building pass-by-pass backward steps verified directly against the forward model (`LoFinalRunAtEnd` -> frame -> register allocator -> lowering -> optimizer -> source text).
+1. **Backward path (`docs/BACKWARD.md`):** Continue closing gaps from least-implemented to most-implemented: `CodegenToBytesBack` (47.5%), `GlobalOptimizeBack` (55.4%), `RegToBytesBack`/`PostLowerToBytesBack` (58.5%), `FrameToBytesBack` (60.7%), `FullBackToC` (62.1%), and `TailBehindFrameBack` (85.6%), then drive the full chain directly from raw bytes (`DecodeBack` → `FullBackToC`).
 2. **Additional compiler versions:** Add new compiler baselines alongside `compilers/msvc2012/` under `compilers/<version>/`.
 3. **Unreached forward branches:** Model any refused branch in `compilers/msvc2012/model/` when a real function hits it (never silently skip).
