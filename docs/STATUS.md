@@ -62,6 +62,23 @@ Current performance of the C# reverse compiler (`compilers/msvc2012/rc/`):
 | Functions with exception tables (first text, seed 7) | 262 / 400 functions; 224 / 300 cleanup/catch pieces |
 | External projects (11 open-source projects, 3,504 functions, first text) | 47.9% exact |
 
+By powers-of-two byte band (`g41a–e`, with search; `rc rcbench table --pow2`; bands >= 1K not yet sampled):
+
+| Size band | Game functions (share) | Share of code bytes | Exact / tried (95% Wilson CI) | Median / Q1 instr agreement | Stop: no text / no compile / differs |
+|---|---:|---:|---|---|---|
+| `< 32 B` | 72,710 (26.6%) | 2.4% | 79 / 80 (98.8%, 93–100%) | 100.0% / 100.0% | 0 / 0 / 1 |
+| `32–64 B` | 57,706 (21.1%) | 6.9% | 88 / 88 (100.0%, 96–100%) | 100.0% / 100.0% | 0 / 0 / 0 |
+| `64–128 B` | 72,000 (26.4%) | 16.6% | 75 / 77 (97.4%, 91–99%) | 100.0% / 100.0% | 0 / 0 / 2 |
+| `128–256 B` | 38,664 (14.2%) | 17.2% | 45 / 54 (83.3%, 71–91%) | 100.0% / 100.0% | 0 / 0 / 9 |
+| `256–512 B` | 19,199 (7.0%) | 17.1% | 23 / 42 (54.8%, 40–69%) | 100.0% / 88.3% | 1 / 0 / 18 |
+| `512–1K` | 8,469 (3.1%) | 15.1% | 3 / 19 (15.8%, 6–38%) | 90.3% / 78.4% | 0 / 0 / 16 |
+| `1K–2K` | 2,954 (1.1%) | 10.3% | not tried | — | — |
+| `2K–4K` | 1,015 (0.4%) | 7.0% | not tried | — | — |
+| `4K–8K` | 279 (0.1%) | 3.8% | not tried | — | — |
+| `8K–16K` | 112 (0.0%) | 3.0% | not tried | — | — |
+| `16K–32K` | 8 (0.0%) | 0.4% | not tried | — | — |
+| `> 32K` | 2 (0.0%) | 0.2% | not tried | — | — |
+
 ## Repository layout
 
 - `compilers/msvc2012/` — self-contained baseline for Visual C++ 2012 x64 (`model/`, `rc/`, `scripts/`, `docs/`, `data/`).

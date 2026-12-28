@@ -80,6 +80,25 @@ Pass-by-pass backward steps verified directly against the forward model on `t42c
 | Recovered IR → C++ (`BackToC` + `rcil2c`) | 408 | 417 | 97.8 % |
 | End-to-end post-Encode → C++ (`FullBackToC`, all 11 backward passes + `rcil2c`) | 259 | 417 | 62.1 % |
 
+### Reverse reader by byte band (Fallout 4, `g41a–e`, with search)
+
+Powers-of-two size bands up to `> 32K` bytes (`rc rcbench table --pow2`). Bands above 1 KB have not been sampled yet and are shown as `not tried` rather than counted as failed (`g41a–e` stop at 900 B; the 1K–32K+ bands are 1.6% of functions and 24.7% of code bytes).
+
+| Size band | Game functions (share) | Share of code bytes | Exact / tried (95% Wilson CI) | Median / Q1 instr agreement | Stop: no text / no compile / differs |
+|---|---:|---:|---|---|---|
+| `< 32 B` | 72,710 (26.6%) | 2.4% | 79 / 80 (98.8%, 93–100%) | 100.0% / 100.0% | 0 / 0 / 1 |
+| `32–64 B` | 57,706 (21.1%) | 6.9% | 88 / 88 (100.0%, 96–100%) | 100.0% / 100.0% | 0 / 0 / 0 |
+| `64–128 B` | 72,000 (26.4%) | 16.6% | 75 / 77 (97.4%, 91–99%) | 100.0% / 100.0% | 0 / 0 / 2 |
+| `128–256 B` | 38,664 (14.2%) | 17.2% | 45 / 54 (83.3%, 71–91%) | 100.0% / 100.0% | 0 / 0 / 9 |
+| `256–512 B` | 19,199 (7.0%) | 17.1% | 23 / 42 (54.8%, 40–69%) | 100.0% / 88.3% | 1 / 0 / 18 |
+| `512–1K` | 8,469 (3.1%) | 15.1% | 3 / 19 (15.8%, 6–38%) | 90.3% / 78.4% | 0 / 0 / 16 |
+| `1K–2K` | 2,954 (1.1%) | 10.3% | not tried | — | — |
+| `2K–4K` | 1,015 (0.4%) | 7.0% | not tried | — | — |
+| `4K–8K` | 279 (0.1%) | 3.8% | not tried | — | — |
+| `8K–16K` | 112 (0.0%) | 3.0% | not tried | — | — |
+| `16K–32K` | 8 (0.0%) | 0.4% | not tried | — | — |
+| `> 32K` | 2 (0.0%) | 0.2% | not tried | — | — |
+
 ### Why some modules are intentionally low
 
 The forward model targets everything in `c2.dll` that determines a function's machine bytes and unwind/exception tables (modules **02 to 21**). The remaining low percentages are mostly infrastructure that does not affect emitted code:

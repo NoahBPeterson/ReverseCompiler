@@ -289,6 +289,7 @@ public static partial class rcbench {
     }
 
     public static readonly Lst<(long, long)> CLASSES = [(0, 32), (32, 60), (60, 120), (120, 300), (300, 900), (900, 2000), (2000, 5000), (5000, 1L << 40)];
+    public static readonly Lst<(long, long)> POW2_CLASSES = [(0, 32), (32, 64), (64, 128), (128, 256), (256, 512), (512, 1024), (1024, 2048), (2048, 4096), (4096, 8192), (8192, 16384), (16384, 32768), (32768, 1L << 40)];
     /// <summary>95 % interval of a share k of n (Wilson score).</summary>
     // rcbench.py:293
     public static (double, double) _wilson(long k, long n, double z = 1.96) {
@@ -308,7 +309,8 @@ public static partial class rcbench {
     ///              (the hits' own sizes: inside a class the exact ones are the smaller ones).
     /// Both with a 95 % interval from the per-class sampling error.</summary>
     // rcbench.py:304
-    public static void table(Lst<string> names) {
+    public static void table(Lst<string> names, bool pow2 = false) {
+        var classes = pow2 ? POW2_CLASSES : CLASSES;
         var F = Json.obj(rcpath.in_project("local/f4check/function_index.json")).List("functions");
         var rows = new Dict<string, Obj>();
         foreach (string nm in names)
@@ -321,7 +323,7 @@ public static partial class rcbench {
         var by = new Counter<(long, long)>();
         foreach (var f in F) {
             long size = f.As<Obj>()!.Long("size");
-            foreach (var c in CLASSES)
+            foreach (var c in classes)
                 if (c.Item1 <= size && size < c.Item2) {
                     fn[c] += 1;
                     by[c] += size;
@@ -331,9 +333,13 @@ public static partial class rcbench {
         print("size class     sample thunk  read compile exact  exact%   95% interval   rows / instr   per 100 ins " +
             "| share of fn  of bytes");
         double wf = 0.0, wb = 0.0, vf = 0.0, vb = 0.0, cf_ = 0.0, cb = 0.0;
-        foreach (var c in CLASSES) {
+        foreach (var c in classes) {
             var A = new Lst<Obj>(rows.Values.Where(r => r.Opt("size") is long s && c.Item1 <= s && s < c.Item2));
-            if (A.Count == 0) continue;
+            if (A.Count == 0) {
+                print(Fmt.F("%5d-%-7s  not tried                                                                            | %5.1f %%     %5.1f %%",
+                    c.Item1, c.Item2 < (1L << 40) ? c.Item2 : "up", 100.0 * fn[c] / tf, 100.0 * by[c] / tb));
+                continue;
+            }
             long n = A.Count;
             A = new(A.Select(r => r.Str("status") == "thunk" && r.Get("best_rows") == 0 ? new Obj(r.Items) { ["status"] = "ok" } : r));     // written as such
             var R = new Lst<Obj>(A.Where(r => r.Str("status") != "thunk"));           // compiler-made thunks come with their class
@@ -423,7 +429,7 @@ public static partial class rcbench {
         else if (cmd == "mksample")
             mksample(argv[1], int64(opt("--lo", "0"), 0), int64(opt("--hi", "0x7fffffff"), 0), int64(opt("--n", "60")),
                 int64(opt("--seed", "41")), argv.Contains("--matched"), argv.Contains("--truth"), argv.Contains("--fresh"));
-        else if (cmd == "table") table(argv.Cut(1));
+        else if (cmd == "table") table(new(argv.Cut(1).Where(x => x != "--pow2")), argv.Contains("--pow2"));
         else if (cmd == "report")
             summary(new(read($"{OUT}/rcbench_{argv[1]}.jsonl").Split('\n').Where(l => l.Strip() != "").Select(l => Json.loads(l).As<Obj>()!)));
         else if (cmd == "show") {
