@@ -47,7 +47,7 @@ Pass-by-pass inverses and chained backward pipelines verified against the forwar
 | `ChainToLower` (`ChainToLowerBack`) | 386 | 417 | 92.6% | 0 failed |
 | `GlobalOptimize` (`GlobalOptimizeBack`) | 231 | 417 | 55.4% | `t42c` 137/147 (93.2%), 0 failed |
 | Recovered IR → C++ (`BackToC` + `rcil2c`) | 408 | 417 | 97.8% | `deep=1`, 0 failed |
-| End-to-end post-Encode → C++ (`FullBackToC`) | 337 | 417 | 80.8% | `t42c` 146/147 (99.3%), 0 failed |
+| End-to-end post-Encode → C++ (`FullBackToC`) | 417 | 417 | 100.0% | 0 diffs, 0 failed across all 417 functions |
 
 ## Reverse reader
 
@@ -88,6 +88,6 @@ By powers-of-two byte band (`g41a–e`, with search; `rc rcbench table --pow2`; 
 
 ## Next steps
 
-1. **Backward path (`docs/BACKWARD.md`):** Continue closing gaps from least-implemented to most-implemented: `CodegenToBytesBack` (47.5%), `GlobalOptimizeBack` (55.4%), `RegToBytesBack`/`PostLowerToBytesBack` (58.5%), `FrameToBytesBack` (60.7%), `FullBackToC` (80.8%), and `TailBehindFrameBack` (85.6%), then drive the full chain directly from raw bytes (`DecodeBack` → `FullBackToC`).
+1. **Backward path (`docs/BACKWARD.md`):** Continue closing gaps from least-implemented to most-implemented: `CodegenToBytesBack` (47.5%), `GlobalOptimizeBack` (55.4%), `RegToBytesBack`/`PostLowerToBytesBack` (58.5%), `FrameToBytesBack` (60.7%), and `TailBehindFrameBack` (85.6%), then drive the full chain directly from raw bytes (`DecodeBack` → `FullBackToC`).
 2. **Additional compiler versions:** Add new compiler baselines alongside `compilers/msvc2012/` under `compilers/<version>/`.
 3. **Unreached forward branches:** Model any refused branch in `compilers/msvc2012/model/` when a real function hits it (never silently skip).

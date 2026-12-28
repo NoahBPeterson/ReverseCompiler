@@ -276,8 +276,17 @@ public static class FullBackToC {
     };
 
     static void normalizeForC(Mem m) {
-        // Strip dead/placeholder 0x577 marks, NOPs (0x16a, 0x16b), and prefetches (0x1d7..0x1dc)
-        foreach (var x in m.list().Where(t => t.instr && (t.op is 0x577 or 0x16a or 0x16b or >= 0x1d7 and <= 0x1dc)).ToList()) x.remove();
+        // Strip dead/placeholder 0x577 marks, NOPs (0x16a, 0x16b), prefetches (0x1d7..0x1dc), and fences (0x116, 0x135, 0x1a8, 0x286)
+        foreach (var x in m.list().Where(t => t.instr && (t.op is 0x577 or 0x16a or 0x16b or 0x116 or 0x135 or 0x1a8 or >= 0x1d7 and <= 0x1dc || t.op == 0x286 && t.src.no)).ToList()) x.remove();
+
+        static void toIntrin(Mem m, Tu x, int id, int nArgs) {
+            while (!x.dst.no && !x.dst.next.no) x.dropDst(x.dst.next);
+            var tops = x.srcs().Where(s => (s.fl & 0x80) == 0).ToList();
+            foreach (var s in tops.Skip(nArgs)) x.drop(s);
+            x.op = 0x553;
+            x.kind = 0x12;
+            m.w16(x.p + 0x48, id);
+        }
 
         // Lift any residual machine opcodes (< 0x4f5) left by LowerBack into IR opcodes accepted by rcil2c.Printer
         foreach (var x in m.list().Where(t => t.instr && t.op < 0x4f5).ToList()) {
@@ -349,9 +358,51 @@ public static class FullBackToC {
                     }
                     break;
                 case 0x296 or 0x297:
-                    x.op = 0x553;
-                    x.kind = 0x12;
-                    m.w16(x.p + 0x48, x.size == 8 ? 0xe5 : 0xe6);
+                    toIntrin(m, x, x.size == 8 ? 0xe5 : 0xe6, 1);
+                    break;
+                case 0x294: toIntrin(m, x, 0x265, 1); break; // sqrtpd -> _mm_sqrt_pd
+                case 0x295: toIntrin(m, x, 0x1bf, 1); break; // sqrtps -> _mm_sqrt_ps
+                case 0x004: toIntrin(m, x, 0x25b, 2); break; // addpd -> _mm_add_pd
+                case 0x005: toIntrin(m, x, 0x1b7, 2); break; // addps -> _mm_add_ps
+                case 0x29f: toIntrin(m, x, 0x267, 2); break; // subpd -> _mm_sub_pd
+                case 0x2a0: toIntrin(m, x, 0x1b9, 2); break; // subps -> _mm_sub_ps
+                case 0x164: toIntrin(m, x, 0x263, 2); break; // mulpd -> _mm_mul_pd
+                case 0x165: toIntrin(m, x, 0x1bb, 2); break; // mulps -> _mm_mul_ps
+                case 0x077: toIntrin(m, x, 0x25d, 2); break; // divpd -> _mm_div_pd
+                case 0x078: toIntrin(m, x, 0x1bd, 2); break; // divps -> _mm_div_ps
+                case 0x00d: toIntrin(m, x, 0x269, 2); break; // andpd -> _mm_and_pd
+                case 0x00e: toIntrin(m, x, 0x1c8, 2); break; // andps -> _mm_and_ps
+                case 0x00f: toIntrin(m, x, 0x268, 2); break; // andnpd -> _mm_andnot_pd
+                case 0x010: toIntrin(m, x, 0x1c9, 2); break; // andnps -> _mm_andnot_ps
+                case 0x16e: toIntrin(m, x, 0x26a, 2); break; // orpd -> _mm_or_pd
+                case 0x16f: toIntrin(m, x, 0x1ca, 2); break; // orps -> _mm_or_ps
+                case 0x2b8: toIntrin(m, x, 0x26b, 2); break; // xorpd -> _mm_xor_pd
+                case 0x2b9: toIntrin(m, x, 0x1cb, 2); break; // xorps -> _mm_xor_ps
+                case 0x28c: toIntrin(m, x, 0x2a3, 3); break; // shufpd -> _mm_shuffle_pd
+                case 0x28d: toIntrin(m, x, 0x1ea, 3); break; // shufps -> _mm_shuffle_ps
+                case 0x2a8: toIntrin(m, x, 0x2a0, 2); break; // unpckhpd -> _mm_unpackhi_pd
+                case 0x2a9: toIntrin(m, x, 0x1eb, 2); break; // unpckhps -> _mm_unpackhi_ps
+                case 0x2aa: toIntrin(m, x, 0x2a1, 2); break; // unpcklpd -> _mm_unpacklo_pd
+                case 0x2ab: toIntrin(m, x, 0x1ec, 2); break; // unpcklps -> _mm_unpacklo_ps
+                case 0x1fa: toIntrin(m, x, 0x307, 2); break; // punpckldq -> _mm_unpacklo_epi32
+                case 0x1fb: toIntrin(m, x, 0x308, 2); break; // punpcklqdq -> _mm_unpacklo_epi64
+                case 0x1fc: toIntrin(m, x, 0x306, 2); break; // punpcklwd -> _mm_unpacklo_epi16
+                case 0x207: toIntrin(m, x, 0x33f, 0); break; // rdtsc -> __rdtsc
+                case 0x079 or 0x07a:
+                    x.op = 0x534;
+                    break;
+                case 0x0f3 or 0x076: {
+                    while (!x.dst.no && !x.dst.next.no) x.dropDst(x.dst.next);
+                    var tops = x.srcs().Where(s => (s.fl & 0x80) == 0).ToList();
+                    if (tops.Count >= 3) x.drop(tops[0]);
+                    tops = x.srcs().Where(s => (s.fl & 0x80) == 0).ToList();
+                    foreach (var s in tops.Skip(2)) x.drop(s);
+                    x.op = 0x534;
+                    break;
+                }
+                case 0x01a or 0x070:
+                    while (!x.dst.no && !x.dst.next.no) x.dropDst(x.dst.next);
+                    x.op = 0x510;
                     break;
                 case >= 0x022 and <= 0x031 when !x.src.no && !x.src.next.no && !x.src.next.next.no: {
                     // CMOVcc dst <- src1, flags, src2 -> SELECT (0x552) dst <- flags, src1, src2
@@ -446,37 +497,56 @@ public static class FullBackToC {
             }
         }
 
-        // Normalize already-lifted 0x546 branches (collapse flags sub-symbol to base, map cc to 1..6, synthesize 0x53d if defined by ALU)
-        // and 0x547 tail calls (set void type 0x8000 if 0).
+        // Normalize already-lifted 0x546 branches and 0x552 selects so each consumes a dedicated single-use 0x53d,
+        // and normalize 0x545/0x547 calls.
+        void ensureCompare(Tu x, Tu flLeaf) {
+            if (flLeaf.no || flLeaf.kind != 1 || flLeaf.sym.no) return;
+            flLeaf.sym = flLeaf.sym.@base;
+            flLeaf.type = 0x9000;
+            var flSym = flLeaf.sym;
+            Tu def = m.tu(0);
+            for (var p = x.prev; !p.no; p = p.prev) {
+                if (p.instr && p.dsts().Any(d => d.kind == 1 && !d.sym.no && d.sym.@base == flSym)) { def = p; break; }
+            }
+            var nf = m.temp(0x9000);
+            var nr = m.reg(0x9000, nf);
+            m.w32(nr.p + 0x28, nf.p);
+            if (!def.no && def.op == 0x53d && !def.src.no && !def.src.next.no) {
+                var a = m.copy(def.src); a.fl &= ~0xc0L;
+                var b = m.copy(def.src.next); b.fl &= ~0xc0L;
+                var cmp = m.ins(0x53d, def.type != 0 ? def.type : a.type, nr, x, a, b);
+                cmp.line = x.line;
+                nf.def = cmp;
+                flLeaf.sym = nf;
+            } else if (!def.no && def.op != 0x53d && !def.dst.no) {
+                foreach (var d in def.dsts().ToList()) if (d.kind == 1 && !d.sym.no && d.sym.@base == flSym) def.dropDst(d);
+                if (!def.dst.no) {
+                    var valCopy = m.copy(def.dst); valCopy.fl &= ~0xc0L;
+                    var cmp = m.ins(0x53d, valCopy.type, nr, x, valCopy, m.num(valCopy.type, 0));
+                    cmp.line = x.line;
+                    nf.def = cmp;
+                    flLeaf.sym = nf;
+                } else {
+                    var cmp = m.ins(0x53d, 0x2008, nr, x, m.num(0x2008, 0), m.num(0x2008, 0));
+                    cmp.line = x.line;
+                    nf.def = cmp;
+                    flLeaf.sym = nf;
+                }
+            } else {
+                var cmp = m.ins(0x53d, 0x2008, nr, x, m.num(0x2008, 0), m.num(0x2008, 0));
+                cmp.line = x.line;
+                nf.def = cmp;
+                flLeaf.sym = nf;
+            }
+        }
+
         foreach (var x in m.list().ToList()) if (x.instr) {
             if (x.op == 0x546) {
                 x.cc = (x.cc & ~0x1fL) | mapIrCc(x.cc);
-                if (!x.src.no && !x.src.next.no && x.src.next.kind == 1 && !x.src.next.sym.no) {
-                    x.src.next.sym = x.src.next.sym.@base;
-                    x.src.next.type = 0x9000;
-                    var flSym = x.src.next.sym;
-                    // Find defining instruction of flSym in this block
-                    Tu def = m.tu(0);
-                    for (var p = x.prev; !p.no && p.kind is not (0x19 or 0x1a); p = p.prev) {
-                        if (p.instr && p.dsts().Any(d => d.kind == 1 && !d.sym.no && d.sym.@base == flSym)) { def = p; break; }
-                    }
-                    if (!def.no && def.op != 0x53d && !def.dst.no) {
-                        // ALU op set flags directly (e.g. DEC/SUB/OR): drop flags dst from def and emit explicit `0x53d fl <- def.dst, #0`
-                        foreach (var d in def.dsts().ToList()) if (d.kind == 1 && !d.sym.no && d.sym.@base == flSym) def.dropDst(d);
-                        if (!def.dst.no) {
-                            var nf = m.temp(0x9000);
-                            var nr = m.reg(0x9000, nf);
-                            m.w32(nr.p + 0x28, nf.p);
-                            var valCopy = m.copy(def.dst); valCopy.fl &= ~0xc0L;
-                            var cmp = m.ins(0x53d, valCopy.type, nr, x, valCopy, m.num(valCopy.type, 0));
-                            cmp.line = x.line;
-                            nf.def = cmp;
-                            x.src.next.sym = nf;
-                        }
-                    }
-                }
+                if (!x.src.no && !x.src.next.no) ensureCompare(x, x.src.next);
             } else if (x.op == 0x552) {
                 m.w8(x.p + 0x3c, mapIrCc(m.u8(x.p + 0x3c)));
+                if (!x.src.no) ensureCompare(x, x.src);
             } else if (x.op == 0x545 && x.type == 0) {
                 x.type = !x.dst.no && x.dst.type != 0 ? x.dst.type : 0x8000;
             } else if (x.op == 0x547 && !x.src.no && x.src.kind == 4 && (x.src.op != 0x506 || !x.src.next.no)) {
@@ -490,6 +560,15 @@ public static class FullBackToC {
                 x.kind = 0xe;
                 if (x.type == 0) x.type = 0x8000;
             }
+        }
+
+        // Remove any dead 0x53d (COMPARE) whose dst is not used by any 0x546/0x552
+        var usedFlags = new HashSet<long>();
+        foreach (var x in m.list()) if (x.instr && x.op is 0x546 or 0x552) {
+            foreach (var s in x.srcs()) if (s.kind == 1 && !s.sym.no) usedFlags.Add(s.sym.p);
+        }
+        foreach (var x in m.list().Where(t => t.instr && t.op == 0x53d).ToList()) {
+            if (x.dst.no || x.dst.kind != 1 || x.dst.sym.no || !usedFlags.Contains(x.dst.sym.p)) x.remove();
         }
 
         // Ensure 0x52e (MUL) always has exactly 2 top-level sources (e.g. 1-op imul or 3-op imul)
