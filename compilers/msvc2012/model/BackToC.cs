@@ -276,8 +276,8 @@ public static class FullBackToC {
     };
 
     static void normalizeForC(Mem m) {
-        // Strip dead/placeholder 0x577 marks and NOPs (0x16a, 0x16b)
-        foreach (var x in m.list().Where(t => t.instr && t.op is 0x577 or 0x16a or 0x16b).ToList()) x.remove();
+        // Strip dead/placeholder 0x577 marks, NOPs (0x16a, 0x16b), and prefetches (0x1d7..0x1dc)
+        foreach (var x in m.list().Where(t => t.instr && (t.op is 0x577 or 0x16a or 0x16b or >= 0x1d7 and <= 0x1dc)).ToList()) x.remove();
 
         // Lift any residual machine opcodes (< 0x4f5) left by LowerBack into IR opcodes accepted by rcil2c.Printer
         foreach (var x in m.list().Where(t => t.instr && t.op < 0x4f5).ToList()) {
@@ -334,12 +334,12 @@ public static class FullBackToC {
                     break;
                 case 0x103 or 0x107:
                     if (!x.src.no && x.src.kind == 4 && x.src.op != 0x506) {
-                        // Tail call: lift to 0x545 (CALL) after dropping rsp/set/scratch operands
+                        // Tail call: lift to 0x545 (CALL) after dropping non-attached rsp/set/scratch operands
                         foreach (var d in x.dsts().ToList()) {
-                            if (d.kind == 0xa || d.kind == 0xb || d.kind == 1 && !d.phys.no && d.sym == d.phys && d.phys.id is 0x80 or 0x161) x.dropDst(d);
+                            if ((d.fl & 0x80) == 0 && (d.kind == 0xa || d.kind == 0xb || d.kind == 1 && !d.phys.no && d.sym == d.phys && d.phys.id is 0x80 or 0x161)) x.dropDst(d);
                         }
                         foreach (var s in x.srcs().Skip(1).ToList()) {
-                            if (s.kind == 0xb || s.kind == 1 && !s.phys.no && s.sym == s.phys && s.phys.id == 5) x.drop(s);
+                            if ((s.fl & 0x80) == 0 && (s.kind == 0xb || s.kind == 1 && !s.phys.no && s.sym == s.phys && s.phys.id == 5)) x.drop(s);
                         }
                         x.op = 0x545;
                         x.kind = 0xe;
@@ -368,7 +368,7 @@ public static class FullBackToC {
                     m.w8(x.p + 0x3c, mapIrCc(cc > 0 ? cc : 1));
                     break;
                 }
-                case >= 0x27d and <= 0x286 when !x.src.no: {
+                case >= 0x278 and <= 0x286 when !x.src.no: {
                     // SETcc dst <- flags -> SELECT (0x552) dst <- flags, #1, #0
                     var fl = m.copy(x.src); fl.fl &= ~0xc0L;
                     if (fl.kind == 1 && !fl.sym.no) { fl.sym = fl.sym.@base; fl.type = 0x9000; }
@@ -382,7 +382,7 @@ public static class FullBackToC {
                 case 0x003 or 0x006 or 0x007 or 0x126:
                     x.op = 0x52c;
                     while (!x.dst.no && !x.dst.next.no) x.dropDst(x.dst.next);
-                    while (!x.src.no && !x.src.next.no && !x.src.next.next.no) x.drop(x.src.next.next);
+                    { var tops = x.srcs().Where(s => (s.fl & 0x80) == 0).ToList(); foreach (var s in tops.Skip(2)) x.drop(s); }
                     break;
                 case 0x29e or 0x2a1 or 0x2a2:
                     x.op = 0x52d;
@@ -390,15 +390,19 @@ public static class FullBackToC {
                 case 0x0f4 or 0x0f5 or 0x0f6 or 0x0f7 or 0x163 or 0x166 or 0x167:
                     x.op = 0x52e;
                     while (!x.dst.no && !x.dst.next.no) x.dropDst(x.dst.next);
-                    while (!x.src.no && !x.src.next.no && !x.src.next.next.no) x.drop(x.src.next.next);
+                    {
+                        var tops = x.srcs().Where(s => (s.fl & 0x80) == 0).ToList();
+                        if (tops.Count == 1 && !x.dst.no) { var c = m.copy(x.dst); c.fl &= ~0xc0L; x.append(c); }
+                        else foreach (var s in tops.Skip(2)) x.drop(s);
+                    }
                     break;
-                case 0x00a:
+                case 0x00a or 0x120:
                     x.op = 0x531;
                     break;
-                case 0x16d:
+                case 0x16d or 0x125:
                     x.op = 0x532;
                     break;
-                case 0x2b5 or 0x2b6 or 0x2b7 or 0x1dd:
+                case 0x2b5 or 0x2b6 or 0x2b7 or 0x1dd or 0x127:
                     x.op = 0x533;
                     break;
                 case 0x288:
@@ -407,9 +411,18 @@ public static class FullBackToC {
                 case 0x21a or 0x28a:
                     x.op = 0x537;
                     break;
-                case 0x15b or 0x15c or 0x15d or 0x160 or 0x161 or 0x162 or 0x065 or 0x066 or 0x067 or 0x068 or 0x06e or 0x06f:
+                case 0x05b or 0x15b or 0x15c or 0x15d or 0x160 or 0x161 or 0x162 or 0x065 or 0x066 or 0x067 or 0x068 or 0x06e or 0x06f:
                     x.op = 0x514;
+                    { var tops = x.srcs().Where(s => (s.fl & 0x80) == 0).ToList(); foreach (var s in tops.Skip(1)) x.drop(s); }
                     break;
+                case 0x121: {
+                    // LOCK CMPXCHG -> COPY dst <- src
+                    while (!x.dst.no && !x.dst.next.no) x.dropDst(x.dst.next);
+                    var tops = x.srcs().Where(s => (s.fl & 0x80) == 0).ToList();
+                    foreach (var s in tops.Skip(1)) x.drop(s);
+                    x.op = 0x510;
+                    break;
+                }
                 case 0x075 or 0x124 when !x.src.no:
                     x.append(m.num(x.type, 1));
                     x.op = 0x52d;
@@ -419,13 +432,13 @@ public static class FullBackToC {
                     x.op = 0x52c;
                     break;
                 case 0x018: {
-                    // Lift residual CALL (0x018 -> 0x545): drop rsp/set/scratch operands, keep callee + args
+                    // Lift residual CALL (0x018 -> 0x545): drop non-attached rsp/set/scratch operands, keep callee + args
                     foreach (var d in x.dsts().ToList()) {
-                        if (d.kind == 0xa || d.kind == 0xb || d.kind == 1 && !d.phys.no && d.sym == d.phys && d.phys.id is 0x80 or 0x161) x.dropDst(d);
+                        if ((d.fl & 0x80) == 0 && (d.kind == 0xa || d.kind == 0xb || d.kind == 1 && !d.phys.no && d.sym == d.phys && d.phys.id is 0x80 or 0x161)) x.dropDst(d);
                     }
                     var srcs = x.srcs().ToList();
                     foreach (var s in srcs.Skip(1)) {
-                        if (s.kind == 0xb || s.kind == 1 && !s.phys.no && s.sym == s.phys && s.phys.id == 5) x.drop(s);
+                        if ((s.fl & 0x80) == 0 && (s.kind == 0xb || s.kind == 1 && !s.phys.no && s.sym == s.phys && s.phys.id == 5)) x.drop(s);
                     }
                     x.op = 0x545;
                     break;
@@ -468,15 +481,23 @@ public static class FullBackToC {
                 x.type = !x.dst.no && x.dst.type != 0 ? x.dst.type : 0x8000;
             } else if (x.op == 0x547 && !x.src.no && x.src.kind == 4 && (x.src.op != 0x506 || !x.src.next.no)) {
                 foreach (var d in x.dsts().ToList()) {
-                    if (d.kind == 0xa || d.kind == 0xb || d.kind == 1 && !d.phys.no && d.sym == d.phys && d.phys.id is 0x80 or 0x161) x.dropDst(d);
+                    if ((d.fl & 0x80) == 0 && (d.kind == 0xa || d.kind == 0xb || d.kind == 1 && !d.phys.no && d.sym == d.phys && d.phys.id is 0x80 or 0x161)) x.dropDst(d);
                 }
                 foreach (var s in x.srcs().Skip(1).ToList()) {
-                    if (s.kind == 0xb || s.kind == 1 && !s.phys.no && s.sym == s.phys && s.phys.id == 5) x.drop(s);
+                    if ((s.fl & 0x80) == 0 && (s.kind == 0xb || s.kind == 1 && !s.phys.no && s.sym == s.phys && s.phys.id == 5)) x.drop(s);
                 }
                 x.op = 0x545;
                 x.kind = 0xe;
                 if (x.type == 0) x.type = 0x8000;
             }
+        }
+
+        // Ensure 0x52e (MUL) always has exactly 2 top-level sources (e.g. 1-op imul or 3-op imul)
+        foreach (var x in m.list()) if (x.instr && x.op == 0x52e) {
+            while (!x.dst.no && !x.dst.next.no) x.dropDst(x.dst.next);
+            var tops = x.srcs().Where(s => (s.fl & 0x80) == 0).ToList();
+            if (tops.Count == 1 && !x.dst.no) { var c = m.copy(x.dst); c.fl &= ~0xc0L; x.append(c); }
+            else foreach (var s in tops.Skip(2)) x.drop(s);
         }
 
         // Rebuild def/use counts so only true single-def, single-use cls==3 temps stay kind==1 (REG);
