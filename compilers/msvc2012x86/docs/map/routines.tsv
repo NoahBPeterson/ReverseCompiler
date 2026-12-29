@@ -24,3 +24,13 @@ chapter	pass	address	routine	bytes	sources	status	where	remark
 20	Schedule	50db9710	SchmdGetP6FuncUnit	262	-	named	rc_passes.md 3	which unit an instruction needs (3.3)
 20	Schedule	50db9820	SchmdComputeDynamicPriority	170	-	named	rc_passes.md 3	puts rotations first (3.3); without the decoder pairs of x64
 20	Schedule	50db98d0	SchmdShouldDelayForMacroFusion	-	-	named	rc_passes.md 3	keeps a comparison at its jump (3.4)
+04	dop2_InitialOptsAndSetup	50e9a290	Inline	503	-	named	rc_passes.md 4	one call per function
+04	Inline	50e7f860	GetInlineCandidates	1950	-	named	rc_passes.md 4	lists the calls; not read
+04	Inline	50de6380	ConsiderCandidate	790	-	named	rc_passes.md 4	one call per candidate; seen from its result only
+04	Inline	50ea74b0	ShouldInlineCallTuple	365	-	named	rc_passes.md 4	the order of the tests (4.2)
+04	Inline	50ea6f30	InlCallGraphDecision	966	-	named	rc_passes.md 4	cost, score and the exception for loops (4.3 to 4.5); 28,568 of 28,568 decisions replayed
+04	Inline	50ea6ee0	InlExtractFuncSize	75	-	named	rc_passes.md 4	the size of the callee (4.3)
+04	Inline	50ea7e60	InlBenefit	1008	-	named	rc_passes.md 4	what the arguments save (4.3); its results were taken from the recording
+04	Inline	50ea6e80	InlBadCandidate	-	-	named	rc_passes.md 4	the two refusals after a yes (4.6); read, its result was taken from the recording
+04	Inline	50efb910	InlInvariantArgs	1100	-	named	rc_passes.md 4	arguments the loop does not change (4.6); not read
+04	Inline	50e55670	WGWeightFG	1090	-	named	rc_passes.md 4	the weights of the blocks (4.4); not read, they were taken from the recording
