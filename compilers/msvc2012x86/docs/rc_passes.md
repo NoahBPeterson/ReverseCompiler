@@ -76,7 +76,8 @@ Not read: how `NColBestCoverage` 50dc9230 weighs the parts of a split value.
 ### 1.6 The stack slot of a parameter
 
 A stored value or a local whose address is taken moves into the slot of a parameter that is no longer needed, but only when the parameter was read in an expression (`p + 1`, a member, a test, a copy).
-Passing it on unchanged does not count: `ra|slot|parameter|a` against `|b`, where the local needs a slot of its own (`push ecx`). Compiled only; `StackPack` was not read for this.
+Passing it on unchanged does not count: `ra|slot|parameter|a` against `|b`, where the local needs a slot of its own (`push ecx`). Compiled only; the routine that marks such parameters,
+`MdmFlagUnsafeForStackPackParams` 50e5ffb0, was not read. Section 2.3 has the other conditions.
 
 ### 1.7 What the code says about the source
 
@@ -91,4 +92,119 @@ Passing it on unchanged does not count: `ra|slot|parameter|a` against `|b`, wher
 
 - Splitting (`NColBestCoverage`), and what `MeasureBytePressure` 50eb3c60 does.
 - The x87 stack (`/arch:IA32`), vector code, `/O1` beyond single tests.
-- The scheduler, inlining, the frame apart from 1.6.
+- Inlining.
+
+## 2. Stack slots of locals (`StackPack`), 2026-12-29
+
+### 2.1 How it was checked
+
+The lists the packer works on were recorded (every local with size, uses and conflicts, every slot, the final offsets) and the rules below replayed on them, again with the recorder of c2scope, whose
+description of the 32-bit packer of Visual C++ 2005 fits this compiler as well. 899 functions from a random generator:
+
+| Options | Right | Of |
+|---|---:|---:|
+| `/O2` | 899 | 899 |
+| `/O2 /GS-` | 899 | 899 |
+| `/O1` | 899 | 899 |
+| `/O1 /GS-` | 899 | 899 |
+| `/O2 /Oy-` | 899 | 899 |
+| `/O2 /Oy- /GS-` | 899 | 899 |
+
+"Right" means every slot, their order and every offset. Which locals conflict was taken from the recording, not predicted. `/Od` is right for 899 of 899 as well, but shares nothing. Not in these functions: `_alloca`, `__declspec(align)`,
+exception handling. As in section 1 the scripts are outside this repository; a pair of small functions shows each limit (`slots|..`, with the offsets of the listing in `frame`; they count from the return address, so the first parameter is at 8 and
+locals are negative).
+
+### 2.2 The list
+
+As on x64 (`StackPack::AddStackElement` 50e7c050): smaller size first, inside a size more uses first, on a tie the one that reached that number first. The order of declaration does not count. A use is one place in the code, inside a loop or not
+(`slots|loop_use|a`: two places after the loop beat one in it; `|b`).
+
+### 2.3 Which slot a local gets
+
+`StackPack::ColorStackElements` 50e2e070, `StackPack::colorElemental` 50e2e860. As on x64, the slot of a parameter is tried first, then the slots made so far from the newest back, with the same limit: the local is at most twice as large as the slot is
+at that moment, and no two of its users are alive at once. So a `char` and an `int` in two blocks need two slots, and with a `short` in a third block all three share one: `slots|share_twice|a` (8 bytes) and `|b` (4 bytes).
+
+Slots of parameters:
+
+- The local must not be larger than the parameter. A `double` fits an `__int64` parameter, not an `int`.
+- None is used in a function with a security cookie (`slots|cookie_parameter|a` and `|b`).
+- **Not in the x64 notes: in a frame without `ebp` all of them are given up when the slots of the locals add up to 112 bytes or more**, and the locals are placed again without them. Beside an `int[27]` a local sits in the slot of the parameter, beside an `int[28]`
+  it does not: `slots|parameter_112|a` and `|b`. With `/Oy-` both stay there.
+
+### 2.4 The order in the frame
+
+Up to 128 bytes and without a cookie the slots keep the order in which they were made. Otherwise `StackPack::QSortColors` 50eee060 sorts them by `uses * 1000 / size`, as on x64, buffers apart from the rest:
+`slots|sorted_128|a` (128 bytes: `int`, `double`, array) and `|b` (132 bytes: the `double` with five uses comes first).
+
+Different from x64:
+
+1. The sum that is compared with 128 (and with 112) counts every slot rounded up to 4 bytes, on x64 to 16. So the sort begins later here.
+2. The first slot is the one nearest `esp`. In a function with an `ebp` frame it is the one nearest `ebp`, so the order of the addresses is turned round.
+
+### 2.5 What the frame says about the source
+
+- Two locals of one size swapped: the number of places where they are used differs, or the order in which they reach it (2.2).
+- A local in the slot of a parameter on one side only: the other locals are at 112 bytes on one side and below on the other, or one side has a cookie (2.3). See also 1.6.
+- A larger frame with fewer locals: one of a size in between is missing (2.3).
+
+### 2.6 Open
+
+`StackPack::TryEbpAdjust` 50f0f3c0, which moves `ebp` in frames over 128 bytes; how the conflicts are found; the routine that decides which parameters may be used (1.6).
+
+## 3. The scheduler, 2026-12-29
+
+### 3.1 How it was checked, and what is scheduled
+
+`Schedule` 50db8150 runs once, after the registers are fixed. A stretch ends at a jump, a switch or a label and after 81 tuples (`SchBlockTail` 50db8410), and needs two instructions (`SchNeedSchedule` 50db83b0). A call does not end it, but nothing crosses it.
+
+The nodes, their dependences with delays, and the order that came out were recorded, and the choice of 3.2 to 3.4 replayed on them. 720 functions from a random generator, 360 for the last row but one:
+
+| Options | Stretches right | Of |
+|---|---:|---:|
+| `/O2` | 2,142 | 2,142 |
+| `/O1` | 2,193 | 2,193 |
+| `/O2 /Oy-` | 2,138 | 2,138 |
+| `/O2 /arch:IA32` | 2,167 | 2,167 |
+| `/O2 /arch:AVX` | 2,155 | 2,155 |
+| `/O2 /fp:fast` | 2,141 | 2,141 |
+| `/O2 /EHsc`, an object with a destructor in every function | 1,090 | 1,090 |
+| `/O2 /favor:ATOM` | 1,013 | 2,142 |
+
+The priorities were right for every instruction, in the last row too (compared without the 1 for a `float` store in 3.2, which was only read). `/favor:ATOM` chooses in a way of its own that was not read. The dependences are input here: how `DagBuildGraph` 50ded830 makes them, and so which two memory accesses may pass each
+other, was not read.
+
+**Functions with exception handling are scheduled.** The x64 notes say (section 2) that they never are. Here all 360 functions of that row have a handler, and the store of the unwind state moves like any other store: in `sched|unwind|state`
+(compiled with `/O2 /EHsc`) three loads come in front of it. The test before the call of `Schedule` in `dop2_PreEncode` lets a function out for one flag of the function, and for a second one only when a third is missing; what sets them was not read.
+
+### 3.2 The priority
+
+`SchComputeStaticPriority` 50db8670:
+
+`2^23` if the instruction sets the flags for the jump at the end `+ 2^15` if it reads memory `+ 1024 * (height + number of successors)`, and, as on x64, 1 more for the store of a `float` or `double`. Height is 1 plus the largest (height of a successor + delay). Ties go to the instruction
+that comes first in the list.
+
+On x64 the height counts 32 and a successor 1024, so one successor more outweighs 31 levels. Here both count the same, and the critical path adds nothing.
+
+### 3.3 The choice in each cycle
+
+`SchSelectInstrs` 50db9300 takes up to three instructions in a cycle, as on x64. What differs is what one of them needs:
+
+- `SchmdGetP6FuncUnit` 50db9710 stands in the place of `SchmdGetK8FuncUnit`. A unit takes one instruction in a cycle and is full when three cycles of work are waiting. Integer and SSE instructions share one unit, so in most code one instruction is taken in a cycle;
+  x87 instructions have their own, and `mul` and `imul` need all units free.
+- `SchmdComputeDynamicPriority` 50db9820 only puts `rol`, `ror`, `rcl`, `rcr` and `bswap` in front of everything once their operands are ready. The extra weight that x64 gives to a pair for the decoder does not exist here.
+
+### 3.4 The comparison and its jump
+
+`SchmdShouldDelayForMacroFusion` 50db98d0, nearly the same rule as on x64: a comparison that the processor can join with the jump waits until only the jump is left. The x64 model leaves out an operand that is a global variable, and that
+test is not here (read; none of the functions tried shows it). Memory against a constant is not joined, so another instruction can stand between the two.
+`sched|compare|memory`: `cmp [ecx+4], 7`, the store, `je`; `sched|compare|register`: the store, the load, `cmp`, `je`.
+
+### 3.5 What the order says about the source
+
+- A store between `cmp` and the jump: the comparison was memory against a constant. With a `cmp reg, ..` right at the jump, the value was in a local or compared with something that is not constant (3.4).
+- Two statements whose values are used up at once come out whole and in the order of the source, because both go through `eax` and the second has to wait: `sched|statements|a` and `|b`.
+- A difference in the order around instruction 81 of a long stretch without jumps comes from further up: one store more at the top, and instructions around 58 to 85 change places while the rest stays (`sched|window|a` and `|b`).
+
+### 3.6 Open
+
+`DagBuildGraph`; `SchmdDepIsBreakable` 50db8870, which lets an address change pass an access when the distance is corrected (read, but taken from the recording in the replay); `/favor:ATOM`; the flags in front of `Schedule`.
