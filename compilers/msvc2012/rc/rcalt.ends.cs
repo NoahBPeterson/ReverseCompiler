@@ -11,6 +11,7 @@ public static partial class rcalt {
     static readonly Rx VOIDS = re.compile(@"\bvoid rt_fn\(");
     /// <summary>most statements in one copy; most lines the text may grow</summary>
     const long COPY = 16, GROW = 80;
+    static readonly bool INTO = env("RC_INTO") != "0";
 
     sealed class Ends {
         readonly Src s; readonly Tree t; readonly bool isvoid, fresh, once, every;
@@ -61,6 +62,15 @@ public static partial class rcalt {
                 if (read(W) == read(M)) n++;
             }
             return n >= 2;
+        }
+
+        static readonly Rx SELECTOR = re.compile(@"^\(*(?:\([suf]\d\))?(\w+)\)* (?:==|!=|<=|>=|<|>) \(?(?:\([suf]\d\))?\(*-?\d\w*\)*$");
+        /// <summary>jumps into another arm that the source has as well: `if (A && B) .. else E` with something to calculate between A and B (the label begins the other arm of an `if` around the jump), and two cases of one `switch` with the same
+        /// statements, reached through a tree of comparisons (jump and label both hang on tests of one variable against numbers)</summary>
+        static bool shorted(Way a, Way g, int d) {
+            if (a.p.Count == d + 2 && a.p[^1].i == 0 && ReferenceEquals(a.p[d].L, g.p[d].L) && a.p[d].i == g.p[d].i) return true;
+            string? v(Nd n) => isif(n) && SELECTOR.match(plain(cond(n)).Item1) is M m ? m.g(1) : null;
+            return g.p.Count > 1 && v(g.node(g.p.Count - 2)) is string own && range(0, a.p.Count - 1).Any(k => v(a.node(k)) == own);
         }
 
         /// <summary>a second copy; variables that live in these statements only get names of their own (locals of a function that was expanded twice)</summary>
@@ -168,10 +178,14 @@ public static partial class rcalt {
                     var (Z, z) = a.p[-1L]; var T = new Lst<Nd>();
                     int j = z + 1;
                     for (; j < Z.Count && !label(Z[j]); j++) { T.Add(Z[j]); if (Z[j].line && JUMP.Is(Z[j].h)) break; }
-                    if (T.Count == 0 && j >= Z.Count || !copyable(T) || i < Y.Count - 1 || !joined(T)) continue;
+                    if (T.Count == 0 && j >= Z.Count || !copyable(T) || i < Y.Count - 1) continue;
                     Nd? lp(Way w) => range(w.p.Count - 2, -1, -1).Select(k => w.node(k)).FirstOrDefault(loop);
+                    // a jump into an arm that does not hold it: `?:` and the returns of an expanded function only jump to the end of a block around them, so the ends were joined
+                    bool into = INTO && (!here || d > 0 && a.p[d - 1].L[a.p[d - 1].i].h.StartsWith("switch") && X.Skip(Math.Min(p, q)).Take(Math.Abs(p - q)).Any(n => n.line && (n.h.StartsWith("case ") || n.h.StartsWith("default:")))) && !shorted(a, g, (int)d);
+                    if (into) { string iv = env("RC_INTO") ?? "2"; if (z == 0 && a.p.Count > 1 && isif(a.node(a.p.Count - 2)) || iv != "1" && !has(T, n => n.line && CALL.Has(n.h)) || iv == "3" && has(T, n => !n.line) || !ReferenceEquals(lp(a), lp(g))) into = false; }
+                    if (!into && !joined(T)) continue;
                     if (has(T, n => n.line && BREAKS.Is(n.h)) && !ReferenceEquals(lp(a), lp(g))) continue;
-                    if (p < q) continue;                                                   // back
+                    if (p < q && !(into && !falls(T))) continue;                           // back
                     var C = copied(T);
                     if (falls(T)) {
                         if (j < Z.Count) C.Add(new Nd($"goto {LABLINE.match(Z[j].h)!.g(1)};"));

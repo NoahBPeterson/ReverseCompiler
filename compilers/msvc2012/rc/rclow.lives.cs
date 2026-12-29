@@ -8,8 +8,8 @@ public static partial class rclow {
     public sealed record Touch(long b, int p, char kind, long off, long n, N? node = null);
 
     /// <summary>the accesses A (block -> in order) to one range of bytes cut into lives.  A new one begins at a run of stores in one block, each cell once, the first cell among them, behind a read or a use of the
-    /// address (or behind older stores to the same cells), when everything read later without the address going out in between was written by the run, and the run has two stores or one of 16 bytes and reaches the middle of the z bytes (one store sets a member, `buf[0] = 0` begins nothing)</summary>
-    public static Lst<Lst<Touch>> lives(Lst<long> order, long z, Dict<long, Lst<Touch>> A, Func<long, IEnumerable<long>> succ, Func<long, IEnumerable<long>> pred) {
+    /// address (or behind older stores to the same cells), when everything read later without the address going out in between was written by the run, and the run has two stores or one of 16 bytes (`single`: one is enough) and reaches the middle of the z bytes (one store sets a member, `buf[0] = 0` begins nothing)</summary>
+    public static Lst<Lst<Touch>> lives(Lst<long> order, long z, Dict<long, Lst<Touch>> A, Func<long, IEnumerable<long>> succ, Func<long, IEnumerable<long>> pred, bool single = false) {
         var all = order.Where(A.Has).SelectMany(b => A[b]).ToLst();
         if (all.Count == 0) return [];
         long lo = all.Min(t => t.off);
@@ -51,7 +51,7 @@ public static partial class rclow {
                 int x = y; while (x > 0 && L[x - 1].kind == 's') x--;
                 int t = y; while (t > x && !range(t, y + 1).Any(j => over(L[(int)j], L[t - 1]))) t--;
                 var W = L.Cut(t, y + 1).ToLst();
-                if (W.Any(w => w.off == lo) && 2 * (W.Max(w => w.off + w.n) - lo) >= z && (W.Count > 1 || W[0].n == 16) && (t > 0 || before(b, W)) && used(b, y + 1, W)) starts[(b, t)] = starts.Count + 1;
+                if (W.Any(w => w.off == lo) && 2 * (W.Max(w => w.off + w.n) - lo) >= z && (single || W.Count > 1 || W[0].n == 16) && (t > 0 || before(b, W)) && used(b, y + 1, W)) starts[(b, t)] = starts.Count + 1;
                 y = x;
             }
         }
@@ -82,7 +82,7 @@ public static partial class rclow {
 
     public partial class Lift {
         /// <summary>the accesses of the statements to the bytes [e, e + z) of the frame</summary>
-        public Lst<Lst<Touch>> lives(long e, long z) {
+        public Lst<Lst<Touch>> lives(long e, long z, bool single = false) {
             var A = new Dict<long, Lst<Touch>>();
             bool hit(long o) => e <= o && o < e + z;
             foreach (long b in order) {
@@ -97,7 +97,7 @@ public static partial class rclow {
                     if (st) put(p, s.dn, 's');
                 }
             }
-            return rclow.lives(order, z, A, goes, b => B[b].pred);
+            return rclow.lives(order, z, A, goes, b => B[b].pred, single);
         }
 
         /// <summary>for the cells C of the local area (rcframe.cells): references of the life with the most in the cells i .. j, and the number of its last one</summary>
@@ -114,7 +114,7 @@ public static partial class rclow {
         /// where the order of the frame asks for it (rcframe.apart).  Option apart: "1" wherever there are several lives, "0" never</summary>
         void apart() {
             lies.Clear(); spans.Clear(); aparts = 0;
-            string how = (string)opts.Get("apart", "");
+            string how = (string)opts.Get("apart", ""); bool turned = false;
             long at = APART;
             void move(N n, long e, long to) {
                 if (n.op == "sa") { if (n.i < APART) n.x = n.i - e + to; }
@@ -130,7 +130,26 @@ public static partial class rclow {
                 doubled += 1;
             }
             foreach (var (e, z) in objs.Items.ToLst()) {
-                if (e >= 0 || z < 8) continue;
+                if (z < 8 || e >= 0 && (e < 8 + 8 * min(4, pweb.Count) || e >= 0x28)) continue;
+                // lives of different widths are different variables, whatever begins them: no variable is stored with 8 bytes here and read with 4 there (a union would be)
+                if (how != "0" && opts.Get("livw") != "0" && z == 8 && lives(e, z, true) is { Count: > 1 } X && X.Select(g => (g, w: wide(g, e))).ToLst() is var Y && Y.All(y => y.w > 0) && Y.Select(y => y.w).Distinct().Count() > 1) {
+                    aparts += 1; sundry += 1;
+                    foreach (var (g, w) in Y) {
+                        // without its address going out it is a plain variable the allocator put there
+                        if (g.All(t => t.kind != 'e' && t.off == e && t.node!.T.c != 5) && g.Any(t => t.kind == 's')) {
+                            var one = g.Select(t => t.kind == 's' ? B[t.b].S[t.p].e! : t.node!).ToLst(); var T = one.FirstOrDefault(n => n.op != "c" && n.T.c != 0 && n.T.n == w)?.T ?? new Ty(1, w);
+                            long v = @new((T.c, w)); foreach (var t in g) if (t.kind == 's') { var st = B[t.b].S[t.p]; (st.kind, st.d, st.x) = ("def", v, default); } else t.node!.set(new N("r", [], t.node.T, v)); turned = true;
+                            continue;
+                        }
+                        long to = at; at += 32; (objs[to], acc[to], lies[to]) = (w, [w], e);
+                        foreach (long o in acc.Keys.Where(o => e < o && o < e + w).ToLst()) acc[o - e + to] = acc[o];
+                        if (algn.TryGet(e, out long al)) algn[to] = Math.Min(al, w);
+                        spans.Add(to);
+                        foreach (var t in g) move(t.node!, e, to);
+                    }
+                    continue;
+                }
+                if (e >= 0) continue;
                 var V = lives(e, z);
                 if (V.Count < 2) continue;
                 aparts += 1;
@@ -144,7 +163,12 @@ public static partial class rclow {
                     foreach (var t in g) move(t.node!, e, to);
                 }
             }
+            if (turned) scan();
         }
+        /// <summary>how many places in the frame held variables of different widths</summary>
+        public long sundry;
+        /// <summary>the bytes a life reads or writes from its first byte on, 1, 2, 4 or 8; 0: nothing says it</summary>
+        static long wide(Lst<Touch> g, long e) { var L = g.Where(t => t.kind != 'e' && t.n > 0).ToLst(); if (L.Count == 0 || L.Min(t => t.off) != e) return 0; long w = L.Max(t => t.off + t.n) - e; return w is 1 or 2 or 4 or 8 && L.All(t => t.off != e || t.n == w) ? w : 0; }
         /// <summary>statement s of block b copies a struct onto its own place: two variables, `y = x`, whose lives only touch there, so colorElemental 10052ec0 gave them the same cells (nobody writes `x = x`, and the
         /// optimizer would have deleted it).  T: the accesses behind the copy with the target of the copy itself, all of the second variable; false when a way leads from there back in front of the copy.
         /// one: they all stand in block b, so a pair of braces can hold them</summary>

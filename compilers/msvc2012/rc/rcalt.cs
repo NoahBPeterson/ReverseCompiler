@@ -334,12 +334,12 @@ public static partial class rcalt {
     /// A value that has to live across a change of its memory is a variable of the source.  mode: load = fields, globals
     /// and addresses, with a constant added; all = every expression</summary>
     // rcalt.py:299
-    public static Alt unshare(string mode) => s => {
+    public static Alt unshare(string mode, long most = 60) => s => {
         var t = tree(s);
         long n = 0;
         var skip = new Set<string>();
         var ctx = rcmem.of(s);
-        foreach (long _ in range(60)) {
+        foreach (long _ in range(most)) {
             var fl = new Flow(t);
             var count = new Dict<string, long>();
             foreach (string x in fl.text) foreach (var m in SET.finditer(x)) count[m.g(1)] = count.Get(m.g(1), 0) + 1;
@@ -356,7 +356,7 @@ public static partial class rcalt {
                 var (T, arr) = s.type(v);
                 var rx = word(v);
                 string b = bare(e);
-                if (T is null || arr || all.Contains("&" + v) || rx.Has(e) || mode == "load" && !(FIELD.Is(b) || ADDR.Is(b)) ||
+                if (T is null || arr || all.Takes(v) || rx.Has(e) || mode == "load" && !(FIELD.Is(b) || ADDR.Is(b)) ||
                     !lasting(fl, d, v, e, ctx) || c is not null && rx.Has(tx.Cut(null, c.Value.a))) {
                     skip.Add(v);
                     continue;
@@ -610,7 +610,7 @@ public static partial class rcalt {
         var F = lines(ln!);
         long hit = 0; var G = new Lst<string>();
         foreach (var (j, y) in enumerate(F)) {
-            if (defines(y, x) || y.Contains("&" + x) || y.StartsWith('L')) {
+            if (defines(y, x) || y.Takes(x) || y.StartsWith('L')) {
                 G.Extend(F.Cut(j));
                 break;
             }
@@ -1340,7 +1340,7 @@ public static partial class rcalt {
     public static Lst<(string, long)> splits(Src s) {
         var fl = new Flow(tree(s)); string B = "\n".Join(s.body); var @out = new Lst<(string, long)>();
         foreach (string v in once(s.body.Select(x => DEF.match(x)).Where(m => m is not null && m.g(1)[0] == 'v').Select(m => m!.g(1)))) {
-            if (B.Contains("&" + v) || s.type(v) is (null, _) or (_, true)) continue;
+            if (B.Takes(v) || s.type(v) is (null, _) or (_, true)) continue;
             var rx = word(v);
             if (sets(v).findall(B).Count != count(s.body, x => defines(x, v))) continue;                 // assigned inside a condition
             var (inn, de) = reaching(fl, v);
@@ -1409,7 +1409,7 @@ public static partial class rcalt {
             (T, U) = (s.type(w), kind(v));
         }
         string B = "\n".Join(s.body);
-        if (T.Item1 is null || T != U || B.Contains("&" + w) || B.Contains("&" + v)) return null;
+        if (T.Item1 is null || T != U || B.Takes(w) || B.Takes(v)) return null;
         var fl = new Flow(tree(s));
         Lst<bool> lw = live(fl, w), lv = live(fl, v);
         Rx sw = sets(w), sv = sets(v);
@@ -1422,6 +1422,18 @@ public static partial class rcalt {
         o.body = new(o.body.Where(x => !(DEF.match(x) is M m && m[1] == v && bare2(m.g(2)) == v)));
         return o;
     };
+
+    static readonly Rx MOVED = re.compile(@"^(v\d+) = (?:\((?:s8|u8|s4|u4|P)\))?(v\d+);$");
+    /// <summary>`w = v;` where v is not needed any more: one variable.  A helper with several returns writes its result into the variable the caller assigns it to (InlineInlinee, UseCallDst), so the caller
+    /// has no copy of its own.  The copy is no matter of taste: a comparison behind it is then one of w, and the ways that set v to a constant are not led past it</summary>
+    public static Src? once_copied(Src s) {
+        var o = s; bool any = false;
+        for (int round = 0; round < 60; round++) {
+            Src? n = null; foreach (string ln in o.body) if (MOVED.match(ln) is M m && m.g(1) != m.g(2) && own(m.g(1), m.g(2))(o) is { } q) { n = q; break; }
+            if (n is null) break; o = n; any = true;
+        }
+        return any ? o : null;
+    }
 
     public static readonly Rx SIMPLE = re.compile(@"^(?!return\b|goto\b|break;|continue;|L\d+:|switch\b).*;$");
 
@@ -1460,7 +1472,7 @@ public static partial class rcalt {
         string v = m.g(1);
         var (T, arr) = s.type(v);
         var rx = word(v);
-        if (T is null || !(sizes is null ? SIZES.Contains(T) : sizes.Any(z => z == T)) || arr || any(s.body, y => y.Contains("&" + v)) || rx.Has(cond(x))) return null;
+        if (T is null || !(sizes is null ? SIZES.Contains(T) : sizes.Any(z => z == T)) || arr || any(s.body, y => y.Takes(v)) || rx.Has(cond(x))) return null;
         string? a = value_of(x.b, v, T), b; long k = i;
         if (a is null) return null;
         if (x.e is not null) b = value_of(x.e, v, T);

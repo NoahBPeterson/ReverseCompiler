@@ -237,18 +237,48 @@ public static partial class rclow {
                     var one = A.Where(x => !behind(x.i, x.j)).ToLst();
                     // a value taken over from in front belongs to the first name
                     two = two.Where(x => x.st || X.Contains(x) || !one.Exists(y => y.key == x.key) || X.Exists(y => y.key == x.key)).ToLst();
-                    if (how != "read" && pointer(w, two, X) || how != "read" && pointer(w, one, X)) continue;
+                    if (how != "read" && (pointer(w, two, X, opts.Get("own1") != "0") || pointer(w, one, X, opts.Get("own1") != "0") || opts.Get("own1") != "0" && (pointer(w, two, X, false) || pointer(w, one, X, false)))) continue;
                     if (how == "part" || !again(w, behind)) break;
                 }
             }
         }
 
+        /// <summary>`inc [w+80]; mov r,[w+24]; test r,r; jcc`: Schedule 100bf7e0 takes the load, the head of the longest chain of the block, in front of a store that cannot meet it, and two accesses through one variable at other offsets cannot
+        /// (ItfPasInterf 100de4f0).  It stands behind, so it went through a variable of its own: the pointer to the container around the place (`w->list.begin()`), whose first member, a pointer, is read behind it.  Option own2: "0" off</summary>
+        void waited() {
+            if (fn.eh is not null || opts.Get("own2") == "0") return; scan();
+            foreach (long w in spots().Keys.ToLst()) {
+                if (dfnof(w).Count + (pweb.Contains(w) ? 1 : 0) != 1) continue;
+                for (long turn = 0; turn < 4; turn++) {
+                    var A = spots().Get(w, []); bool hit = false; var (LP, dom) = loops(order.ToDict(i => i, i => goes(i)));
+                    foreach (var x in A.Where(x => !x.st && x.n.mem.d >= 24 && x.s.x != "vol")) {
+                        long z = next(loading(x.s, x.n).Where(z => z <= x.s.k).Reverse(), -1); if (z < 1 || !blk.Has(z) || blk.Opt(z - 1) != blk.Opt(z)) continue; var y = ins[z]; var u = ins[z - 1];
+                        if (!y.mn.StartsWith("mov") || y.ops[0].k != "r" || u.ops.Count == 0 || u.ops[0].k != "m" || u.mn is "cmp" or "test" or "lea" || u.ops[0].@base != y.ops[1].@base || u.ops[0].index is not null || !A.Any(q => q.st && q.n.mem.d == u.ops[0].disp && !overlap(q.n, x.n))) continue;
+                        // a store whose place the block reads or writes again (`and [m],a .. or [m],b`) heads a chain of its own (SchAddToReadyList 100e5ea0): it stands in front anyway and says nothing
+                        var put = A.First(q => q.st && q.n.mem.d == u.ops[0].disp && !overlap(q.n, x.n)).n; if (A.Any(q => q.i == x.i && q.s.k > z && overlap(q.n, put))) continue;
+                        string r = y.ops[0].reg!; long e = B0[blk[z]].end; if (ins[e - 1].mn[0] != 'j' || ins[e - 1].mn == "jmp") continue; long k = z + 1; while (k < e && !(ins[k].mn is "test" or "cmp") && !written(ins[k]).Contains(r)) k++;
+                        if (k >= e || ins[k].mn is not ("test" or "cmp") || !reads(ins[k]).Has(r)) continue;
+                        bool behind(Spot q) => q.i == x.i ? q.j >= x.j : dom[q.i].Has(x.i); long d = x.n.mem.d; var L = A.Where(behind).ToLst();
+                        var M = L.Where(q => !q.st && q.n.mem.d >= d - 16 && q.n.mem.d < d && q.n.T.n == 8 && q.n.mem.d % 8 == 0).ToLst(); if (M.Count == 0) continue; long at = M.Min(q => q.n.mem.d); if (at <= 0) continue;
+                        // the accesses beside it, not the ones in loops further down (another call); a value taken over in a register goes along
+                        reached(w, L.Where(q => q.n.mem.d >= at && q.n.mem.d <= at + 16 && (LP.Values.All(l => l.Has(q.i) == l.Has(x.i)) || !q.st && !real(q, A.Where(z => z.key == q.key).ToLst()))).ToLst(), at); owns -= 1; pairs += 1; hit = true; break;
+                    }
+                    if (!hit) break;
+                }
+            }
+        }
+
         /// <summary>the accesses L through a pointer to the object around the places that are loaded again; false when there is no such pointer</summary>
-        bool pointer(long w, Lst<Spot> L, Lst<Spot> X) {
+        bool pointer(long w, Lst<Spot> L, Lst<Spot> X, bool near) {
             if (L.Count < 2) return false;
-            var twice = X.Select(x => x.n.mem.d).ToSet();
+            var twice = X.Where(x => !near || L.Contains(x)).Select(x => x.n.mem.d).ToSet();
             if (!L.Exists(x => twice.Contains(x.n.mem.d))) return false;
             long lo = L.Min(x => x.n.mem.d), first = twice.Min();
+            // a container of the class: its first member is a pointer, the number of elements stands behind it (up to 16 bytes away); its accesses go through the pointer, the others stay
+            if (near && first - 16 > 0) {
+                var M = L.Where(x => x.n.mem.d >= first - 16 && x.n.mem.d < first && x.n.T.n == 8 && x.n.mem.d % 8 == 0).ToLst();
+                if (M.Count > 0) { long at = M.Min(x => x.n.mem.d); if (!twice.Contains(at)) { reached(w, L.Where(x => x.n.mem.d >= at && x.n.mem.d <= at + 16 && (x.st || X.Contains(x) || !twice.Contains(x.n.mem.d) || !real(x, L.Where(z => z.key == x.key).ToLst()))).ToLst(), at); owns -= 1; pairs += 1; return true; } }
+            }
             var d0 = new Lst<long> { lo, first - 8, first - 4 }.Where(d => d > 0 && !twice.Contains(d) && d < first).ToLst();
             if (d0.Count == 0) return false;
             reached(w, L, d0[0]);

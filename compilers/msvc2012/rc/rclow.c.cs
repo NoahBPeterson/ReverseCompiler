@@ -180,12 +180,16 @@ public static partial class rclow {
                     var U = useof(s.dw);
                     if (dfnof(s.dw).Count != 1 || U.Count != 1 || U[0].Item1 != i) continue;
                     var (q, n) = (U[0].Item3, U[0].Item4);
+                    // a value an intrinsic makes is never put into its reader (GoptSingleUseCopyProp 1010c770 takes copies only), so `t = f(a, b); g(t, c)` and `g(f(a, b), c)` stay two forms: option vst, "i" results, "im" loads as well
+                    if ((Py.on(opts.Get("vst")) ? opts.Str("vst") : VST) is { Length: > 0 } vst && s.e!.T.n == 16 && s.e.T.c is >= 12 and <= 14 && (s.e.op == "in" || s.e.op == "m" && vst == "im")) { vstats += 1; continue; }
+                    if (s.e!.T.n == 16 && s.e.op == "in" && s.e.T.c is >= 12 and <= 14) vstats += 1;
                     long? j = next(range(p, S.Count).Where(j => ReferenceEquals(S[j], q)).Select(j => (long?)j), null);
                     if (j is null || !moves(s.e!, S, p - 1, j.Value) || !inorder(q, n, s.e!)) continue;
                     if (q.kind == "store" && ReferenceEquals(n, q.e) && opts.Get("rank") != "0" && valuefirst().Has(s.k)) {
                         ranks += 1;
                         continue;
                     }
+                    if (handed(s, q, n)) { hands += 1; continue; }
                     if (latecall(s, q, n)) continue;
                     if (twob.Has(s.dw) || unfolded(s, q, n) || aliased(s, q) || twicein(s.e!, q, n)) continue;
                     if (walled(i, p - 1, j.Value, n)) {
@@ -204,7 +208,7 @@ public static partial class rclow {
                             Py.abs((Int)m.a[1]!.x) == 1 && (Int)s.e.a[1]!.x == (m.i == ADD ? (Int)m.a[1]!.x : -(Int)m.a[1]!.x));
                         if (!half && opts.Get("res") != "fold") continue;
                     }
-                    bool first = loadfirst(i, p - 1, j.Value, n);
+                    bool first = loadfirst(i, p - 1, j.Value, n) || !Py.on(opts.Get("ld1")) && q.kind == "def" && q.e is { op: "in" } q1 && q1.s == "_mm_set_ps1" && ReferenceEquals(q1.a[0], n) && s.e!.op == "m";
                     long c = n.T.c;
                     n.set(s.e);
                     if (c is 1 or 2 && n.T.c == 0) n.T = (c, n.T.n);               // the reader shows the signedness
@@ -218,6 +222,22 @@ public static partial class rclow {
             }
             return ch;
         }
+        /// <summary>`mov T,[b]; mov A,[T+d]; call f` where A is the register of an argument, T another one and A is free all the way: the argument was a variable (`v = b->p->q; if (f(v))`, a parameter of an expanded
+        /// function).  Written into the call, the value has the argument register for its aim and the pointer under it takes the same one: `mov A,[b]; mov A,[A+d]`.  A variable stays one here because GoptSingleUseCopyPropLegal
+        /// 1009b880 does not put it into its reader: when the result of the call is used, the call stands below the top of its tree, and what it may write counts against a value read from memory.  A call that is a
+        /// statement of its own is the top itself: there both forms give the same bytes.  Option argv, "0": off</summary>
+        // probes: runs/low/claude/pa/pa1.cpp to pa4.cpp
+        bool handed(St s, St q, N n) {
+            if (!HANDED || opts.Get("argv") == "0" || s.e is not { op: "m", T: { n: 8 } } e || s.k < 1 || s.k >= ins.Count || ins[s.k] is not { mn: "mov" } d || d.ops.Count < 2) return false;
+            if (d.ops[0] is not { k: "r", w: 64 } r || d.ops[1] is not { k: "m" } m || !rcfn.ARG_G.Contains(r.reg!) || Py.on(m.index) || Py.on(m.seg) || m.@base is null or "rsp" or "rip" || m.@base == r.reg) return false;
+            var a = e.a[0]; while (a is { op: "cv" or "bits" } && a.a[0]!.T.n == a.T.n) a = a.a[0]; if (a is not { op: "m" }) return false;
+            if (lastwrite(m.@base, s.k, B0[blk[s.k]].start) is not long t || ins[t] is not { mn: "mov" } x || x.ops[0] is not { k: "r", w: 64 } || x.ops[1] is not { k: "m" } y || Py.on(y.seg)) return false;
+            for (long j = t + 1; j < s.k; j++) if (written(ins[j]).Contains(r.reg!) || ins[j].ops.Any(o => o.reg == r.reg || o.@base == r.reg || o.index == r.reg)) return false;
+            var c = q.nodes().FirstOrDefault(z => z.op == "call" && z.a.Any(b => ReferenceEquals(b, n))); return c is not null && !(q.kind == "eff" && ReferenceEquals(q.e, c));
+        }
+        static readonly bool HANDED = env("RC_ARGV") != "0";
+        /// <summary>how many arguments stayed variables (`handed`)</summary>
+        public long hands;
         /// <summary>two shifts by constants the optimizer would have joined to a mask, with ONE reader of the inner one and a change of the exception state behind them: GoptSingleUseCopyProp 1010c770
         /// moves a variable into its only reader, but every mark of an exception state (0x579, 0x581, those of `try` and `catch`) is a barrier: a variable set in front of it to something
         /// computed stays one for good.  So `n = (q - p) >> 3; copy(d, p, n * 8);` keeps both shifts there and `(q - p >> 3) * 8` does not.  The same for a value loaded in front of another load
@@ -240,6 +260,9 @@ public static partial class rclow {
             }
             return false;
         }
+        /// <summary>vector results with one reader in their block: how many could be statements of their own (option vst)</summary>
+        public long vstats;
+        static readonly string VST = env("RC_VST") ?? "";
         static readonly string WALL = env("RC_WALL") ?? "2";
         public long walls;
         /// <summary>does OptFoldShifts 1016f3a0 make one operation of the shift e and the one its value n is shifted by in statement q?</summary>
@@ -800,7 +823,7 @@ public static partial class rclow {
         public bool flagfold() {
             foreach (var (w, D) in list(dfn.Items)) {
                 if (D[0].Item3.e!.op != "fl") continue;
-                if (D.Count > 1) throw new rcfn.Unsupported("flags from two places");
+                if (D.Count > 1) throw new rcfn.Unsupported("flags from two places" + (env("RC_SAY") is null ? "" : " " + string.Join(" ", D.Select(d => d.Item3 is null ? "?" : Py.x(ins[d.Item3.k].addr))) + " read at " + string.Join(" ", sts().Where(q => q.nodes().Any(n => n.op == "r" && n.i == w)).Select(q => Py.x(ins[q.k].addr) + ":" + q.kind))));
                 var (i, p, s) = D[0];
                 var U = useof(w);
                 foreach (var u in U) {
@@ -988,6 +1011,7 @@ public static partial class rclow {
             }
             if (!any(sts(), s => any(s.nodes(), n => n.op == "in" && n.s == "mulhi"))) return;
             for (long _ = 0; _ < 200; _++) if (!step()) break;
+            foreach (var s in sts().ToList()) foreach (var n in s.nodes().Where(n => n.op == "in" && n.s == "mulhi" && n.T.n == 4).ToList()) n.set(new N("cv", [B(SHR, B(MUL, new N("cv", [n.a[0]], (n.T.c, 8)), new N("cv", [n.a[1]], (n.T.c, 8)), 8, n.T.c), C(32, 4), 8, n.T.c)], n.T));       // no division: the high half of a product of 8 bytes
             settle();
         }
         /// <summary>whether the high half v is shifted right where it stands</summary>
@@ -1825,6 +1849,7 @@ public static partial class rclow {
             else if (mn == "ret") @out.Add("rax");
             else if (mn is "cdq" or "cqo" or "cdqe" or "cwde" or "cmpxchg") @out.Add("rax");
             else if (mn is "mul" or "div" or "idiv" || mn == "imul" && x.ops.Count == 1) @out.Update(["rax", "rdx"]);
+            else if (mn == "cpuid") @out.Update(["rax", "rcx"]);
             else if (x.rep) @out.Update(["rcx", "rdi", "rsi", "rax"]);
             return @out - [null!, "rsp", "rip"];
         }

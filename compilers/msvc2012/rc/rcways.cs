@@ -59,8 +59,10 @@ public static partial class rcways {
     }
 
     static readonly Rx JUMPS = re.compile(@"^goto (L\d+);$");
+    public static bool cased(Nd n) => n.line && (n.h.StartsWith("case ") || n.h.StartsWith("default:"));
     /// <summary>where the flow goes from position i of the list L on: (list, index) of a statement that does something, None = the end
     /// of the function, round: (list, index) of a loop, the end of its body</summary>
+    /// a `case` in a switch body is a label like any other (the way falls into it)
     // rcways.py:61
     public static (bool round, Lst<Nd> L, long i)? place(Dict<Id, (Lst<Nd> L, long k, long j)> par, Dict<string, (Lst<Nd> L, long i)> labs, Lst<Nd> L, long i) {
         Set<string> had = [];
@@ -72,7 +74,7 @@ public static partial class rcways {
                 i = p.k + 1;
             }
             var x = L[i];
-            if (x.line && LABEL.Is(x.h)) {
+            if (x.line && (LABEL.Is(x.h) || cased(x))) {
                 i += 1;
                 continue;
             }
@@ -167,16 +169,18 @@ public static partial class rcways {
 
     /// <summary>`goto L;` = a copy of the code behind L up to the place where the ways meet again</summary>
     // rcways.py:164
-    public static Alt dup(string lab, long n, long cap = 40) => s => {
+    public static Alt dup(string lab, long n, long cap = 40, Func<Lst<Nd>, bool>? only = null) => s => {
         var t = A.tree(s);
         var W = A.walk(t).Where(w => w.L[w.i].line && w.L[w.i].h == $"goto {lab};").Select(w => (w.L, w.i)).ToLst();
         var labs = labels(t);
         if (n >= W.Count || !labs.Has(lab)) return null;
         var (G, g) = W[n];
-        if (g != G.Count - 1) return null;
+        bool amid = g + 1 < G.Count && cased(G[g + 1]);              // the end of a case, others behind it (FgDoCommonTailMerge 100b4e10 joins them like any two ends)
+        if (g != G.Count - 1 && !amid) return null;
         var par = hung(t);
         Dict<(bool, Id, long)?, string?> goal = new(); (Lst<Nd> P, long k)? arm = null;
-        if (par.Has(new Id(G))) {
+        if (amid) goal[key(place(par, labs, G, g + 1))] = null;
+        else if (par.Has(new Id(G))) {
             var (P, k, side) = par[new Id(G)];
             if (A.isif(P[k]) && side == 1 && P[k].e is null) {
                 arm = (P, k);                                 // the rest of the list becomes the other arm
@@ -212,8 +216,9 @@ public static partial class rcways {
             if (!onwards([x])) break;
             i += 1;
         }
+        if (only is not null && !only(code)) return null;
         code = fresh(s, t, code);
-        G.SetCut(g, null, code);
+        G.SetCut(g, g + 1, code);
         if (arm is not null && onwards(code)) {
             var (P, k) = arm.Value;
             var R = P.Cut(k + 1);

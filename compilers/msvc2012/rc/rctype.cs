@@ -162,7 +162,7 @@ public static partial class rctype {
             var w = unwrap(s, v);
             if (w is not null) return wrap(retype(v, T)(w), v);
             var T0 = of(s, v);
-            if (T0 is null || T0 == T || any(s.body, x => x.Contains("&" + v))) return null;
+            if (T0 is null || T0 == T || any(s.body, x => x.Takes(v))) return null;
             var o = s.copy();
             var rx = uses(v);
             var g = use(T0, T);
@@ -266,7 +266,7 @@ public static partial class rctype {
     public static Lst<string> kinds(Src s, string v, long most = 3) {
         s = unwrap(s, v) ?? s;
         var T0 = of(s, v);
-        if (T0 is null || any(s.body, x => x.Contains("&" + v))) return [];
+        if (T0 is null || any(s.body, x => x.Takes(v))) return [];
         Dict<string, long> C = new();
         long n0 = SIZE[T0];
         var rx = uses(v);
@@ -309,7 +309,7 @@ public static partial class rctype {
     /// <summary>the 4-byte type when every definition of v (8 bytes) extends a value of it or is a constant, else None</summary>
     // rctype.py:245
     public static string? extends(Src s, string v) {
-        if (!(of(s, v) is "s8" or "u8" or "P") || any(s.body, x => x.Contains("&" + v))) return null;
+        if (!(of(s, v) is "s8" or "u8" or "P") || any(s.body, x => x.Takes(v))) return null;
         Set<string?> K = new();
         foreach (var ln in s.body) {
             var m = DEF.match(ln);

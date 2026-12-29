@@ -56,7 +56,7 @@ The compiler is first rebuilt forwards, module by module, and compared with the 
 
 ## Backward model (back-to-front)
 
-Pass-by-pass backward steps verified directly against the forward model on `t42c..f` (417 known functions). Full per-pass breakdown: `docs/BACKWARD.md`.
+Tests of single passes: each backward step runs inside a copy of the compiler's memory that still holds its own symbols, on `t42c..f` (417 known functions). The reader does not use them, and from the raw bytes alone they do not give a single exact function yet. The rates of the reverse compiler itself are in the next section. Details: `docs/BACKWARD.md`.
 
 | Backward pass / chain (last to first) | Right | Of | Share |
 |---|---:|---:|---:|

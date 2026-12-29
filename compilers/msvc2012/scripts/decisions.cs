@@ -5,7 +5,7 @@ using model;
 /// (GlobalOptimize 1009c270); from there the proven model goes on to the bytes, and every branch it takes leaves a mark.  runs/low/OUT.json: [[project:address, size, rows the text is off, {file.method: branch: [times for the source, times for the text]}, error]].
 /// A branch the source takes and the text does not is a decision without a way back.  A test set: it ranks the routines to read</summary>
 public static class decisions {
-    static Dictionary<string, long>? marks(string text, Lst<string> flags, string name, out string err) {
+    internal static Dictionary<string, long>? marks(string text, Lst<string> flags, string name, out string err) {
         Dictionary<string, long>? got = null; string e = ""; var t = new rctrace.Tracer(); Mem.placed = true;
         t.on(0x1009c270, (q, c) => {
             var m = new Mem(q, c); if (got is not null || q.cstr(q.u32(q.u32(m.func) + 4), 400) != name) return 1; Mem.hits.Clear();

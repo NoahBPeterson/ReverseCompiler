@@ -1716,7 +1716,14 @@ public static partial class rclow {
         // ---- the list
 
         // rclow.py:7280
-        public rcil.Fun F() { var q = new Rows(this); symof = q.wsym; return q.F; }
+        /// <summary>a comparison more than one reader is left with (a select read twice, `cmp; cmovcc` once and used again): the front end compares in each of them, one condition has no variable (tuples hold it only as the operand of its reader)</summary>
+        void comparedtwice() {
+            foreach (long i in order) foreach (var s in B[i].S.Where(q => q.kind == "def" && q.e is { op: "fl" }).ToList()) {
+                var R = order.SelectMany(j => B[j].S).Where(q => !ReferenceEquals(q, s)).SelectMany(q => q.nodes()).Where(n => n.op == "r" && n.i == s.dw).ToList();
+                if (R.Count == 0 || order.SelectMany(j => B[j].S).Count(q => q.kind == "def" && q.dw == s.dw) != 1) continue; foreach (var n in R) n.set(s.e!.copy()); foreach (var n in order.SelectMany(j => B[j].S).SelectMany(q => q.nodes()).Where(n => n.op == "cc" && n.a[0] is { op: "fl" }).ToList()) n.set(condition(n.s, n.a[0]!)); B[i].S = [.. B[i].S.Where(q => !ReferenceEquals(q, s))];
+            }
+        }
+        public rcil.Fun F() { comparedtwice(); var q = new Rows(this); symof = q.wsym; return q.F; }
 
         // rclow.py:7283
         public string dump() {
@@ -2270,6 +2277,9 @@ public static partial class rclow {
         var P = new rcil2c.Printer(F, form: (string)o.Get("form", "")) { opts = o, ques = (string)o.Get("ques", "0") is var q0 && q0 != "" ? int64(q0) : 0 };
         string t = byvalue(predicate(bits(P.text())), L.stays());
         L.firstnames = [.. L.firsts.Where(w => L.symof!.Has(w) && P.nm.Has(L.symof[w])).Select(w => P.nm[L.symof[w]])];
+        L.cellnames = [.. L.holders.Where(w => L.symof!.Has(w) && P.nm.Has(L.symof[w])).Select(w => P.nm[L.symof[w]]).Distinct()];
+        if (env("RKO_SHOW") == "1") foreach (long w in L.firsts.Concat(L.holders)) print($"RKO name {w}: {(!L.symof!.Has(w) ? "no symbol" : !P.nm.Has(L.symof[w]) ? "not in the text" : P.nm[L.symof[w]])}");
+        L.named = [.. L.sorts.Where(w => L.symof!.Has(w.hi) && P.nm.Has(L.symof[w.hi]) && L.symof.Has(w.lo) && P.nm.Has(L.symof[w.lo])).Select(w => (P.nm[L.symof[w.hi]], P.nm[L.symof[w.lo]]))];
         if (o.Get("str") != "0") t = strings(t);
         var how = o.Get("lock", "");
         t = how == "0" || !on(how) && L.lone() == false ? nameless(t) : t;
@@ -2405,7 +2415,7 @@ public static partial class rclow {
         // `v = x;` in front of the loop kept the start of the string while x went on: now x stays, and v is x
         long sets(string v) => B.Count(l => re.search($@"(?<![\w.]){v} = ", l) is not null);
         for (long n = i - 1; n >= 0 && n >= i - 5; n--)
-            if (B[n] != GONE && re.match($@"\s*(v\d+) = (?:\(P\))?(?:\(s8\))?{x};$", B[n]) is { } o && sets(o.g(1)) == 1 && sets(x) == (x[0] == 'a' ? 0 : 1) && !t.Contains("&" + o.g(1)) && !t.Contains("&" + x)) {
+            if (B[n] != GONE && re.match($@"\s*(v\d+) = (?:\(P\))?(?:\(s8\))?{x};$", B[n]) is { } o && sets(o.g(1)) == 1 && sets(x) == (x[0] == 'a' ? 0 : 1) && !t.Takes(o.g(1)) && !t.Takes(x)) {
                 var vx = re.compile($@"\b{o.g(1)}\b"); B[n] = GONE;
                 for (int l = 0; l < B.Count; l++) if (OWNV.match(B[l]) is null) B[l] = vx.sub(x, B[l]);
                 break;

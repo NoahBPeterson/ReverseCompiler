@@ -431,7 +431,7 @@ public static partial class rcobj {
                 long at = re.search($@"\b{v}\b", tx)!.start();                                                 // its first place: a value read there comes from outside
                 string z = tx.Cut(tx.RFind("\n", 0, at) + 1, at + v.Length + 60);
                 if (d is not null && here && (re.match($@"^(?:\w+ )?{v}(?:\.\w+)* = (?!.*\b{v}\b)", z.SplitBy("\n")[0]) is not null ||
-                                              z.Contains("&" + v) || t is null || t.Contains("U_") || frame.Has(v))) {
+                                              z.Takes(v) || t is null || t.Contains("U_") || frame.Has(v))) {
                     loc.Add(d);                               // used here only
                     continue;
                 }

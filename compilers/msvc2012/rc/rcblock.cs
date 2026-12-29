@@ -43,7 +43,7 @@ public static partial class rcblock {
         ["divss"] = "fdiv", ["divsd"] = "fdiv", ["divps"] = "fdiv", ["divpd"] = "fdiv", ["andps"] = "and", ["andpd"] = "and",
         ["orps"] = "or", ["orpd"] = "or", ["xorps"] = "xor", ["xorpd"] = "xor", ["pxor"] = "xor", ["pand"] = "and", ["por"] = "or",
         ["minss"] = "min", ["maxss"] = "max", ["minps"] = "min", ["maxps"] = "max", ["imul"] = "mul" };
-    public static readonly Set<string> NOWRITE = new(["cmp", "test", "comiss", "ucomiss", "comisd", "ucomisd", "bt", "prefetcht0", "prefetchnta", "nop"]);
+    public static readonly Set<string> NOWRITE = new(["cmp", "test", "comiss", "ucomiss", "comisd", "ucomisd", "bt", "prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta", "nop"]);
     public static readonly Set<string> END = new(["call", "ret", "jmp", "int3"]);
     /// <summary>register name -> the whole register it is a part of</summary>
     public static readonly Dict<string, string> SUB = sub();

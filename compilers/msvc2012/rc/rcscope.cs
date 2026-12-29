@@ -93,7 +93,7 @@ public static partial class rcscope {
             string a = $"a{fdiv(o, 8) - 1}";
             if (!W.Contains(a)) continue;
             var m = re.search($@"\b(\w+) {a}\b", par);
-            if (m is null || body.Contains("&" + a) || m.g(1) is not ("s8" or "u8" or "P")) continue;
+            if (m is null || body.Takes(a) || m.g(1) is not ("s8" or "u8" or "P")) continue;
             par = par.Replace(m.g(0), $"It{fdiv(o, 8) - 1}_ {a}");
             head = head.Cut(null, k) + F("struct It%d_ { %s p; };\n", fdiv(o, 8) - 1, m.g(1)) + head.Cut(k);
             k = head.RFind("\n") + 1;

@@ -602,7 +602,7 @@ public static partial class rccall {
         Dict<string, string> @out = new();
         foreach (string d in s.decl) {
             var m = LOCAL.match(d);
-            if (m is not null && SIZE.Has(m.g(1)) && any(s.body, x => x.Contains("&" + m[2]))) @out[m.g(2)] = m.g(1);
+            if (m is not null && SIZE.Has(m.g(1)) && any(s.body, x => x.Takes(m[2]))) @out[m.g(2)] = m.g(1);
         }
         return @out;
     }
@@ -620,7 +620,7 @@ public static partial class rccall {
         Lst<(string, long, long)> @out = [];
         foreach (string v in shown(s)) {
             var R = reads(s, v);
-            var W = range(s.body.Count).Where(i => s.body[i].StartsWith(v + " = ") || s.body[i].Contains("&" + v)).ToLst();
+            var W = range(s.body.Count).Where(i => s.body[i].StartsWith(v + " = ") || s.body[i].Takes(v)).ToLst();
             foreach (var (p, i) in enumerate(R))
                 foreach (long q in range(p + 1, R.Count)) {
                     long j = R[q];

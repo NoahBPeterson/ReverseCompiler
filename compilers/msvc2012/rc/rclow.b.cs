@@ -28,10 +28,34 @@ public static partial class rclow {
                 return wr(d.reg, n, new N("sa", null, (1, 8), s.reg == "rsp" ? fn.rsp[k] : fr[k][s.reg!]), k);
             if (d.k == "m" && n == 2 && inreg(s, k)) u2c.Add(k);
             if (d.k == "m" && n == 4 && s.k == "i" && s.val == 0 && floatzero(k)) { put(d, n, new N("f", null, (5, 4), 0.0), k, (5, 4)); return null; }
+            if (d.k == "m" && n == 4 && s.k == "i" && opts.Get("fbits") != "0" && soff(d, k) is null && (d.@base != "rip" || candidate(s.val, k)) && floatbits(s.val) is double fv) { put(d, n, new N("f", null, (5, 4), fv), k, (5, 4)); return null; }
             // `mov r32,0FFFFFFFFh` with no reader of the flags behind it: PpSsaMovMinusOne 100762b0 writes a 4-byte constant with these bits, and an 8-byte -1, as `or r,-1`; only the 8-byte 0xffffffff stays a mov (option umax)
             if (umax(k)) return wr(d.reg, 8, C(0xffffffff, 8), k);
             put(d, n, val(s, k, (0, n)), k);
             return null;
+        }
+        /// <summary>is a float constant stored in a named variable at k still a register candidate at the end of Globregs?  GrgAvoidFpConstantLoads 1016ad10 (step 15) writes only such a one as whole number; NColHandleWorthlessCandidates 10055f10 (step 14)
+        /// drops it when it brings nothing: a load costs 2, every use brings 2, times the loop (with /O1 loops do not count).  So it takes two uses in the function, by any instruction that reads the same float, or with /O2 a loop around the store.
+        /// Not covered: 10055f10 also keeps a value that brings nothing when its load stands in another block than its use; the bytes do not show where the load stood.  1016ad10 itself has no such test, it takes every float constant left over</summary>
+        bool candidate(Int bits, long k) {
+            uint v = (uint)(bits & 0xffffffff); int n = 0;
+            foreach (var y in ins) {
+                if (y.mn == "mov" && y.ops.Count == 2 && y.ops[0].k == "m" && y.ops[0].@base == "rip" && y.ops[1].k == "i" && (uint)(y.ops[1].val & 0xffffffff) == v) n++;
+                else if (y.mn.EndsWith("ss") && y.ops.Count > 1 && y.ops[^1] is { k: "m", @base: "rip", target: long t } && dec.sem.in_rdata(t) && fn.im.read(t, 4) is var raw && BitConverter.SingleToUInt32Bits((float)raw.F32(0)) == v) n++;
+            }
+            return n > 1 || speed && circled(blk[k]);
+        }
+        /// <summary>does a way lead from basic block i back to it?</summary>
+        bool circled(long i) { var seen = new HashSet<long>(); var T = new Stack<long>(B0[i].succ); while (T.Count > 0) { long j = T.Pop(); if (j == i) return true; if (seen.Add(j)) foreach (long n in B0[j].succ) T.Push(n); } return false; }
+        /// <summary>the number whose bits a stored constant holds.  Through a pointer LoTurnFloatIntoInt 1014dfb0 makes every copy of a float constant a copy of the whole number with the same bits, in front of the lowering, and every float copied from
+        /// memory to memory; from then on the constant may stand in a register like any other.  Into a named variable GrgAvoidFpConstantLoads 1016ad10 does it (candidate).  The type is gone from the instruction, not from the
+        /// code around it: a float store does not end what is known about a pointer in memory (ItfPasInterf 100de4f0), and the optimizer keeps the constant for other readers (floatkin).  Doubles are not read back.
+        /// Read as a float when the bits are a short decimal number of ordinary size.  Probes pr/e_ptr1.cpp a1 .. a3, e_ptr2.cpp.  Option fbits</summary>
+        public static double? floatbits(Int bits) {
+            float f = BitConverter.UInt32BitsToSingle((uint)(bits & 0xffffffff)); double a = Math.Abs((double)f);
+            if (!(a >= 1e-6 && a <= 1e7)) return null;
+            string d = a.ToString("E5", System.Globalization.CultureInfo.InvariantCulture);
+            return (float)double.Parse(d, System.Globalization.CultureInfo.InvariantCulture) == (float)a ? f : null;
         }
         public rclow.St? i_movabs(rcfn.Ins x, long k) => i_mov(x, k);
 
@@ -93,6 +117,7 @@ public static partial class rclow {
         // rclow.py:2113
         public bool iscode(long va) {
             var im = fn.im;
+            if (rcext.OWNBASE && rcpe.EXT!.stubs.Has(va)) return false;    // the test project probe3: the variables its files only declare stand in the code section
             return any(im.secs, x => x.Item1 == ".text" && x.Item2 <= va - im.@base && va - im.@base < x.Item2 + x.Item3);
         }
 
@@ -109,6 +134,7 @@ public static partial class rclow {
             if (op == OR && b.op == "c" && b.x == -1 && d.k == "r") return wr(d.reg, n, C(-1, n), k);
             var need = readers(k);
             var full = need - ["e", "ne", "s", "ns"];
+            if (op == ADD && n == 8 && b.op == "c" && need.Count == 1 && need.Has("b") && cookie(k)) { wr("sat", 8, new N("in", [a.copy(), b.copy(), C(0x52c, 4)], (2, 8), "sat"), k); full = need = []; }
             if (Py.on(full) && (op == ADD || op == SUB)) {
                 if (op == ADD && (b.op != "c" || Py.on(full & ["b", "ae", "a", "be"]))) throw new rcfn.Unsupported("carry of an addition");
                 flags("cmp", [a.copy(), op == SUB ? b.copy() : C(-(Int)b.x, n)], (0, n), k);
@@ -224,8 +250,23 @@ public static partial class rclow {
             if (mn.Cut(null, -1) is not ("stos" or "movs") || n == 0) throw new rcfn.Unsupported(x.mn);
             var (d, c) = (rd("rdi", 8), rd("rcx", 8));
             var v = mn[0] == 's' ? rd("rax", n) : rd("rsi", 8);
+            if (mn[0] == 's') fillsign.Add(widened(k));
             S.Add(new St("eff", default, new N("in", [d, v, c], (8, 0), "__" + mn), k));
             wr("rcx", 8, C(0, 8), k);
+        }
+
+        /// <summary>for every `rep stos` how its value was made as wide as the register: "s" with the sign, "u" without it, "" not to be seen (see rcloop.blocks)</summary>
+        public Lst<string> fillsign = [];
+        string widened(long k) {
+            for (long j = k - 1; j >= B0[blk[k]].start; j--) {
+                var y = ins[j];
+                if (y.ops.Count == 0 ? y.mn is "cdqe" or "cwde" : y.ops[0].k == "r" && y.ops[0].reg == "rax") {
+                    if (y.mn is "movsx" or "movsxd" or "cdqe" or "cwde") return "s";
+                    if (y.mn == "movzx" || y.mn == "mov" && y.ops[0].w == 32 && y.ops[1].k != "i") return "u";
+                    return y.mn is "or" or "mov" && y.ops[0].w == 64 && y.ops[1].k == "i" && y.ops[1].val < 0 ? "s" : "";
+                }
+            }
+            return "";
         }
 
         // rclow.py:2236
@@ -320,6 +361,15 @@ public static partial class rclow {
 
         // rclow.py:2317
         public void i_mul(rcfn.Ins x, long k) => wide(x, k, 2);
+
+        /// <summary>`add size,8; cmovb size,-1`: the place for the number of elements in front of a new T[n] whose T has a destructor (the front end's size node 0xbb6 with an addition, lower.md); is k this addition, or the cmovb behind it (back)</summary>
+        bool cookie(long k, bool back = false) {
+            for (long j = back ? k - 1 : k + 1; 0 <= j && j < ins.Count; j += back ? -1 : 1) {
+                var q = ins[j]; if (back ? q.mn == "add" : q.mn == "cmovb") return back ? q.ops[0].w == 64 && q.ops[1].k == "i" : q.ops[0].w == 64;
+                if (!(q.mn.StartsWith("mov") || q.mn is "lea" or "nop")) return false;
+            }
+            return false;
+        }
 
         /// <summary>one-operand multiplication: low half and high half</summary>
         // rclow.py:2320
@@ -595,6 +645,9 @@ public static partial class rclow {
 
         // rclow.py:2462
         public void i_prefetcht0(rcfn.Ins x, long k) => hint(x, k, "_mm_prefetch", C(1, 4));
+        public void i_prefetcht1(rcfn.Ins x, long k) => hint(x, k, "_mm_prefetch", C(2, 4));
+        public void i_prefetcht2(rcfn.Ins x, long k) => hint(x, k, "_mm_prefetch", C(3, 4));
+        public void i_popcnt(rcfn.Ins x, long k) { long n = fdiv(x.ops[0].w, 8); put(x.ops[0], n, new N("in", [val(x.ops[1], k, (2, n))], (2, n), n == 8 ? "__popcnt64" : n == 2 ? "__popcnt16" : "__popcnt"), k); }
 
         // rclow.py:2465
         public void i_prefetchw(rcfn.Ins x, long k) => hint(x, k, "_m_prefetchw");
@@ -784,8 +837,17 @@ public static partial class rclow {
         }
 
         // rclow.py:2600
+        /// <summary>A relation of two floats is `comis`, == and != are `ucomis` (LoCmp 101860b0).  `ucomis` whose flags answer <, <=, > or >=, and `comis` whose flags answer == or !=, come from the
+        /// intrinsics _mm_ucomi.._ss and _mm_comi.._ss on whole vectors: CgiLowerIntrin gives each its instruction and never exchanges the operands, CgiXmmCmpPeep 101a93e0 lets the jump or the
+        /// choice read the flags of the instruction itself, turned round for `!` (option vcmp)</summary>
+        // probe: runs/low/claude/uc/uc.cpp
         public void fcmp(rcfn.Ins x, long k, long n) {
             var (a, b) = x.Two();
+            if (opts.Get("vcmp") != "0" && readers(k) is { Count: > 0 } R && R.All(c => x.mn.StartsWith("u") ? c is "a" or "ae" or "b" or "be" : c is "e" or "ne")) {
+                var T = VT[n == 4 ? "__m128" : "__m128d"]; bool whole = (b.@base == "rip" ? b.target ?? 0 : b.disp) % 16 == 0;
+                var q = b.k == "r" ? rd(b.reg, 16, T.Item1) : whole ? mem(b, T, k) : new N("in", [xval(b, k, n)], T, n == 4 ? "_mm_set_ss" : "_mm_set_sd");
+                flags(x.mn.StartsWith("u") ? "vu" : "vc", [rd(a.reg, 16, T.Item1), q], T, k); return;
+            }
             flags("f", [rd(a.reg, n, 5), xval(b, k, n)], (5, n), k);
         }
 
@@ -1360,8 +1422,12 @@ public static partial class rclow {
                 long off = (long)L[0].loc[1];
                 if (!all(U, u => u.n.T.n == n0 && u.s.k >= 0 && u.s.k < ins.Count && ins[(int)u.s.k].ops.Any(p => p.k == "m" && soff(p, u.s.k) == off))) continue;      // (a stack argument is read by the callee)
                 bool fd = any(L, d => fl(d.st!.k)), id = any(L, d => !fl(d.st!.k) && d.st!.e!.op != "c"), fu = any(U, u => u.n.T.c == 5), iu = any(U, u => u.n.T.c != 5);
-                bool mix = fd && iu || id && fu;
-                bool back = !mix && fd && fu && !id && !iu && all(U, u => L.Count == 1 && blk.Opt(L[0].st!.k) == blk.Opt(u.s.k) && !range(L[0].st!.k, u.s.k).Any(k => ins[(int)k].mn == "call"));
+                bool near = all(U, u => L.Count == 1 && blk.Opt(L[0].st!.k) == blk.Opt(u.s.k) && !range(L[0].st!.k, u.s.k).Any(k => ins[(int)k].mn == "call"));
+                // an integer constant read back as a float is no spilled float (a constant is loaded again from the pool, not from the frame): `union { int i; float f; }`, `_mm_load_ss((float*)&i)` (runs/low/claude/uc/ls.cpp a3, a4, a7)
+                bool bits = fu && !iu && !fd && all(L, d => d.st!.e!.op == "c") && opts.Get("punc") != "0";
+                if (fu && !iu && !bits) foreach (var d in L) if (d.st!.e is { op: "c" } c && !fl(d.st.k)) d.st.e = new N("f", null, new Ty(5, n0), n0 == 4 ? (double)System.BitConverter.Int32BitsToSingle(unchecked((int)(long)(Int)c.x)) : System.BitConverter.Int64BitsToDouble((long)(Int)c.x));      // the constant's bits, no conversion
+                bool mix = fd && iu || id && fu || bits;
+                bool back = !mix && fd && fu && !id && !iu && near;
                 if (!mix && !back) continue;
                 punned += 1;
                 if (o == "0" || o == "1" && !mix) continue;
@@ -1421,6 +1487,12 @@ public static partial class rclow {
                     && web(n.a[0]!) == web(n.a[1]!) && !inV(web(n.a[0]!))) {
                     (n.a, n.x) = (n.a.Cut(null, 1), "_mm_set_ps1");
                     n.a[0]!.T = (5, 4);
+                    // `movss t,[literal]; shufps t,t,0` is _mm_load_ps1(&x) with a known x; _mm_set_ps1(literal) is folded to one constant of 16 bytes (runs/low/claude/uc/ls.cpp a5, a6, a9; the printer writes the form)
+                    if (opts.Get("ld1") != "0" && W[web(n.a[0]!)!.Value] is { Count: 1 } Q && Q[0].st?.e is { op: "f" } q1 && q1.T == (5, 4)) {
+                        n.a[0]!.set(q1.copy());
+                        // the statement stands where its first instruction does: the load is free from the beginning, the shuffle waits for it (SchSelectInstrs 100e5600 takes the first of the list among equals)
+                        if (opts.Get("ld1") != "1") foreach (long i in order) { var S = B[i].S; long at = S.FindIndex(x => ReferenceEquals(x, Q[0].st)), to = S.FindIndex(x => x.kind == "def" && ReferenceEquals(x.e, n)); if (at >= 0 && to > at + 1) { var q2 = S[to]; S.Del(to); S.Insert(at + 1, q2); } }
+                    }
                 }
             var @fixed = set(xm.Where(w => any(W[w], d => d.entry is not null && d.entry != -1 &&
                 @params[d.entry.Value].Item2 is (long, long) p && p.Item1 == 5)));
@@ -1625,7 +1697,8 @@ public static partial class rclow {
         /// <summary>is the register r still what the caller left in it at the instruction k?</summary>
         // rclow.py:3211
         public bool fresh(long k, string r) {
-            var b = B0[blk[k]];
+            if (!blk.TryGet(k, out var bk)) return false;                 // padding between two blocks belongs to none
+            var b = B0[bk];
             return !had[b.idx].Has(r) && !any(range(b.start, k), j => written(ins[j]).Contains(r));
         }
 
@@ -2237,6 +2310,7 @@ public static partial class rclow {
                         else if (n.T.c == 5 && t.c == 5 && handed(n) is { } ty) { n.T = t; ty(t); }
                         else if (t.c == 5 && n.T.c != 5 && n.T.n < t.n && all(L, d => d.loc.IsTup))        // the low part of a float in a cell of the frame: `(byte)u.i` behind `u.f = x`
                             n.set(new N("cv", [new N("r", null, t, w) { d = n.d }], n.T));
+                        else if (t == (12, 16) && n.T.c == 5 && n.T.n is 4 or 8) { var r0 = new N("r", null, t, w) { d = n.d }; n.set(new N("in", [n.T.n == 4 ? r0 : new N("in", [r0], (13, 16), "_mm_castps_pd")], n.T, n.T.n == 4 ? "_mm_cvtss_f32" : "_mm_cvtsd_f64")); }       // a lane of a vector read as a number
                         else throw new rcfn.Unsupported($"float register read as {n.T}, holds {t}{(env("RC_SAY") is null ? "" : $": made at {string.Join(" ", L.Select(d => d.st is null ? "entry" : Py.x(ins[d.st.k].addr) + " " + ins[d.st.k].mn))}, read in {string.Join(" ", sts().Where(q => any(q.nodes(), z => ReferenceEquals(z, n))).Select(q => Py.x(ins[q.k].addr) + " " + ins[q.k].mn))}")}");
                     }
                     continue;
@@ -2535,15 +2609,17 @@ public static partial class rclow {
             return false;
         }
 
-        /// <summary>a constant is put through to a reader when every way to it sets the variable to the same constant</summary>
-        // rclow.py:3963
+        /// <summary>a constant is put through to a reader when every way to it sets the variable to the same constant.  For floats and zero vectors too (option cfl, "0" off): a source variable that only ever holds one constant is
+        /// gone after the optimizer, so a register that is loaded with the same literal in several places (in front of a loop, again behind a call) is the allocator's: GrgIdentifyCandidates 100de7e0 makes the operand
+        /// in constant memory a candidate of its own, Enterloads puts its loads where the register is free; GrgAvoidFpConstantLoads 1016ad10 looks at what stays a load</summary>
+        // rclow.py:3963; probe: 0x14091ca40 (0.01 loaded in front of the loop and again behind the call)
         public bool consts() {
-            bool ch = false;
+            bool ch = false, cfl = opts.Get("cfl") != "0"; bool constant(N e) => e.op is "c" or "ga" or "fn" || cfl && (e.op == "f" || e.op == "in" && e.a.Count == 0 && e.s.StartsWith("_mm_setzero", StringComparison.Ordinal));
             foreach (var (w, D) in dfn.Items) {
                 if (D.Count < 2 && !pweb.Contains(w)) continue;
                 Dict<string, Lst<St>> G = new();
                 foreach (var (_, _, s) in D)
-                    if (s.e!.op is "c" or "ga" or "fn") G.SetDefault(repr(s.e), () => []).Add(s);
+                    if (constant(s.e!)) G.SetDefault(repr(s.e), () => []).Add(s);
                 foreach (var L in G.Values) {
                     var gen = set(L.Select(s => new Id(s)));
                     var ok = holds(gen, set(D.Select(q => new Id(q.Item3)).Where(q => !gen.Has(q))));

@@ -12,6 +12,21 @@ public static class rcmut {
     static readonly Rx CALLED = re.compile(@"\b(\w+)\(\*\)\(([^()]*)\)");
     static string flip(string t) => (t[0] == 's' ? "u" : "s") + t[1..];
 
+    /// <summary>a parameter of 8 bytes stays one: LoLoadArgIntoReg 10147ae0 moves as many bytes as the parameter has, and the lifter gives 8 only where the bytes move 8 (rclow, moved8).  Nothing is known for a constant
+    /// (`xor r32, r32` and `mov r32, imm` serve both) and for an own parameter that is only handed on</summary>
+    static bool narrower(string was, string now) => was is "s8" or "u8" or "P" && now is "s4" or "u4";
+    static readonly Rx OPEN = re.compile(@"^(?:\([su][1248]\))*\(?(?:\([su][1248]\))*(?:-?\d+(?:u|i64|ui64)?|a\d+)\)?$");
+    /// <summary>is an argument handed over as parameter k one whose width the bytes show?  c: the bracket that opens the arguments</summary>
+    static bool shown(string x, long c, long k) {
+        long d = 0; foreach (long j in range(c, x.Length)) {
+            d += (x.At(j) == '(' ? 1 : 0) - (x.At(j) == ')' ? 1 : 0); if (d != 0) continue;
+            var A = rccall.handed(x, c, j + 1); return k < A.Count && !OPEN.Is(x.Cut(A[k].Item1, A[k].Item2).Strip());
+        }
+        return false;
+    }
+    /// <summary>the same for every plain call of f in the text</summary>
+    static bool shown(Src s, string f, long k) { var rx = re.compile($@"\b{f}\("); return s.body.Any(x => rx.finditer(x).Any(m => shown(x, m.end() - 1, k))); }
+
     /// <summary>[(kind, name, function)]</summary>
     public static Lst<(string, string, Alt)> alternatives(Src s) {
         Lst<(string, string, Alt)> M = [];
@@ -27,7 +42,7 @@ public static class rcmut {
                 var P = m.g(3).SplitBy(",").ToLst();
                 foreach (long k in range(P.Count)) {
                     string p = P[k].Strip(), a = p.SplitBy(" ")[0];
-                    foreach (string t in NEXT.Get(a) ?? []) { var Q = P.Copy(); Q[k] = P[k].Replace(a + (p == a ? "" : " "), t + (p == a ? "" : " ")); head(i, h, h.Cut(0, m.start(3)) + ",".Join(Q) + h.Cut(m.end(3)), $"{f} parameter {k} {t}"); }
+                    foreach (string t in NEXT.Get(a) ?? []) { if (narrower(a, t) && shown(s, f, k)) continue; var Q = P.Copy(); Q[k] = P[k].Replace(a + (p == a ? "" : " "), t + (p == a ? "" : " ")); head(i, h, h.Cut(0, m.start(3)) + ",".Join(Q) + h.Cut(m.end(3)), $"{f} parameter {k} {t}"); }
                 }
             }
             else if (VIRT.match(h) is M v) {
@@ -45,9 +60,10 @@ public static class rcmut {
                 body(i, y, y.Cut(0, m.start()) + y.Cut(m.end()), $"no cast {i}:{m.start(1)}");
             }
             foreach (var m in CALLED.finditer(y)) {      // the type of a function called through a pointer
+                long args = opened(y, m.end());
                 foreach (string t in NEXT.Get(m.g(1)) ?? []) body(i, y, y.Cut(0, m.start(1)) + t + y.Cut(m.end(1)), $"called {i}:{m.start(1)} returns {t}");
                 var P = m.g(2).SplitBy(",").ToLst();
-                foreach (long k in range(P.Count)) foreach (string t in NEXT.Get(P[k].Strip()) ?? []) { var Q = P.Copy(); Q[k] = (k > 0 ? " " : "") + t; body(i, y, y.Cut(0, m.start(2)) + ",".Join(Q) + y.Cut(m.end(2)), $"called {i}:{m.start(1)} parameter {k} {t}"); }
+                foreach (long k in range(P.Count)) foreach (string t in NEXT.Get(P[k].Strip()) ?? []) { if (narrower(P[k].Strip(), t) && args >= 0 && shown(y, args, k)) continue; var Q = P.Copy(); Q[k] = (k > 0 ? " " : "") + t; body(i, y, y.Cut(0, m.start(2)) + ",".Join(Q) + y.Cut(m.end(2)), $"called {i}:{m.start(1)} parameter {k} {t}"); }
             }
             foreach (var m in LOAD.finditer(y)) {
                 body(i, y, y.Cut(0, m.start(1)) + flip(m.g(1)) + y.Cut(m.end(1)), $"load {i}:{m.start(1)} {flip(m.g(1))}");
@@ -75,6 +91,11 @@ public static class rcmut {
             }
         }
         return M;
+    }
+    /// <summary>the bracket that opens the arguments behind `((R(*)(T, ..))f)`: position e stands behind the types</summary>
+    static long opened(string x, long e) {
+        long d = 1; foreach (long j in range(e, x.Length)) { d += (x.At(j) == '(' ? 1 : 0) - (x.At(j) == ')' ? 1 : 0); if (d == -1) return j + 1 < x.Length && x.At(j + 1) == '(' ? j + 1 : -1; }
+        return -1;
     }
     static readonly Rx ZERO = re.compile(@"^\*\([su]([248])\*\)(.*) = (?:\([su][248]\))?0(?:u|i64|ui64)?;$"), NIL = re.compile(@" (!=|==) (?:\([su]\d\))*(0(?:u|i64|ui64)?)(?![\w.])"),
         BOUND = re.compile(@" (<=?|>=?) (-?\d+)(u|i64|ui64)?(?![\w.])");

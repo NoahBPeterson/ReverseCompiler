@@ -43,6 +43,8 @@ public static partial class rcil2c {
         ("rr", "template<class T> static __forceinline const T& rr(const T& x) { return x; }"),
         ("sat", "template<int N> struct NA { char c[N]; static __forceinline void* operator new[](unsigned __int64 n) { return (void*)n; } };\n" +
             "template<int N> static __forceinline u8 sat(u8 n) { return (u8)new NA<N>[n]; }"),
+        ("sata", "template<int N> struct NB { char c[N]; __forceinline ~NB() {} static __forceinline void* operator new[](unsigned __int64 n, unsigned __int64& r) throw() { r = n; return 0; } static __forceinline void operator delete[](void*, unsigned __int64&) {} };\n" +
+            "template<int N> static __forceinline u8 sata(u8 n) { u8 r; new(r) NB<N>[n]; return r; }"),
         ("Dd", "template<int N> struct Pd { char p[N]; }; struct Bb { char f; }; template<int N> struct Dd : Pd<N>, Bb {};"),
         ("Zu", "template<int N> struct Zu { char p[N]; union { char f; signed char g; }; }; template<> struct Zu<0> { union { char f; signed char g; }; };"),
         ("VB", "template<int N> struct T_ {}; template<int N> struct VB : VB<N-1> { virtual void p(T_<N>*); }; template<> struct VB<0> {};")]);
@@ -843,6 +845,10 @@ public static partial class rcil2c {
                 need.Add("sat");                                                      // size of a new T[n]: product with overflow check
                 return ($"sat<{argconst(src[1])!.Value}>({cast(leaf(src[0], by_p), U8).t})", U8, 1);
             }
+            if (r.intr == 0xbb6 && argconst(src[1]) == 8 && argconst(src[2]) == 0x52c) {              // and with the place for the number of elements in front
+                need.Add("sata"); string e = leaf(src[0], by_p).t; var m = System.Text.RegularExpressions.Regex.Match(e, @"^sat<(\d+)>\((.*)\)$");
+                return (m.Success ? $"sata<{m.Groups[1].Value}>({m.Groups[2].Value})" : $"sata<1>({cast(leaf(src[0], by_p), U8).t})", U8, 1);
+            }
             if (r.intr == 0xbb7) {                                                        // the first element of a splatted value (rclow.Lift.splatted)
                 need.Add("s1r");
                 string e = leaf(src[0], by_p).t;
@@ -867,13 +873,16 @@ public static partial class rcil2c {
             foreach (var (o, t) in zip(src, args)) {
                 var x = leaf(o, by_p);
                 if (t.EndsWith("*") && al.Count > 0) a.Add($"({ALIGNED[al.Pop(0)!.Value]}*){wrap(x, 2)}");
-                else if (VTYPE.TryGet(t, out long v)) a.Add(x.T.c == v ? x.t : $"{VCAST[(x.T.c, v)]}({x.t})");
+                else if (VTYPE.TryGet(t, out long v)) a.Add(x.T.c == v ? x.t : x.T.c == 5 ? vcast(v, $"{(x.T.n == 8 ? "_mm_set_sd" : "_mm_set_ss")}({x.t})", x.T.n == 8 ? 13 : 12) : $"{VCAST[(x.T.c, v)]}({x.t})");       // a scalar where a whole vector is read
                 else a.Add(x.T.c == 5 ? x.t : $"({t}){wrap(x, 2)}");
             }
             string s = $"{fn}({", ".Join(a)})";
+            if (fn == "_mm_set_ps1" && re.match(@"^-?[\d.]+(?:e[-+]?\d+)?f$", a[0]) is not null) s = $"_mm_load_ps1(&(const float&){a[0]})";      // Lift.vectors
             if (VTYPE.TryGet(ret, out long rv) && cls(T) is 12 or 13 or 14 && T.c != rv) s = $"{VCAST[(rv, T.c)]}({s})";
             return cls(T) is 1 or 2 ? ($"({tn(T)}){s}", T, 2) : (s, T, 1);
         }
+
+        static string vcast(long v, string t, long c) => c == v ? t : $"{VCAST[(c, v)]}({t})";
 
         /// <summary>is the imported function (FUN_ and the address of its slot, or its name) one of those the library's headers declare noalias? (switch RC_CRTVOW=0)</summary>
         static bool vowed(string f) => env("RC_CRTVOW") == "1" && rcpe.NOALIAS.Has(re.match(@"^FUN_([0-9a-f]+)$", f) is { } m ? rcpe.slotname(int64(m.g(1), 16)) ?? "" : f);

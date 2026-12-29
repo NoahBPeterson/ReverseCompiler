@@ -2,10 +2,11 @@ using model;
 
 /// <summary>rcback: the text after the answer of a pass that was asked backwards.  model.ScheduleWhy says which facts in front of the scheduler (Schedule 100bf7e0) make the order of the machine code; here they go into the text:
 ///   own     accesses that need an order against the other places of the same pointer were made through a pointer of their own (GetShapeAndOffset 10055b00 stops at a named variable: the access gets a base number of its own)
+///   later   the other way round: the taken one stands behind (a second variable, set there)
 ///   moved   of two independent instructions with one weight the earlier one wins (SchAddToReadyList 100e5ea0): its statement stands in front</summary>
 public static class rcback {
-    /// <summary>an instruction of the list as the text knows it: line (1 = the one with the function's name), distance from the pointer, written or read; line 0: none</summary>
-    public sealed record At(long line, long disp, bool write, bool memory);
+    /// <summary>an instruction of the list as the text knows it: line (1 = the one with the function's name), distance from the pointer, written or read, a call, written to a variable's place in the frame; line 0: none</summary>
+    public sealed record At(long line, long disp, bool write, bool memory, bool call = false, bool home = false);
     /// <summary>one change: what, the two instructions it names, the accesses it is about</summary>
     public sealed record Change(string what, At a, At b, Lst<At> group);
     /// <summary>one stretch of the scheduler: the changes of which each is enough; or those that are needed together</summary>
@@ -85,7 +86,7 @@ public static class rcback {
                     string name(long p) => pos.TryGetValue(p, out long k) ? $"{O[k].mn} {O[k].ops}" + (there.TryGetValue(p, out var y) ? $" => {y.ops}" : "") : $"mark {m.tu(p).op:x}"; Console.Error.WriteLine($"stretch {z.size}, right {z.right}, solved {z.solved}, why {z.left}, tries {z.tries}");
                     foreach (var (k, L1) in new[] { ("before", z.before), ("alone", z.alone), ("facts", z.facts) }) foreach (var fa in L1) Console.Error.WriteLine($"  {k} {fa.what}: {name(fa.a)} | {name(fa.b)}");
                 }
-                At at(long p) { var x = m.tu(p); var o = x.dsts().Where(z => z.kind == 6).Cast<Tu?>().FirstOrDefault(); bool st = o is not null; o ??= x.srcs().Where(z => z.kind == 6).Cast<Tu?>().FirstOrDefault(); return new(line(x.line), o?.disp ?? 0, st, o is not null); }
+                At at(long p) { var x = m.tu(p); var o = x.dsts().Where(z => z.kind == 6).Cast<Tu?>().FirstOrDefault(); bool st = o is not null; o ??= x.srcs().Where(z => z.kind == 6).Cast<Tu?>().FirstOrDefault(); return new(line(x.line), o?.disp ?? 0, st, o is not null, x.op == 0x18, x.dsts().Any(z => z.kind == 2)); }
                 Change of(ScheduleWhy.Fact f) => new(f.what, at(f.a), at(f.b), new(f.group.Select(at)));
                 foreach (var z in w.answers) { var (g0, g1) = where.GetValueOrDefault(z.first.p); found.Add(new Stretch { before = new(z.before.Select(of)), any = new(z.alone.Select(of)), all = z.solved ? new(z.facts.Select(of)) : [], size = z.size, why = z.left, still = z.still, from = g1 > g0 ? G[g0].addr : 0, to = g1 > g0 ? G[g1 - 1].addr : -1 }); }
             } catch (Exception e) when (e is NotImplementedException or MemoryError) { WHY = errname(e) + ": " + e.Message.Cut(0, 60); }
@@ -116,6 +117,29 @@ public static class rcback {
         return (d, text, log, n);
     }
 
+    /// <summary>the answers for the best text of a round of the search, as steps: every change that settles a stretch (its statement moves, its pointer) alone, and all stretches at once.  Nothing when the text differs in more than ORDER_MOST rows:
+    /// the stretches of such a text hold other instructions</summary>
+    public static Lst<(string name, string text)> steps(string text, Lst<string> flags, long va, rccmp.Res r) {
+        var T = new Lst<(string, string)>(); long d = rcread.dist(r); if (env("RC_BACK") == "0" || d <= 0 || d > ORDER_MOST) return T; var s0 = new rcread.Src(text); if (s0.text() != text || order(text, flags, r, va) is not { } S) return T;
+        void add(string n, Src? s) { if (s is not null && s.text() is var t && t != text && T.All(x => x.Item2 != t)) T.Add((n, t)); }
+        Src? front(Stretch z, Src s) { Src? o = null; foreach (var c in z.before.Where(c => c.a.line != c.b.line && c.a.line > 0 && c.b.line > 0).DistinctBy(c => (c.a.line, c.b.line))) o = shifted(s0, o ?? s, c) ?? o; return o; }
+        foreach (var z in S) {
+            string at = $"{z.from & 0xffffff:x}"; var b = front(z, s0); add($"scheduler {at} registers", b);
+            foreach (var c in z.any.Take(8)) add($"scheduler {at} {c.what} {c.a.line} {c.b.line}", shifted(s0, b ?? s0, c)); foreach (var c in z.any.Take(3)) foreach (var (n, o1) in shared(b ?? s0, c)) add($"scheduler {at} {n}", o1); if (z.any.Count > 0) continue;
+            Src? o = b; bool some = false; foreach (var c in z.all.Take(9)) if (shifted(s0, o ?? s0, c) is { } n) { o = n; some = true; } if (some) add($"scheduler {at} all of {z.all.Count}", o);
+        }
+        foreach (string t in texts(text, S, 4)) if (T.All(x => x.Item2 != t)) T.Add(("scheduler everywhere", t));
+        return T;
+    }
+    static readonly Rx SUM = re.compile(@"\(s8\)(\w+) \+ (\d+)i64");
+    /// <summary>two arguments of one call in the other order.  Arguments are loaded from the last to the first (LoProcessArgs 10147180); a sum `X + C` is calculated in front of all of them, unless it has more readers: then each reader calculates it
+    /// anew, at its own place (probes pz/a1.cpp, a2.cpp: once = in front, twice = where the argument is loaded).  So a sum that stands among the loads is the address of an object that is used elsewhere too</summary>
+    static IEnumerable<(string, Src)> shared(Src s, Change c) {
+        if (c.a.line != c.b.line || c.what is not ("moved" or "later") || row(s, c.a.line) is var i && i < 0 || !CALLS.Has(s.body[(int)i])) yield break;
+        foreach (var (x, k) in SUM.finditer(s.body[(int)i]).Select(m => (m.g(1), long.Parse(m.g(2)))).Distinct().ToList()) foreach (long n in new long[] { 16, 1 << 20, 64, 24, 32 }) if (k >= 8 && rcread.based(x, k, n)(s) is { } o) yield return ($"address {x}+{k} {n}", o);
+    }
+    static readonly long ORDER_MOST = long.Parse(env("RC_BACKMOST") ?? "60");
+
     /// <summary>what stays open in a text: per stretch the reason (the scheduler's rule at the first instruction it takes otherwise), and whether an answer was there that could not be written</summary>
     public static Lst<string> open(string text, Lst<string> flags, rccmp.Res r, long va) {
         if (order(text, flags, r, va) is not { } S) return ["no list: " + WHY]; var s0 = new rcread.Src(text);
@@ -133,9 +157,21 @@ public static class rcback {
         var o = s.copy(); string w = o.@new(); o.decl.Add($"P {w};"); foreach (long j in sorted(J, j => (-A[j].Item1, -A[j].Item2))) { var a = A[j]; string b = o.body[a.Item1]; o.body[a.Item1] = b.Cut(null, a.Item2) + (a.Item6 != c ? $"((s8){w} + {a.Item6 - c}i64)" : "(s8)" + w) + b.Cut(a.Item3); }
         o.body.Insert(first, $"{w} = (P)((s8){v} + {c}i64);"); return o;
     }
+    static readonly Rx CALLS = re.compile(@"\b(?:FUN_\w+|v)\(");
+    static readonly Rx SET = re.compile(@"^(v\d+) = .*;$");
+    /// <summary>an instruction that stands further behind than its statement.  The store of a variable into its place in the frame is put right behind its definition by the allocator (NColSpill..); one that stands later is the definition of a second
+    /// variable there, which has all later uses.  Anything else: the statement stands there</summary>
+    static Src? later(Src s, Change c) {
+        long i = row(s, c.a.line), j = row(s, c.b.line); if (i < 0 || j < 0 || i >= j) return null;
+        if (!(c.a.home && SET.match(s.body[i]) is { } m)) return rcsched.moved(i, j)(s);
+        if (!c.b.call && s.body[j].Contains('(') && CALLS.Has(s.body[j])) j--;            // an argument of a call: the second variable is set in front of the call
+        if (i >= j) return null; string v = m.g(1); if (s.body.Count(x => x.StartsWith(v + " = ")) != 1 || s.decl.FirstOrDefault(d => d.EndsWith($" {v};") && !d.Contains('{')) is not { } d || s.body.Any(x => x.Takes(v)) || range(i, j + 1).Any(k => !rcread.simple(s.body[k]))) return null;
+        var o = s.copy(); string w = o.@new(); o.decl.Add(d[..^(v.Length + 1)] + w + ";"); var rx = new Rx($@"\b{v}\b"); bool used = false; for (int k = (int)j + 1; k < o.body.Count; k++) if (rx.Has(o.body[k])) { o.body[k] = rx.sub(w, o.body[k]); used = true; }
+        if (!used) return null; o.body.Insert((int)j + 1, $"{w} = {v};"); return o;
+    }
     public static Src? write(Src s, Change c) => c.what switch {
         "own" => own(s, c.group), "tied" => own(s, [c.b]) ?? own(s, [c.a]),
-        "moved" => row(s, c.a.line) is var i && row(s, c.b.line) is var j && i >= 0 && j >= 0 && i != j ? rcsched.moved(i, j)(s) : null, _ => null };
+        "later" => later(s, c), "moved" => row(s, c.a.line) is var i && row(s, c.b.line) is var j && i >= 0 && j >= 0 && i != j ? rcsched.moved(i, j)(s) : null, _ => null };
 
     /// <summary>texts made after the answers: in each every stretch gets one of the changes that are enough for it (the last stretch first, so that the lines of the others stay)</summary>
     public static Lst<string> texts(string text, Lst<Stretch> S, long most = 12) {

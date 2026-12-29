@@ -1,6 +1,6 @@
 namespace scripts;
 
-/// <summary>opttest N SEED OPT,OPT.. [out=NAME]: random functions whose first text a rule (switched off with OPT=0; OPT:VALUE sets another value) changes: rows with / without</summary>
+/// <summary>opttest N SEED OPT,OPT.. [out=NAME] [lo=BYTES] [hi=BYTES]: random functions whose first text a rule (switched off with OPT=0; OPT:VALUE sets another value) changes: rows with / without</summary>
 public static class opttest {
     /// <summary>[address, size, [options]] -> [[option, address, size, rows with, rows without], ..]</summary>
     public static object? f(Val h) {
@@ -20,7 +20,8 @@ public static class opttest {
         var OPT = argv.Count > 2 ? argv[2].SplitBy(",") : [];
         heavy.turn();                                                                // one heavy run at a time over all copies
         double t0 = time();
-        var A = game.pick(int64(argv[0]), int64(argv[1])); var K = Val.Of(new Lst<Val>(OPT.Select(k => (Val)k)));
+        long arg(string k, long d) => argv.FirstOrDefault(x => x.StartsWith(k + "=")) is string z ? int64(z.Cut(k.Length + 1)) : d;
+        var A = game.pick(int64(argv[0]), int64(argv[1]), arg("lo", 24), arg("hi", 900)); var K = Val.Of(new Lst<Val>(OPT.Select(k => (Val)k)));
         var R = flat(Pool.map("scripts.opttest.f", A.Select(f => (object?)new Tup(f.va, f.size, K)), game.procs).Select(q => q.As<Lst<Val>>()!));
         print(A.Count, F("functions, %d s", (long)(time() - t0)));
         string o = next(argv.Cut(3).Where(x => x.StartsWith("out=")).Select(x => x.Cut(4)), "main_opttest");

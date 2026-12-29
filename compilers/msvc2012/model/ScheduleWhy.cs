@@ -8,7 +8,7 @@ namespace model;
 /// it so that this order comes out. Only things that an earlier step decides are changed: two places in memory may touch each other or not (alias sets), and which of two independent instructions came first. The model of the scheduler
 /// says after every change how far the order is right</summary>
 public sealed class ScheduleWhy {
-    /// <summary>free: no order needed between the two places in memory; tied: an order needed; moved: `a` stands in front of `b` in the list the scheduler gets; cut: a mark between the two that ends the stretch (SchmdTupEndsSchBlock 101889a0: 0x577 and others)</summary>
+    /// <summary>free: no order needed between the two places in memory; tied: an order needed; moved: `a` stands in front of `b` in the list the scheduler gets; later: `a` stands behind `b`; cut: a mark between the two that ends the stretch (SchmdTupEndsSchBlock 101889a0: 0x577 and others)</summary>
     public sealed record Fact(string what, long a, long b) { public List<long> group = []; }
     public sealed class Answer { /// <summary>moves that the registers of the machine code ask for, whatever else is true</summary>
         public List<Fact> before = []; public List<Fact> facts = []; public List<Fact> alone = []; public string left = ""; public int size, right; /// <summary>the wanted order is the one of the list: here nothing was scheduled</summary>
@@ -73,7 +73,8 @@ public sealed class ScheduleWhy {
     List<long> trial(long first, long tail, long last, List<Tu> saves, List<Fact> facts, out See see, out long end) {
         // the order in front of the scheduler first, then the end of a stretch in it
         foreach (var f in facts.Where(f => f.what == "moved")) { if (f.a == tail || f.b == first && f.a == first) continue; var a = m.tu(f.a); var b = m.tu(f.b); if (f.b == first) first = f.a; Schedule.unlink(a); var p = b.prev; Schedule.tie(p, a); Schedule.tie(a, b); }
-        facts = facts.Where(f => f.what != "moved").ToList();
+        foreach (var f in facts.Where(f => f.what == "later")) { if (f.b == tail || f.a == tail) continue; var a = m.tu(f.a); var b = m.tu(f.b); if (f.a == first) first = a.next.p; Schedule.unlink(a); var n = b.next; Schedule.tie(b, a); Schedule.tie(a, n); }
+        facts = facts.Where(f => f.what is not ("moved" or "later")).ToList();
         if (facts.FirstOrDefault(f => f.what == "cut") is { } c) {                                                  // two stretches one behind the other
             var rest = facts.Where(f => f != c).ToList(); var goal2 = target; int k0 = goal2 is null ? 0 : goal2.IndexOf(c.a); var front = new HashSet<long>(); for (var y = m.tu(first); ; y = y.next) { front.Add(y.p); if (y.p == c.a) break; if (y.next.no || front.Count > 100000) throw new InvalidOperationException("stretch without end: cut"); } if (goal2 is not null) target = goal2.Where(front.Contains).ToList();
             long next = m.tu(c.a).next.p; var one = trial(first, c.a, last, saves, rest, out see, out end); if (goal2 is not null) target = goal2.Where(p => !front.Contains(p)).ToList(); Schedule.tie(m.tu(end), m.tu(next)); bool ok = see.at < 0;
@@ -82,7 +83,7 @@ public sealed class ScheduleWhy {
         var g = new Dag(m, m.tu(first), m.tu(tail), true); DagNode? node(long p) => g.nodes.FirstOrDefault(n => !n.none && n.at.p == p);
         foreach (var f in facts) {
             if (f.what == "own") { var G = group(g.nodes, f); var V = place(G[0])!.Value.v; foreach (var n in g.nodes) if (!n.none && place(n) is { } q && q.v == V && !G.Contains(n)) foreach (var h in G) if (n.writes || h.writes) { var (c1, c2) = n.number < h.number ? (n, h) : (h, n); if (c2.ins.FirstOrDefault(z => z.from == c1) is { } e1) e1.kind |= 0x80; else { var e2 = new DagEdge { from = c1, to = c2, kind = 0x80 }; c1.outs.Add(e2); c2.ins.Add(e2); } } continue; }
-            if (f.what == "moved" || node(f.a) is not { } a || node(f.b) is not { } b) continue; var e = b.ins.FirstOrDefault(z => z.from == a);
+            if (f.what is "moved" or "later" || node(f.a) is not { } a || node(f.b) is not { } b) continue; var e = b.ins.FirstOrDefault(z => z.from == a);
             if (f.what == "tied") { if (e is null) { e = new DagEdge { from = a, to = b, kind = 0x80 }; a.outs.Add(e); b.ins.Add(e); } else e.kind |= 0x80; }
             else if (e is not null) { e.kind &= ~MEMORY; if (e.kind == 0) { a.outs.Remove(e); b.ins.Remove(e); mend(g, a, b); } }
         }
@@ -108,6 +109,7 @@ public sealed class ScheduleWhy {
         target = goal; tried.Clear(); var A = new Answer { size = goal.Count, first = m.tu(first) }; long tries = 0;
         (int at, See see) go(List<Fact> F) { tries++; try { var L = trial(first, tail, last, saves.ToList(), F, out var see, out _); int k = 0; while (k < L.Count && L[k] == goal[k]) k++; return (k, see); } catch (Exception e) when (e is NotImplementedException or ArgumentException or InvalidOperationException or MemoryError) { return (-1, new See()); } finally { m.reset(keep); } }
         var beam = new List<(List<Fact> F, int at, See see)>(); var (k0, s0) = go([]); beam.Add(([], k0, s0)); A.right = k0; if (k0 == goal.Count) { A.solved = true; A.left = "registers"; target = null; return A; } string why0 = say(s0, goal); var seen = new HashSet<string>();
+        if (env("SW_SAY") == "2" && s0.at >= 0) { string n(DagNode? x) => x is null ? "none" : x.none ? "point" : $"#{x.number} op {x.at.op:x} line {x.at.line} place {(goal.IndexOf(x.at.p) is var i ? i : -1)}"; Console.Error.WriteLine($"at {s0.at}: wanted {n(s0.nodes.FirstOrDefault(x => !x.none && x.at.p == goal[s0.at]))}, taken {n(s0.took)}; {why0}"); foreach (var x in s0.nodes) Console.Error.WriteLine($"   {n(x)}{(x.none ? "" : $" weight {s0.state.GetValueOrDefault(x).now:x} from {string.Join(",", x.ins.Where(e => !e.from.none).Select(e => e.from.number + ":" + e.kind.ToString("x")))}")}"); foreach (var f in ideas(s0, goal, true)) { var (k, z) = go([f]); Console.Error.WriteLine($"   idea {f.what} #{s0.nodes.FirstOrDefault(x => !x.none && x.at.p == f.a)?.number} #{s0.nodes.FirstOrDefault(x => !x.none && x.at.p == f.b)?.number} -> {k}"); } tried.Clear(); }
         for (int d = 0; d < depth && !A.solved; d++) {
             var next = new List<(List<Fact> F, int at, See see)>();
             foreach (var (F, at, see) in beam) foreach (var f in ideas(see, goal, !cuts || F.Any(q => q.what == "cut"))) {
@@ -130,6 +132,8 @@ public sealed class ScheduleWhy {
         if (s.at < 0 || s.at >= goal.Count) yield break; var t = s.nodes.FirstOrDefault(n => !n.none && n.at.p == goal[s.at]); var o = s.took; if (t is null || o.none) yield break;
         foreach (var e in t.ins) if (!e.from.none && (e.kind & MEMORY) != 0 && (e.kind & 7) == 0) yield return new("free", e.from.at.p, t.at.p);
         if (o.number < t.number && !Between(s, o, t)) yield return new("moved", t.at.p, o.at.p);
+        // the taken one cannot be passed: what is wanted needs something in between.  Then the taken one stands further behind, in front of nothing that needs it
+        if (o.number < t.number) { int g = goal.IndexOf(o.at.p); var b = s.nodes.Where(n => !n.none && n.number > o.number && goal.IndexOf(n.at.p) is var k && k >= 0 && k < g).MaxBy(n => n.number); if (b is not null && !s.nodes.Any(n => !n.none && n.number > o.number && n.number <= b.number && n.ins.Any(e => e.from == o))) yield return new("later", o.at.p, b.at.p); }
         foreach (var e in o.outs) if (!e.to.none && (e.kind & MEMORY) != 0 && (e.kind & 7) == 0) yield return new("free", o.at.p, e.to.at.p);
         foreach (var n in s.nodes) if (!n.none && !s.issued.Contains(n) && n != o && n != t && n.number < o.number && may(n, o) && !o.ins.Any(e => e.from == n)) yield return new("tied", n.at.p, o.at.p);
         if (t.number < o.number && may(t, o) && !o.ins.Any(e => e.from == t)) yield return new("tied", t.at.p, o.at.p);

@@ -179,13 +179,15 @@ public static partial class rccmp {
                             starts[g.target.Value] = kind;
                         }
                     }
-                if (any(g.relocs, r => r.Item3 == 11)) {
-                    // SECREL (a TLS offset): the game holds the resolved constant, so align on the resolved text
+                if (g.kind != "tab" && any(g.relocs, r => r.Item3 is 11 or 3)) {
+                    // SECREL (a TLS offset): the game holds the resolved constant, so align on the resolved text.
+                    // ADDR32NB (`[__ImageBase + i*4 + table]`, an array of the program read with an index): the same, the address counted from the image's base
                     var raw = g.raw;
                     foreach (var (k, sz, rtyp, sym, add) in g.relocs) {
                         long? a = rtyp == 11 && sym is not null ? _sym_addr(sym) : null;
                         long? tls = a is not null ? rcpe.image().section_start(a.Value) : null;
                         if (tls is not null) raw = raw.Cut(0, k) + le((Int)(a!.Value + add - tls.Value) & mask(8 * sz), sz) + raw.Cut(k + sz);
+                        if (rtyp == 3 && sym is not null && _sym_addr(sym) is long at) raw = raw.Cut(0, k) + le((Int)(at + add - IMAGE_BASE) & mask(8 * sz), sz) + raw.Cut(k + sz);
                     }
                     foreach (var i2 in MD.disasm(raw, g.addr)) {
                         g.key = $"{i2.mnemonic} {_RIP.sub("[rip]", i2.op_str)}";
@@ -316,14 +318,44 @@ public static partial class rccmp {
         return all(zip(covered, g.raw.b, o.raw.b), q => q.a || q.b == q.c);
     }
 
+    static readonly bool SHORTEST = env("RC_ALIGN") != "0";
+    /// <summary>how the two lists are lined up: the cheapest way from the start to the end.  An equal row costs nothing, the same operation with other registers or another place of the frame 1, a row only one side has 1, two different
+    /// operations 2.  The longest equal stretch first (difflib) takes the wrong copy when a function holds the same block several times over (one helper expanded again and again): 4 wrong instructions of 0x140c37cc0 were 86 rows</summary>
+    public static Lst<(string tag, long i1, long i2, long j1, long j2)> align(Lst<GI> G, Lst<GI> O, List<(int i, int j)>? alike = null) {
+        if (!SHORTEST && alike is null) return new SequenceMatcher<string>(new Lst<string>(G.Select(g => g.key)), new Lst<string>(O.Select(o => o.key)), autojunk: false).get_opcodes();
+        int n = (int)G.Count, m = (int)O.Count, lo = 0, hi = 0; while (lo < n && lo < m && G[lo].key == O[lo].key) lo++; while (hi < n - lo && hi < m - lo && G[n - 1 - hi].key == O[m - 1 - hi].key) hi++;
+        int N = n - lo - hi, M = m - lo - hi; var pairs = new List<(int i, int j)>(); for (int k = 0; k < lo; k++) pairs.Add((k, k));
+        if (N > 0 && M > 0) {
+            var ids = new Dictionary<string, int>(); int id(string x) { if (!ids.TryGetValue(x, out int v)) ids[x] = v = ids.Count; return v; }
+            var (ka, kb, na, nb) = (new int[N], new int[M], new int[N], new int[M]);
+            for (int i = 0; i < N; i++) { var g = G[lo + i]; (ka[i], na[i]) = (id("k" + g.key), id("n" + rcread.shape(g))); } for (int j = 0; j < M; j++) { var o = O[lo + j]; (kb[j], nb[j]) = (id("k" + o.key), id("n" + rcread.shape(o))); }
+            int band = (long)N * M <= 16_000_000 ? Math.Max(N, M) : Math.Abs(N - M) + 1500; var way = new byte[N + 1][]; int[] up = new int[M + 1], cur = new int[M + 1]; const int FAR = 1 << 28;       // 1 equal or paired, 2 only in G, 3 only in O
+            way[0] = new byte[M + 1]; for (int j = 0; j <= M; j++) { up[j] = j <= band ? j : FAR; way[0][j] = 3; }
+            for (int i = 1; i <= N; i++) {
+                var w = way[i] = new byte[M + 1]; int from = Math.Max(1, i - band), to = Math.Min(M, i + band); if (from > 1) cur[from - 1] = FAR; cur[0] = i <= band ? i : FAR; w[0] = 2; int k = ka[i - 1], q = na[i - 1];
+                for (int j = from; j <= to; j++) {
+                    int d = up[j - 1] + (kb[j - 1] == k ? 0 : nb[j - 1] == q ? 1 : 2), u = up[j] + 1, l = cur[j - 1] + 1;
+                    if (d <= u && d <= l) { cur[j] = d; w[j] = 1; } else if (u <= l) { cur[j] = u; w[j] = 2; } else { cur[j] = l; w[j] = 3; }
+                }
+                if (to < M) cur[to + 1] = FAR; (up, cur) = (cur, up);
+            }
+            var back = new List<(int, int)>(); for (int i = N, j = M; i > 0 || j > 0;) { byte w = i == 0 ? (byte)3 : j == 0 ? (byte)2 : way[i][j]; if (w == 1) { i--; j--; if (ka[i] == kb[j]) back.Add((lo + i, lo + j)); else if (na[i] == nb[j]) alike?.Add((lo + i, lo + j)); } else if (w == 2) i--; else j--; }
+            back.Reverse(); pairs.AddRange(back);
+        }
+        for (int k = hi; k > 0; k--) pairs.Add((n - k, m - k));
+        var R = new Lst<(string tag, long i1, long i2, long j1, long j2)>(); int x = 0, y = 0;
+        for (int p = 0; p <= pairs.Count; p++) {
+            var (i, j) = p < pairs.Count ? pairs[p] : (n, m); if (x < i || y < j) R.Add((x < i && y < j ? "replace" : x < i ? "delete" : "insert", x, i, y, j)); if (p == pairs.Count) break;
+            int e = p; while (e + 1 < pairs.Count && pairs[e + 1] == (pairs[e].i + 1, pairs[e].j + 1)) e++; (x, y) = (pairs[e].i + 1, pairs[e].j + 1); R.Add(("equal", i, x, j, y)); p = e;
+        }
+        return R;
+    }
+
     /// <summary>-> {"rows", "ng", "no", "diff": [(tag, [game rows], [our rows])]} for the game's and our instruction lists</summary>
     // rccmp.py:312
     public static Res compare(Lst<GI> G, Lst<GI> O, rccoff.Obj? obj = null) {
-        Lst<string> a = new(G.Select(g => g.key));
-        Lst<string> b = new(O.Select(o => o.key));
         obj?.bound.Clear();
-        var sm = new SequenceMatcher<string>(a, b, autojunk: false);
-        var ops = sm.get_opcodes();
+        var ops = align(G, O);
         Dict<long, long> gmap = new();
         foreach (var (tag, i1, i2, j1, j2) in ops)
             if (tag == "equal")
@@ -411,8 +443,6 @@ public static partial class rccmp {
     // rccmp.py:400
     public static string side(Res res, long context = 3) {
         var (G, O) = (res.G!, res.O!);
-        Lst<string> a = new(G.Select(g => g.key));
-        Lst<string> b = new(O.Select(o => o.key));
         Set<Id> bad_g = new();
         Set<Id> bad_o = new();
         foreach (var (tag, gs, os_) in res.diff) {
@@ -420,7 +450,7 @@ public static partial class rccmp {
             bad_o.Update(os_.Select(o => new Id(o)));
         }
         Lst<(string, GI?, GI?)> rows = [];
-        foreach (var (tag, i1, i2, j1, j2) in new SequenceMatcher<string>(a, b, autojunk: false).get_opcodes()) {
+        foreach (var (tag, i1, i2, j1, j2) in align(G, O)) {
             long n = max(i2 - i1, j2 - j1);
             foreach (var k in range(n)) {
                 var g = i1 + k < i2 ? G[i1 + k] : null;

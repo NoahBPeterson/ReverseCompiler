@@ -43,6 +43,8 @@ public static partial class rcext {
     /// <summary>folder of the indexes; a test can name another one</summary>
     public static string DB = env("RCEXT_DIR") is { Length: > 0 } e ? winpath.P(e, "db") : winpath.P(rcpath.ROOT, "local", "ext_db");
     public const long BASE = 0x140000000;
+    /// <summary>the test project probe3 with an __ImageBase of its own (see _image)</summary>
+    public static readonly bool OWNBASE = env("RC_IMGBASE") is { Length: > 0 };
     public static readonly Lst<string> PROJECTS = ["bullet", "angelscript", "recast", "ogre", "irrlicht", "newton", "box2d", "squirrel", "assimp", "cegui", "torque3d"];
     /// <summary>what the objects were built with (/W0 /Z7 change no code)</summary>
     public static readonly Lst<string> FLAGS = ["/O2", "/Gy", "/GS-", "/MD", "/EHsc", "/GR"];
@@ -182,6 +184,12 @@ public static partial class rcext {
             }
             o += blk;
         }
+        // the test project probe3 has a symbol __ImageBase of its own at RC_IMGBASE: `lea r,[__ImageBase]` leads there, while the displacements behind it (ADDR32NB) count from the real base
+        if (env("RC_IMGBASE") is { Length: > 0 } own)
+            foreach (var (nm, r, vsz, raw, rsz) in im.secs)
+                for (long i = raw, z = raw + min(vsz, rsz) - 7; nm == ".text" && i <= z; i++)
+                    if ((b.b[i] & 0xfb) == 0x48 && b.b[i + 1] == 0x8d && (b.b[i + 2] & 0xc7) == 5 && i - raw + r + 7 + BitConverter.ToInt32(b.b, (int)i + 3) is var g && g == Convert.ToInt64(own, 16) - BASE)
+                        BitConverter.GetBytes((int)-(i - raw + r + 7)).CopyTo(b.b, i + 3);
         U64(BASE).b.CopyTo(b.b, e + 24 + 24);
         (im.b, im.@base) = (b, BASE);
         return im;
@@ -323,7 +331,7 @@ public static partial class rcext {
         /// <summary>the names of the runtime functions the compiler calls by itself were not looked for yet (rcpe.runtime)</summary>
         public bool nameless = true;
         public Lst<long> imports;
-        public (long, long) iat;
+        public (long, long) iat; public Set<long> slots = new();
         public Dict<long, string> stubs;
         public rcpe.Image? _im;
         public Dict<long, long>? _var;
@@ -349,7 +357,7 @@ public static partial class rcext {
             sizes = new(c.rows("select addr, size from fn").Select(r => ((long)r[0], (long)r[1])));
             symbols = new(kv("symbols").As<Obj>()!.Items.Select(q => (q.k, (long)q.v)));
             imports = new(kv("imports").As<Lst<Val>>()!.Select(v => (long)v));
-            iat = on(imports) ? (imports[0], imports[-1] + 8) : (0, 0);
+            iat = on(imports) ? (imports[0], imports[-1] + 8) : (0, 0); slots = new(imports);
             stubs = new(kv("stubs").As<Obj>()!.Items.Select(q => (int64(q.k), (string)q.v)));
             protos = new(); var T = kv("types").As<Obj>()!;
             foreach (var (a, n) in stubs.Items)

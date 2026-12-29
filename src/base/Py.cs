@@ -202,6 +202,12 @@ public static partial class Py {
     /// <summary>s.index(t, from, to): ValueError when it is not there</summary>
     public static long Index(this string s, string t, long? from = null, long? to = null) { long i = s.Find(t, from, to); return i < 0 ? throw new ValueError("substring not found") : i; }
     public static long RIndex(this string s, string t, long? from = null, long? to = null) { long i = s.RFind(t, from, to); return i < 0 ? throw new ValueError("substring not found") : i; }
+    /// <summary>is the address of the variable v taken in this text?  `&amp;v1` counts, `&amp;v12` does not</summary>
+    public static bool Takes(this string s, string? v) {
+        if (string.IsNullOrEmpty(v)) return s.Contains('&');
+        for (int i = s.IndexOf(v, StringComparison.Ordinal); i >= 0; i = s.IndexOf(v, i + 1, StringComparison.Ordinal)) if (i > 0 && s[i - 1] == '&' && (i + v.Length == s.Length || !(char.IsLetterOrDigit(s[i + v.Length]) || s[i + v.Length] == '_'))) return true;
+        return false;
+    }
     /// <summary>s.count(t), not overlapping</summary>
     public static long CountOf(this string s, string t) { if (t.Length == 0) return s.Length + 1; long n = 0; for (int i = 0; (i = s.IndexOf(t, i, StringComparison.Ordinal)) >= 0; i += t.Length) n++; return n; }
     /// <summary>s.startswith((a, b, ..))</summary>

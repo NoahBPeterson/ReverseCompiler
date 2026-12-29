@@ -4,6 +4,15 @@ Every pass of the compiler, from the last to the first, gets a backward step ver
 
 The forward model is complete (`docs/FORWARD.md`), so the backward path is ready to build out on top of it (`compilers/msvc2012/model/Back.cs`).
 
+## Two tracks (audit of 29 December 2026)
+
+There are two separate ways back, and only the second one turns raw bytes into C++ today:
+
+1. **Pass inverses in memory** (`model/Back*.cs`, the table below). They run inside a copy of the compiler's memory that still holds its own symbols, types, frame and flow graph. That makes them tests of single passes. From raw bytes alone they give 0 of 423 functions, from the compiler's memory behind the encoder 6 of 423. The reader does not call them. Their percentages are not progress of the reverse compiler. Next needed there: symbols, frame and flow graph from the bytes (`BackDecode.cs` gives every outside address the same symbol).
+2. **The reader** (`rc/`), which asks the forward models backwards: it compiles its own C++, takes the compiler's list for it and asks the model of a pass why the pass decided otherwise than the bytes show. Done for the scheduler (`model/ScheduleWhy.cs`, `rc/rcback.cs`) and the register allocator (`model/ColorWhy.cs`, `rc/rcobjs.cs`). All rates of the reverse compiler are measured here.
+
+The next passes to be asked this way are the ones where large functions are lost: the optimizer (values read again or kept, copies, structs) and the inliner (variables without a name).
+
 ## What a backward step is
 
 A pass `P` turns a list `A` into a list `B`. Its backward step takes `B`, produces a candidate list `A'` such that `P(A') = B`, and records what remains open (information `P` destroyed). The forward model of `P` decides whether `A'` is right. Three cases:
@@ -12,7 +21,7 @@ A pass `P` turns a list `A` into a list `B`. Its backward step takes `B`, produc
 2. **Exact inverse:** `P` emits a form nothing else produces (e.g., a tail-call jump, `bt` for `test`, `rep ret`), which maps directly back.
 3. **Open choices:** `P` made a decision from information no longer in `B` (variable numbers, operand order, coalesced copies). The backward step emits constraints that earlier passes must satisfy.
 
-## Current backward progress
+## Pass inverses in memory (track 1)
 
 Measured on `t42c..f` (417 functions: `t42c` = 147, `t42d` = 137, `t42e` = 109, `t42f` = 24), either with `PV_TWICE=1 rc prove PASS` (fixed-point baseline) or the corresponding `*Back` pass in `compilers/msvc2012/model/Back.cs` / `BackFrame.cs`:
 

@@ -310,6 +310,7 @@ public static partial class rclow {
     /// <summary>is va a slot of the import table?</summary>
     // rclow.py:407
     public static bool iat(long? va) {
+        if (rcpe.EXT is { } own) return va is long a1 && own.slots.Has(a1 & ~7L);       // the slots need not stand together (undefined __imp_ symbols of a forced link)
         if (_IAT is null) {
             if (rcpe.EXT is not null) _IAT = rcpe.EXT.iat;
             else {
@@ -399,6 +400,7 @@ public static partial class rclow {
             }
         }
         if (k == "f" && cc is "a" or "ae" or "b" or "be" or "e" or "ne") return new N("cmp", a, fl.T, cc switch { "a" => 4, "ae" => 6, "b" => 3, "be" => 5, "e" => 1, _ => 2 });
+        if (k == "vu" || k == "vc") return new N("cmp", [new N("in", a, (1, 4), $"_mm_{(k == "vu" ? "u" : "")}comi{cc switch { "a" => "gt", "ae" => "ge", "b" => "lt", "be" => "le", "e" => "eq", "ne" => "neq", _ => throw new rcfn.Unsupported("condition " + cc) }}_{(fl.T.c == 12 ? "ss" : "sd")}"), C(0, 4)], (0, 4), 2);       // Lift.fcmp
         if (k == "bt" && cc is "b" or "ae") return new N("cmp", [a[0], new N("c", null, (0, n), 0)], (0, n), cc == "b" ? 2 : 1);                 // carry = the bit
         throw new rcfn.Unsupported(F("condition %s on %s", cc, k));
     }
@@ -676,6 +678,7 @@ public static partial class rclow {
             onplace();
             ownptr();
             twins();
+            waited();
             carries = 0;
             if (this.opts.Get("carry") != "0") carry();
             scan();
@@ -684,6 +687,8 @@ public static partial class rclow {
             indvar();
             natural();
             lonely();
+            filled();
+            floatkin();
             overwritten();
             unmerge();
             szo();
@@ -728,14 +733,20 @@ public static partial class rclow {
             vecs = vecs1 = 0;
             if (this.opts.Get("vec") != "0") vecs = rcpoint.choose(this, (string)this.opts.Get("vec", ""));
             casts();
+            stepped();
+            inlined();
             outward();
             between();
             lateaddress();
             joinstore();
             swapped();
             copylate();
+            inside();
+            setabove();
             apart();
             ranked();
+            quiet();
+            numbers();
         }
 
         /// <summary>is the function built with /fp:fast?  The command line of its object file (rcbench.fpmode)</summary>
@@ -1238,6 +1249,7 @@ public static partial class rclow {
         // rclow.py:929
         public long? soff(rcfn.Op o, long k) {
             if (o.@base == "rsp") return fn.rsp.Get(k) is not null ? fn.rsp[k] + o.disp : null;
+            if (!fr.Has(k)) return null;                          // in a loop that was read as one block operation
             var f = fr[k].Opt(o.@base!);
             return f is not null ? f + o.disp : null;
         }
@@ -1253,6 +1265,8 @@ public static partial class rclow {
             else if (mn is "mul" or "div" or "idiv" || mn == "imul" && x.ops.Count == 1) @out = ["rax", "rdx"];
             else if (mn is "xchg" or "xadd" && x.ops[1].k == "r") @out.Add(x.ops[1].reg!);
             else if (mn == "cmpxchg") @out.Add("rax");
+            else if (mn == "rdtsc") @out = ["rax", "rdx"];
+            else if (mn == "cpuid") @out = ["rax", "rbx", "rcx", "rdx"];
             else if (x.rep) @out = ["rcx", "rdi", "rsi", "rax"];
             return @out;
         }
@@ -1381,6 +1395,7 @@ public static partial class rclow {
                     } else {
                         if (kind == "x" && t.Item1 != 5) t = (5, 4);      // vectors are handed over by address: a register holds a float
                         if (kind != "x" && T(pt) is null && t != (0, 8) && (opts.Get("arg8") != "0" && moved8(k, rcfn.ARG_G[i]) || lastwrite(rcfn.ARG_G[i], k, B0[blk[k]].start) is long mx && umax(mx))) t = (0, 8);                    // the value went through memory in a narrower type (a union)
+                        else if (kind != "x" && t.Item1 != 5 && t.Item2 < 8 && opts.Get("arg8") != "0" && env("RC_ARG8") != "0" && moved8(k, rcfn.ARG_G[i])) t = (0, 8);      // whatever the signature says: LoLoadArgIntoReg 10147ae0 moves as many bytes as the parameter has
                         L.Add((kind == "x" ? rcfn.ARG_X[i] : rcfn.ARG_G[i], t));
                     }
                 }
@@ -1540,6 +1555,7 @@ public static partial class rclow {
             lowest = top;
             // what the last instructions `hit` accepts are on the ways to k, back to the call before; None: a way without one
             Lst<H>? last<H>(long k, Func<long, H?> hit) where H : struct {
+                if (!blk.Has(k)) return null;                     // in a loop that was read as one block operation
                 Lst<H> @out = []; Lst<(long, long)> todo = [(blk[k], k - 1)]; Set<long> seen = [];
                 while (Py.on(todo)) {
                     var (bi, j) = todo.Pop();
@@ -2245,7 +2261,7 @@ public static partial class rclow {
                     }
                     if (fn.eh?.flag is not null && fn.eh.flag.Has(k) && rceh_flag)
                         S.Add(new St("eff", default, new N("call", null, (0, 8), new Call(0xe801, -1, [], 0)), k));
-                    if (ins[k].mn.StartsWith("cmov") && ins[k].mn != "cmovo") {
+                    if (ins[k].mn.StartsWith("cmov") && ins[k].mn != "cmovo" && !(ins[k].mn == "cmovb" && cookie(k, true))) {
                         arms += 1;
                         if (opts.Get("cond") != "sel" && !oftwo(k) && !nested(k) && !asked(k) && !bytearm(k)) {
                             q = arm(q, k);
@@ -2829,6 +2845,9 @@ public static partial class rclow {
                 case "pause": i_pause(x, k); break;
                 case "prefetchnta": i_prefetchnta(x, k); break;
                 case "prefetcht0": i_prefetcht0(x, k); break;
+                case "prefetcht1": i_prefetcht1(x, k); break;
+                case "prefetcht2": i_prefetcht2(x, k); break;
+                case "popcnt": i_popcnt(x, k); break;
                 case "prefetchw": i_prefetchw(x, k); break;
                 case "jmp": i_jmp(x, k); break;
                 case "call": i_call(x, k); break;
@@ -2873,7 +2892,7 @@ public static partial class rclow {
                 }
                 if (mn[0] == 'j') S.Add(new St("br", default, cond(c), k, b.succ[0]));
                 else if (mn.StartsWith("set")) put(o[0], 1, new N("bool", [cond(c)], (2, 1)), k);
-                else if (mn == "cmovo" && o[0].w == 64)       // -1 when the product does not fit
+                else if (mn == "cmovo" && o[0].w == 64 || mn == "cmovb" && cookie(k, true))       // -1 when the product does not fit
                     wr(o[0].reg, 8, rd("sat", 8), k);
                 else {
                     long n = fdiv(o[0].w, 8);

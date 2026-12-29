@@ -440,7 +440,7 @@ public static partial class rcagg {
         var (B, i) = (s.body, s.body.Index(ln));
         var rx = re.compile(F(@"(?<![\w.&])%s\b", v));
         var D = list(enumerate(B).Where(t => re.match(F(@"^%s = ", v), t.x) is not null).Select(t => t.i));
-        if (!on(D) || max(D) > i || any(B, x => x.Contains("&" + v)) || any(B.Cut(i + 1), x => rx.Has(x))) return false;
+        if (!on(D) || max(D) > i || any(B, x => x.Takes(v)) || any(B.Cut(i + 1), x => rx.Has(x))) return false;
         return !any(B.Cut(max(D), i), x => re.match(@"^(?:do|while|for)\b|^L\d+:|^\} while", x) is not null);
     }
 
@@ -623,7 +623,7 @@ public static partial class rcagg {
         }
         foreach (string v in once(B.Select(x => re.match(@"^(?:auto )?(v\d+) = ", x)).Where(m => m is not null).Select(m => m!.g(1)))) {
             string? t = s.type(v).Item1;
-            if (!any(B, x => x.Contains("&" + v)) && (t is "f4" or "f8" or "__m128" || t is null && any(B, x => re.match(F(@"^auto %s = (?:_mm_|\*\(__m128\*\)|\*?\(f[48]\*?\))", v), x) is not null)))
+            if (!any(B, x => x.Takes(v)) && (t is "f4" or "f8" or "__m128" || t is null && any(B, x => re.match(F(@"^auto %s = (?:_mm_|\*\(__m128\*\)|\*?\(f[48]\*?\))", v), x) is not null)))
                 M.Add(("thru", F("%s set through its address", v), through(v)));     // (numbers: `keep` does the same)
         }
         foreach (var r in gathered(s)) {

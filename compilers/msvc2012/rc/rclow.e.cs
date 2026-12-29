@@ -110,23 +110,27 @@ public static partial class rclow {
         }
         /// <summary>webs of the text that ranked() found in front of the whole numbers; the base symbol of every web in the last list F() made</summary>
         public Lst<long> firsts = []; public List<(long at, int n)> selfzeros = []; public Dict<long, long>? symof; public Lst<string> firstnames = [];
+        /// <summary>webs loaded from a local whose address was taken that ranked() found in front of the value made from them: that local is a class object with one member (a smart pointer)</summary>
+        public Lst<long> holders = []; public Lst<string> cellnames = [];
         /// <summary>one value in one register, as the machine code has it</summary>
         sealed class Life { public int id; public string r = ""; public HashSet<int> gaps = [], defs = []; public int apps, first = int.MaxValue, last = -1, len; public bool bound, konst = true, many, zero, alone, kept; public double prio; public Dictionary<long, int> at = []; }
+        static readonly string? RWIN = env("RC_RWIN");
         static readonly double RKO = double.Parse(env("RKO_K") ?? "2", System.Globalization.CultureInfo.InvariantCulture);
         static readonly string[] FREE1 = ["rax", "rcx", "rdx", "r8", "r9", "r10", "r11"], FREE2 = ["rbx", "rdi", "rsi", "rbp", "r14", "r15", "r12", "r13"];
         /// <summary>which variables got their register in front of values that come first among whole numbers.  NColPrioritizeCandidates 10184d70 takes lives of a type class outside 1..4 (floats and aggregates) before every whole number, and
         /// NColDeterminePhysregAvail 10069570 gives each life the first register of NColMdGetPrefRegOrder 1009e500 that is free for it.  So: v holds a register that stands earlier in that order than the one of w, the register is free over
         /// the whole life of w but for v, and as a whole number w would have come before v (inside one block against several; the shorter one; the higher priority).  Then v is the only member of a class object (an iterator, a handle).
-        /// Left out: registers wanted by a call, a parameter or a return next to them (windows, NColAddRegPrefRange 101850c0), constants (classes 4 and 5), and a v of more than 16 times the best priority of the whole numbers (NColMdAdjustPriority 10185150 puts it in front of them).  Option rko: "0" off</summary>
+        /// Left out: registers wanted by a call, a parameter or a return next to them (windows, NColAddRegPrefRange 101850c0), constants (classes 4 and 5), and a v of more than 16 times the best priority of the whole numbers (NColMdAdjustPriority 10185150 puts it in front of them).
+        /// The limits (2, 1.3, 16, twice the length and 3, 4 uses, the window of 18) are counted on test functions: the real priority needs the list in front of the allocator, which the bytes do not give (not verified in the code).  Option rko: "0" off</summary>
         void ranked() {
-            firsts = []; selfzeros = []; if (opts.Get("rko") == "0" || ins.Count > 1500 || ins.Any(x => x.rep) || order.Count == 0 || order[0] != fn.blocks[0].idx) return;
-            int N = (int)ins.Count; var argc = new Dictionary<long, int>(); bool val = false;
+            firsts = []; selfzeros = []; holders = []; if (opts.Get("rko") == "0" || ins.Count > 1500 || ins.Any(x => x.rep) || order.Count == 0 || order[0] != fn.blocks[0].idx) return;
+            int N = (int)ins.Count; var argc = new Dictionary<long, int>(); bool val = false; static bool ones(rcfn.Ins x) => x.mn == "or" && x.ops.Count == 2 && x.ops[0].k == "r" && x.ops[1] is { k: "i" } i && (i.val & 0xffffffff) == 0xffffffff;          // `or r,-1` is the constant -1: it reads nothing
             foreach (long i in order) foreach (var s in B[i].S) { if (s.kind == "ret" && s.e is not null) val = true; foreach (var n in s.nodes()) if (n.op == "call") argc[n.call.k] = Math.Max(argc.GetValueOrDefault(n.call.k), (int)n.call.ts.Count); }
             var J0 = fn.blocks.Where(b => b.term == "tail").Select(b => (int)b.end - 1).ToHashSet(); var R = new List<string>[N]; var W = new List<string>[N];
             for (int k = 0; k < N; k++) {
                 var x = ins[k]; W[k] = [.. written(x)]; R[k] = [.. reads(x)];
                 if (x.mn == "call") { R[k].RemoveAll(q => rcfn.ARG_G.Contains(q)); if (argc.TryGetValue(k, out int c)) R[k].AddRange(rcfn.ARG_G.Take(c)); else R[k].AddRange(rcfn.ARG_G); foreach (var o in x.ops) if (o.k == "r") R[k].Add(o.reg!); else if (o.k == "m") { if (o.@base is { } b1) R[k].Add(b1); if (o.index is { } b2) R[k].Add(b2); } }
-                if (x.mn == "jmp" && J0.Contains(k)) R[k].AddRange(rcfn.ARG_G); if (x.mn == "ret" && !val) R[k].Remove("rax"); R[k] = [.. R[k].Distinct()];
+                if (ones(x)) R[k].Remove(x.ops[0].reg!); if (x.mn == "jmp" && J0.Contains(k)) R[k].AddRange(rcfn.ARG_G); if (x.mn == "ret" && !val) R[k].Remove("rax"); R[k] = [.. R[k].Distinct()];
             }
             // definitions that reach the reads, one register after the other; one life = everything joined by reads
             var up = new List<int>(); var reg = new List<string>(); var dk = new List<int>(); int top(int a) { while (up[a] != a) a = up[a] = up[up[a]]; return a; } int make(string r, int k) { up.Add(up.Count); reg.Add(r); dk.Add(k); return up.Count - 1; }
@@ -148,7 +152,7 @@ public static partial class rclow {
             var L = new Dictionary<int, Life>(); Life life(int q) { q = top(q); if (!L.TryGetValue(q, out var l)) L[q] = l = new Life { id = q, r = reg[q] }; return l; }
             void seen(Life l, int k, int n) { l.apps += n; l.first = Math.Min(l.first, k); l.last = Math.Max(l.last, k); if (k >= 0 && blk.Opt(k) is long b) l.at[b] = l.at.GetValueOrDefault(b) + n; }
             for (int q = 0; q < up.Count; q++) { var l = life(q); if (dk[q] < 0) { l.bound = true; l.konst = false; continue; } }
-            foreach (var ((k, r), q) in defof) { var l = life(q); l.defs.Add(k); if (ins[k].mn == "call") l.bound = true; var x = ins[k]; bool c = x.ops.Count == 2 && (x.mn == "mov" && x.ops[1].k == "i" || x.mn == "xor" && x.ops[1].k == "r" && x.ops[0].reg == x.ops[1].reg || x.mn == "lea" && x.ops[1].@base is "rip" or "rsp"); if (!c) l.konst = false; seen(l, k, 1); }
+            foreach (var ((k, r), q) in defof) { var l = life(q); l.defs.Add(k); if (ins[k].mn is "call" or "rdtsc" or "cpuid" or "mul" or "div" or "idiv" or "cdq" or "cqo" || ins[k].mn == "cmpxchg" && r == "rax" || ins[k].mn == "imul" && ins[k].ops.Count == 1) l.bound = true; var x = ins[k]; bool c = x.ops.Count == 2 && (x.mn == "mov" && x.ops[1].k == "i" || ones(x) || x.mn == "xor" && x.ops[1].k == "r" && x.ops[0].reg == x.ops[1].reg || x.mn == "lea" && x.ops[1].@base is "rip" or "rsp"); if (!c) l.konst = false; seen(l, k, 1); }
             foreach (var ((k, r), q) in useof) { var l = life(q); if (ins[k].mn is "mov" or "lea") foreach (var o in ins[k].ops) if (o.k == "m" && o.@base == r) { l.zero |= o.disp == 0; l.alone |= o.index is null; } l.kept |= ins[k].mn == "mov" && ins[k].ops[0].k == "m" && ins[k].ops[0].@base == "rsp" && ins[k].ops[1].reg == r; int n = ins[k].ops.Count == 0 ? 1 : (int)ins[k].ops.Sum(o => o.k == "r" ? (o.reg == r ? 1 : 0) : o.k == "m" ? (o.@base == r ? 1 : 0) + (o.index == r ? 1 : 0) : 0); if (W[k].Contains(r) && ins[k].mn != "call" && ins[k].ops.Count > 0 && ins[k].ops[0].reg == r && ins[k].ops.Count == 1) n = 1; if ((ins[k].mn == "call" || J0.Contains(k)) && !ins[k].ops.Any(o => o.reg == r || o.@base == r || o.index == r) || ins[k].mn is "ret" or "cdq" or "cqo" or "div" or "idiv" or "mul" or "cdqe" or "cwde" or "cmpxchg" || ins[k].mn == "imul" && ins[k].ops.Count == 1 || ins[k].mn.StartsWith("sh") && ins[k].ops.Count == 2 && ins[k].ops[1].k == "r" && r == "rcx") l.bound = true; seen(l, k, Math.Max(1, n)); }
             // where each life is alive: behind instruction k
             var OUT = fn.blocks.ToDictionary(b => b.idx, _ => new HashSet<int>()); bool more = true;
@@ -181,12 +185,32 @@ public static partial class rclow {
                 if (FREE1.TakeWhile(q => q != r).Count(q => !taken(q)) == U.Count - 1) selfzeros.Add((O[0], U.Count));
             }
             // a register that a call, the entry or the return wants next to the beginning of w
+            // rax only for a value that takes the result of the call and still lives there: its window ends with it (NColPrioritizeCandidates 10184d70, step 3a)
+            bool result(int k, int at) {
+                if (defof.TryGetValue((k, "rax"), out int q) && life(q) is var z && z.apps > 1 && z.last >= at) return true;
+                for (int j = k + 1; j < Math.Min(N, k + 8); j++) { if (ins[j].mn == "mov" && ins[j].ops[1].k == "r" && ins[j].ops[1].reg == "rax" && ins[j].ops[0].k == "r" && defof.TryGetValue((j, ins[j].ops[0].reg!), out int c) && life(c).last >= at) return true; if (W[j].Contains("rax")) break; }
+                return false;
+            }
             bool wanted(string r, Life w) {
-                for (int k = Math.Max(0, w.first - 18); k < Math.Min(N, w.first + 18); k++) if (ins[k].mn is "call" && (r == "rax" ? k < w.first : rcfn.ARG_G.Contains(r) && k >= w.first) || r == "rax" && ins[k].mn == "ret" || r == "rcx" && ins[k].mn.StartsWith("sh") && ins[k].ops.Count == 2 && ins[k].ops[1].k == "r") return true;
+                for (int k = Math.Max(0, w.first - 18); k < Math.Min(N, w.first + 18); k++) if (ins[k].mn is "call" && (r == "rax" ? k < w.first && (RWIN == "0" || result(k, w.first)) : rcfn.ARG_G.Contains(r) && k >= w.first) || r == "rax" && ins[k].mn == "ret" || r == "rcx" && ins[k].mn.StartsWith("sh") && ins[k].ops.Count == 2 && ins[k].ops[1].k == "r") return true;
                 return w.first < 18 && rcfn.ARG_G.Contains(r);
             }
             if (env("RKO_SHOW") == "1" && fn.eh is not null) print("RKO eh"); if (env("RKO_SHOW") == "2") foreach (var l in X.OrderBy(l => l.first)) print($"LIFE {l.r} {(l.first < 0 ? "entry" : hex(ins[l.first].addr))}..{(l.last < 0 ? "" : hex(ins[l.last].addr))} {(l.many ? "many" : "one")} {l.prio} apps {l.apps}{(l.bound ? " bound" : "")}{(l.konst ? " const" : "")}");
             var hit = new List<Life>();
+            var heads = order.SelectMany(i => B[i].S).Where(s => s.kind == "def" && s.d.IsInt).GroupBy(s => (int)s.k).ToDictionary(g => g.Key, g => g.First());
+            // every definition is a load from a local in memory: likely the member of a class object
+            bool cell(int k) => heads.TryGetValue(k, out var h) && h.e is { op: "m", T: { n: >= 1 and <= 8 } } m && m.a[0] is null && m.a[1] is null && m.mem.so is not null;
+            // (a load the lifter has joined with another one of the same place has no statement left)
+            bool again(int k, Life v) => !heads.ContainsKey(k) && ins[k] is { mn: "mov" } x && x.ops[1].k == "m" && v.defs.Any(j => cell(j) && ins[j].ops[1].@base == x.ops[1].@base && ins[j].ops[1].disp == x.ops[1].disp && ins[j].ops[1].index == x.ops[1].index);
+            bool loaded(Life v) => v.defs.Any(cell) && v.defs.All(k => cell(k) || again(k, v));
+            // NColDeterminePhysregUseable 10068d50: a value whose last read is `lea B,[v+d]` wishes for the register of B, and gets it when B was served before and its register is free.  A v that stands somewhere else was served first
+            if (opts.Get("rkw") != "0") foreach (var v in X) {
+                if (v.konst || v.bound || !FREE1.Contains(v.r) || ins[v.last] is not { mn: "lea" } e || e.ops[0] is not { k: "r", w: 64 } to || to.reg == v.r || e.ops[1].@base != v.r || e.ops[1].index is not null || !useof.TryGetValue((v.last, v.r), out int u0) || top(u0) != v.id) continue;
+                if (L.GetValueOrDefault(top(defof[(v.last, to.reg!)])) is not { } w || !loaded(v)) continue;
+                // w would have come first as a whole number: it lies in one block, or it has more appearances than the three of v (load, test, address)
+                if (w.many && w.apps < 4 || L.Values.Any(z => !ReferenceEquals(z, v) && z.r == to.reg && z.gaps.Overlaps(v.gaps))) continue; foreach (int k in v.defs) if (cell(k) && !holders.Contains(heads[k].dw)) holders.Add(heads[k].dw);
+                if (env("RKO_SHOW") == "1") print($"RKO wish v {v.r} @{string.Join(",", v.defs.Select(k => hex(ins[k].addr) + ":" + (heads.TryGetValue(k, out var h) ? h.e!.op + " " + h.e : "?")))} apps {v.apps} last {hex(ins[v.last].addr)} w {w.r} {(w.many ? "many" : "one")} apps {w.apps}");
+            }
             // the window: v got its value from the register R of a call's result, and w took R within the 15 instructions that keep it for v.  NColProcessCandidate 10068300 takes the window away when v itself is served
             // (15 tuples, labels and block marks counted, and only as far as the stretch of the list goes in which v lives without a gap)
             bool near(int a, int b) => b - a + 3 * fn.blocks.Count(q => q.start > a && q.start <= b) <= 9;
@@ -213,12 +237,15 @@ public static partial class rclow {
                     foreach (int z in from.defs) v.defs.Add(z); hit.Add(v); break;
                 }
             }
+            // one life inside the other, a call between both beginnings and both ends: whatever the list held there (labels, moves that are gone), the outer one is the longer one, and the scheduler moves nothing over a call.  Option rkn: "0" off
+            bool nest = opts.Get("rkn") != "0"; bool calls(int a, int b) => Enumerable.Range(a, Math.Max(0, b - a)).Any(k => ins[k].mn == "call");
+            bool inside(Life w, Life v) => nest && v.defs.Count == 1 && w.defs.Count == 1 && calls(v.first, w.first) && calls(w.last, v.last);
             // (with exception states a store into the frame that kept a value alive may be gone from the bytes: not decided there)
-            if (fn.eh is null) foreach (var v in X) {
+            if (fn.eh is null || env("RKO_EH") == "1") foreach (var v in X) {
                 if (v.konst || v.bound || v.defs.Count == 0) continue; var O = FREE1.Contains(v.r) ? FREE1 : FREE2; int a = Array.IndexOf(O, v.r);
                 foreach (var w in X) {
                     if (ReferenceEquals(v, w) || w.konst || w.bound || Array.IndexOf(O, w.r) <= a || !w.gaps.Overlaps(v.gaps)) continue;
-                    if (!(!w.many && v.many ? v.prio < 16 * best : !w.many && !v.many ? v.len > 2 * w.len + 3 : w.many && v.many && w.prio > 0 && w.prio > RKO * v.prio)) continue;
+                    if (!(!w.many && v.many ? v.prio < 16 * best : !w.many && !v.many ? v.len > 2 * w.len + 3 || inside(w, v) : w.many && v.many && w.prio > 0 && w.prio > (loaded(v) ? Math.Min(RKO, 1.3) : RKO) * v.prio)) continue;
                     // rbp and r13 cost a byte more as the base of an address without a distance, r12 as one without an index: for a life that is one in a mov or lea they stand at the end (NColMdAddToPreferences 10069010)
                     if (v.r is "rbp" or "r13" && w.zero || v.r == "r12" && w.alone) continue;
                     // a register that another life gives up in the very instruction that begins w is not free for w (last part of NColDeterminePhysregAvail: the free stretch begins at the defining tuple and the register is one of its operands)
@@ -238,6 +265,7 @@ public static partial class rclow {
             foreach (var v in hit) {
                 var G = order.SelectMany(i => B[i].S).Where(s => s.kind == "def" && s.d.IsInt && v.defs.Contains((int)s.k)).Select(s => s.dw).Distinct().ToList();
                 foreach (long w in G) if (!firsts.Contains(w) && order.SelectMany(i => B[i].S).Where(s => s.kind == "def" && s.d.IsInt && s.dw == w).All(s => v.defs.Contains((int)s.k))) firsts.Add(w);
+                if (loaded(v)) foreach (long w in G) if (!holders.Contains(w)) holders.Add(w);          // the local it is loaded from is the object: the optimizer reads that one, not the copy
             }
         }
         /// <summary>the register of a zero that two blocks share.  `xor ecx, ecx` for two or more 8-byte stores in a last block where rax holds at most the value of the return, copied from a parameter: alone in its block the zero would have

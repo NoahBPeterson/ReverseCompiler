@@ -11,7 +11,7 @@ public sealed class ColorWhy {
     /// <summary>before: lifetime a is handled before lifetime b; taken: the register a took was not free for it, and no lifetime of the list explains it; wish: a took a register because of a copy</summary>
     public sealed record Fact(string what, long a, long b, string register);
     /// <summary>one lifetime behind the allocator: its regions with the instructions that write and read them</summary>
-    public sealed class One { public long no, prio, cls, first, last, partner, partnerAt, seen; public Sy sym; public List<(List<long> at, List<long[]> life, string got, long gain)> parts = []; public string goal = "?", got = ""; public bool free, whole; public List<long[]> life = []; public List<(string register, string why)> why = []; }
+    public sealed class One { public long no, prio, cls, first, last, partner, partnerAt, seen; public Sy sym; public List<(List<long> at, List<long[]> life, string got, long gain)> parts = []; public string goal = "?", got = "", name = ""; public List<(long at, string reg, bool from)> copies = []; public List<long> lines = []; public long type; public bool free, whole; public List<long[]> life = []; public List<(string register, string why)> why = []; }
     readonly Mem m; readonly Func<List<long>, Dictionary<long, Dictionary<string, string>>?> compare;
     public List<One> lives = []; public List<Fact> facts = []; public string left = ""; public bool solved; public int runs, wrong;
     public Dictionary<long, long> tuple = [];
@@ -26,7 +26,8 @@ public sealed class ColorWhy {
     List<One> trial(Func<List<long>, List<long>>? change, bool whole, out bool same) {
         runs++; var L = new List<One>(); var T = new Dictionary<long, long>(); var K = m.mark(); same = true; NColor.look = new() {
             order = O => { for (long t = 1; t < m.T(0xf67c); t++) T[t] = Life.at(m, t).p; if (change is null) return O; var N = change([.. O.Select(l => l.no)]); return [.. N.Select(n => O.First(l => l.no == n))]; },
-            before = l => { var o = new One { no = l.no, prio = m.i32(l.p + 0x48), first = l.first, last = l.last, partnerAt = l.partnerAt, partner = l.partner, sym = l.sym, seen = l.seen.Count, life = l.life, cls = Life.block(m, l.first) == Life.block(m, l.last) ? 0 : 1 }; L.Add(o); },
+            before = l => { var o = new One { no = l.no, prio = m.i32(l.p + 0x48), first = l.first, last = l.last, partnerAt = l.partnerAt, partner = l.partner, sym = l.sym, seen = l.seen.Count, life = l.life, cls = Life.block(m, l.first) == Life.block(m, l.last) ? 0 : 1, type = l.sym.type, name = namer is null ? "" : cname(l, T) is { Length: > 0 } cn ? cn : namer([.. l.defs.Select(t => m.tu(T[t])).Select(x => (x.line, x.src is { no: false, kind: 1 } q && !q.phys.no ? name(q.phys) : ""))], [.. l.seen.Select(t => m.tu(T[t]).line)]) }; L.Add(o); o.lines = [.. l.defs.Order().Select(t => m.tu(T[t]).line).Distinct()];
+                foreach (long t in l.seen.Distinct()) { var x = m.tu(T[t]); if (x.src is not { no: false, kind: 1 } a || x.dst is not { no: false, kind: 1 } b || !x.src.next.no) continue; bool A = !a.sym.no && a.sym.cls == 3 || a.sym.no && !a.phys.no, B = !b.sym.no && b.sym.cls == 3 || b.sym.no && !b.phys.no; if (A != B) o.copies.Add((t, name(A ? a.phys.no ? a.sym : a.phys : b.phys.no ? b.sym : b.phys), A)); } },
             choose = whole ? (l, R, S, s, e, h) => L[^1].why = Pick.reasons(l, R, S, s, e, h) : null,
             behind = l => { var o = L[^1]; foreach (long c in NColBuildInfo.chain(m, l.p + 8)) { var R = new Region(m, c); o.parts.Add(([.. R.defs.Concat(R.uses).Distinct().Order()], R.life, name(R.register), R.gain)); } o.got = string.Join("+", o.parts.Select(p => p.got).Distinct()); } };
         try { NColor.run(m); } finally { NColor.look = null; } if (!whole) { m.reset(K); return L; }
@@ -36,6 +37,18 @@ public sealed class ColorWhy {
             if (goals.TryGetValue(o.no, out var g)) { o.goal = g; continue; } var G = W.Select(w => w[(w.IndexOf('>') + 1)..]).Distinct().ToList(); o.goal = W.Count == 0 ? "?" : G.Count == 1 && o.parts.Count(p => p.got != "-") == 1 ? G[0] : W.All(w => w.Split('>') is var q && q[0] == q[1]) ? o.got : "many"; goals[o.no] = o.goal;
         }
         return L;
+    }
+    /// <summary>the variable of the text that a value belongs to, from the lines (counted from the head of the function) that write it and all that mention it; behind the optimizer the values themselves have no names</summary>
+    public Func<List<(long line, string from)>, List<long>, string>? namer;
+    static readonly System.Text.RegularExpressions.Regex CNAME = new(@"^[av]\d+$", System.Text.RegularExpressions.RegexOptions.Compiled);
+    /// <summary>the name the text gives a variable or parameter that is still itself here (its address is taken, or the optimizer left it alone): the operands of a register candidate keep their variable next to the register
+    /// (RewriteAsGlobregs 100e1f70); the name stands in the front end's record of the variable (symbol +4, name +4), with `$n` behind it for its n-th live range (CreateGlobregs 100e18c0).  Lives of several variables that were joined have none</summary>
+    string cname(Life l, Dictionary<long, long> T) {
+        string one = ""; foreach (long t in l.defs.Concat(l.seen).Distinct()) { var x = m.tu(T[t]); foreach (var o in x.dsts().Concat(x.srcs())) {
+            if (o.no || o.kind != 1 || o.sym.no || (o.phys.no ? o.sym.p : o.phys.p) != l.sym.p || o.sym.@base is not { no: false } b || b.cls is not (4 or 5)) continue; string n = "";
+            try { long fe = m.u32(b.p + 4), at = fe == 0 ? 0 : m.u32(fe + 4); for (int i = 0; at != 0 && i < 16 && m.u8(at + i) is not (0 or 0x24) and var c; i++) n += (char)c; } catch (MemoryError) { return ""; }
+            if (!CNAME.IsMatch(n) || one != "" && one != n) return ""; one = n; } }
+        return one;
     }
     readonly Dictionary<long, string> goals = [];
     int right(List<One> L) => L.Count(o => goals.GetValueOrDefault(o.no, "?") is var g && (g is "?" or "many" || g == o.got));
@@ -110,4 +123,41 @@ public sealed class ColorWhy {
         left = "too many steps";
     }
     public One? stuck;
+
+    /// <summary>NColPrioritizeCandidates 10184d70 backwards, for one kind of decision: values of a class type stand in front of all whole numbers.  For each variable of the text (all its lives together): how many lives get the register the
+    /// machine code has when it is an object?  The best one is taken, then the next, as long as more come out right.  Works on a list that matches the machine code only in parts</summary>
+    public List<(string name, int right)> objects(Func<List<(long line, string from)>, List<long>, string> named, int most = 8, int limit = 400) {
+        namer = named; var chosen = new List<(string, int)>(); var L = trial(null, true, out bool same); lives = L; if (!same) { left = "not the same instructions"; return chosen; } all = L.Count; best = right(L); int weigh(List<One> Q) => Q.Sum(o => goals.GetValueOrDefault(o.no, "?") is var g && (g is "?" or "many" || g == o.got) ? (int)o.seen : 0); int now = weigh(L); wrong = L.Count(o => o.goal is not ("?" or "many") && o.goal != o.got);
+        static bool whole(One o) => (o.type >> 12 & 0x1f) is >= 1 and <= 4; var N = L.GroupBy(o => o.name).Where(g => g.Key != "").ToDictionary(g => g.Key, g => g.ToList()); var rank = L.Select((o, i) => (o.no, i)).ToDictionary(q => q.no, q => q.i); var front = new HashSet<long>(); var back = new HashSet<long>();
+        // S: served in front of all whole numbers; B: objects of the text that go back among the whole numbers of their class
+        // an approximation: 10184d70 sorts the objects among themselves by the same rules as the whole numbers (one block before several); here the new ones stand in front of all others.  Only a suggestion: the text is compiled and compared
+        List<long> order(List<long> O, HashSet<long> S, HashSet<long> B) {
+            var R = O.Where(n => !S.Contains(n) && !B.Contains(n)).ToList(); foreach (long n in B.OrderByDescending(n => L[rank[n]].prio)) { var o = L[rank[n]]; int i = R.FindIndex(q => L[rank[q]] is var z && whole(z) && (z.cls > o.cls || z.cls == o.cls && z.prio < o.prio)); R.Insert(i < 0 ? R.Count : i, n); }
+            return [.. O.Where(S.Contains).OrderBy(n => L[rank[n]].cls).ThenByDescending(n => L[rank[n]].prio), .. R];
+        }
+        if (Environment.GetEnvironmentVariable("OBJ_SHOW") == "1") foreach (var o in L.Where(o => o.goal is not ("?" or "many") && o.goal != o.got)) print($"OBJ wrong {o.no} '{o.name}' type {o.type:x} class {o.cls} prio {o.prio} got {o.got} goal {o.goal} tuples {o.first}-{o.last} lines {string.Join(",", o.parts.SelectMany(q => q.at).Select(t => tuple.TryGetValue(t, out var tp) ? m.tu(tp).line : -1).Distinct().Take(8))} why {string.Join(" ", o.why.Select(w => w.register + ":" + w.why))}"); if (Environment.GetEnvironmentVariable("OBJ_SHOW") == "1") foreach (var o in L.Where(o => o.partner != 0)) print($"OBJ partner {o.no} {o.name} with {name(m.sy(o.partner))} at {o.partnerAt} life {o.first}-{o.last} got {o.got}");
+        for (int round = 0; round < most; round++) {
+            string? pick = null; int top = now; HashSet<long>? with = null, less = null; foreach (var (name, G) in N.OrderBy(q => q.Key[0] == 'a' ? 1 : 0)) {
+                if (name[0] == 'a' && pick is not null) break;          // a parameter only when no local explains anything
+                bool own = G.All(o => (o.type >> 12 & 0x1f) == 6); if (chosen.Any(c => c.Item1.TrimStart('-') == name) || !own && !G.All(whole) || !G.Any(o => o.goal is not ("?" or "many") && o.goal != o.got)) continue; if (++tried > limit) return chosen;
+                var S = own ? front : front.Concat(G.Select(o => o.no)).ToHashSet(); var B = own ? back.Concat(G.Select(o => o.no)).ToHashSet() : back; List<One> Q; try { Q = trial(O => order(O, S, B), false, out _); } catch (Exception e) when (e is NotImplementedException or InvalidOperationException or MemoryError) { continue; } int r = weigh(Q); if (Environment.GetEnvironmentVariable("OBJ_SHOW") == "1") print($"OBJ try {name} {now} -> {r}"); if (r > top) (top, pick, with, less) = (r, (own ? "-" : "") + name, S, B);
+            }
+            if (pick is null) break; chosen.Add((pick, top - now)); now = top; front = with!; back = less!; var P = trial(O => order(O, front, back), false, out _); best = right(P); foreach (var o in P) if (N.Values.SelectMany(g => g).FirstOrDefault(z => z.no == o.no) is { } z) z.got = o.got;
+        }
+        { var Q = trial(O => order(O, front, back), false, out _); foreach (var o in Q) o.goal = goals.GetValueOrDefault(o.no, "?"); left = reason(Q);
+            foreach (var x in Q.Where(o => o.goal is not ("?" or "many") && o.goal != o.got)) if (robbed(Q, x) is { partner: not 0 } h && h.lines.Count > 1 && !joins.Contains(h.lines)) joins.Add(h.lines); }
+        return chosen;
+    }
+    /// <summary>lines that write one value whose wish is its second copy (NColBuildInfo: the first copy of the list counts; joined values keep the wish of the later variable), while the first one would have kept a register free that is free in the
+    /// machine code: one variable of the source instead of several</summary>
+    public List<List<long>> joins = [];
+    static One? robbed(List<One> L, One x) => L.FirstOrDefault(o => o != x && o.copies.Any(c => c.reg == x.got && (c.from ? c.at <= x.first && x.first <= c.at + 15 : x.last <= c.at && c.at - 15 <= x.last) && o.partnerAt != c.at));
+    /// <summary>why the first wrong lifetime is wrong: who should have had the register it took, or what kept its own from it</summary>
+    static string reason(List<One> L) {
+        static bool known(One o) => o.goal is not ("?" or "many"); int k = L.FindIndex(o => known(o) && o.goal != o.got); if (k < 0) return "none"; var x = L[k]; string who = $"{x.no} {(x.cls == 0 ? "one" : "many")} {x.prio} got {x.got} goal {x.goal} '{x.name}'";
+        var Y = L.Skip(k + 1).Where(y => known(y) && y.goal == x.got && meet(y.life, x.life)).ToList(); if (Y.Count > 0) { var y = Y.MaxBy(y => y.prio)!; return $"order[{(y.cls == x.cls ? "same class" : "other class")} {(x.prio > 0 ? 100 * y.prio / x.prio : -1)}%{(x.partner != 0 ? " partner" : "")}] {who} after {y.no} {y.prio} '{y.name}'"; }
+        if (L.Take(k).Any(z => z.got == x.goal && meet(z.life, x.life))) return $"own register taken[{(L.Take(k).First(z => z.got == x.goal && meet(z.life, x.life)) is var z0 && known(z0) ? "by a right one" : "by one the code does not show")}] {who}";
+        if (robbed(L, x) is { } h) return $"window lost to another wish[{(h.partner == 0 ? "none" : "other")}] {who} held {h.no} '{h.name}' {string.Join(" ", h.copies.Select(c => (c.from ? "from " : "to ") + c.reg + "@" + c.at))} partner @{h.partnerAt}";
+        return $"nobody has what it took[{(x.partner != 0 ? "partner" : "no partner")}{(L.Skip(k + 1).Any(y => !known(y) && meet(y.life, x.life)) ? ", unknown ones meet it" : "")}] {who}";
+    }
 }

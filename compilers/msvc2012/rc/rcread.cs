@@ -21,6 +21,7 @@ public static partial class rcread {
     public static readonly Rx DEF = re.compile(@"^(?:auto )?(v\d+|a\d+) = (.*);$");
     public static readonly Rx MEM = re.compile(@"\*\((?:volatile )?([suf]\d)\*\)(?:\(\(s8\)([av]\d+) \+ (-?\d+)i64\)|\(s8\)([av]\d+))");
     public static readonly Rx CALL = rcmem.CALLS;
+    static readonly System.Text.RegularExpressions.Regex ADDRCELL = new(@"\(s8\)&(v\d+)(?=[,)])");
     public static readonly Dict<string, long> SIZE = new([("s1", 1), ("u1", 1), ("s2", 2), ("u2", 2), ("s4", 4), ("u4", 4), ("f4", 4), ("s8", 8), ("u8", 8), ("f8", 8), ("P", 8), ("PR", 8), ("PC", 8), ("long", 4), ("int", 4)]);
 
     public static readonly Rx TOK = re.compile(@"\s*(->|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^~!<>?:=.,()\[\]]|[A-Za-z_]\w*(?:<\w+>(?=\())?|\d+\.?\d*(?:[eE][-+]?\d+)?\w*)");
@@ -322,7 +323,7 @@ public static partial class rcread {
         string e = DEF.match(s.body[i])!.g(2);
         var rx = word(v);
         var U = range(s.body.Count).Where(j => j != i && rx.Has(s.body[j])).ToLst();
-        if (!pure(e) || U.Count == 0 || any(U, j => s.body[j].Contains("&" + v)) || min(U) < i) return null;
+        if (!pure(e) || U.Count == 0 || any(U, j => s.body[j].Takes(v)) || min(U) < i) return null;
         if (!near && !steady(s, s.body[i], v, e)) return null;
         var o = s.copy();
         string rep = $"(({T})({e}))";
@@ -351,7 +352,7 @@ public static partial class rcread {
         string e = E.Pop();
         var rx = word(v);
         var U = range(s.body.Count).Where(j => !D.Contains(j) && rx.Has(s.body[j])).ToLst();
-        if (!pure(e) || rx.Has(e) || !LOADED.Has(e) || U.Count == 0 || any(U, j => s.body[j].Contains("&" + v))) return null;
+        if (!pure(e) || rx.Has(e) || !LOADED.Has(e) || U.Count == 0 || any(U, j => s.body[j].Takes(v))) return null;
         var o = s.copy();
         string rep = $"(({T})({e}))";
         foreach (long j in U) o.body[j] = rx.sub(_ => rep, o.body[j]);
@@ -540,13 +541,25 @@ public static partial class rcread {
 
     public static readonly Rx CST = re.compile(@"^\*\(s4\*\)(.*) = (?:\(s4\))?(-?\d+);$");
 
+    static readonly Rx MEMBER4 = re.compile(@"^(v\d+)((?:\.o)?)\.m(\d+)_[12]_4\.f = (?:\([su]4\))?(-?\d+)u?;$"), FAR = re.compile(@" \+ \d+i64\)?$");
+    /// <summary>the object a store of a 4-byte constant goes to, null: no such store</summary>
+    static string? stored(string ln) => CST.match(ln) is M m ? FAR.sub("", m.g(1).Strip()) : MEMBER4.match(ln) is M q ? q.g(1) : null;
+
+    /// <summary>a stored constant is a float: LoTurnFloatIntoInt 1014dfb0 stores a float constant through a pointer as a whole number, GrgAvoidFpConstantLoads 1016ad10 does it for an object of the frame.
+    /// The bytes are the same, but up to there the optimizer has one value for this 0.0f and every other one of the function.  only: the lines meant</summary>
     // rcread.py:544
-    public static Alt floats(bool zero, string? only = null) => s => {
-        var (o, n) = (s.copy(), 0L);
+    public static Alt floats(bool zero, Set<string>? only = null) => s => {
+        var (o, n) = (s.copy(), 0L); o.head = list(s.head);
         foreach (long i in range(o.body.Count)) {
             string ln = o.body[i];
             var m = CST.match(ln);
-            if (m is null || only is not null && ln != only) continue;
+            if (only is not null && !only.Has(ln)) continue;
+            if (m is null) {                                                            // a member of an object: the union has a float at that place as well
+                if (MEMBER4.match(ln) is not M q) continue; long c4 = int64(q.g(4)), at = int64(q.g(3)); string? t4 = c4 == 0 && zero ? "0.0f" : c4 != 0 ? nice(c4) : null; if (!on(t4)) continue;
+                long u = range(o.head.Count).Where(k => o.head[k].StartsWith($"union U_{q.g(1)} {{")).FirstOrDefault(-1); if (u < 0) continue;
+                if (!o.head[u].Contains($" m{at}_5_4;")) { string h = o.head[u]; long e = h.LastIndexOf("};"); if (e < 0) continue; o.head[u] = h.Cut(0, e) + $"struct {{ {(at != 0 ? $"char p[{at}]; " : "")}f4 f; }} m{at}_5_4; " + h.Cut(e); }
+                o.body[i] = $"{q.g(1)}{q.g(2)}.m{at}_5_4.f = {t4};"; n++; continue;
+            }
             long c = int64(m.g(2));
             string? t = c == 0 && zero ? "0.0f" : c != 0 ? nice(c) : null;
             if (on(t)) {
@@ -713,8 +726,25 @@ public static partial class rcread {
         o.decl.Add($"struct {{ {" ".Join(t)} }} {w};");
         var rx = re.compile($@"\b({"|".Join(L)})\b");
         o.body = new(o.body.Select(x => rx.sub(m => $"{w}.m{m.g(1)}", x)));
+        if (at - fr[L[0]].o >= 64) apart(o, w, L.Where(v => fr[v].n < 64 && !D[v]!.Contains("align(")).ToDict(v => v, v => fr[v].o - fr[L[0]].o));
         return o;
     };
+    static readonly Rx CONSTMEMBER = re.compile(@"^(v\d+)\.m(v\d+)\.(?:o(\d+)|m(\d+)_\d+_\d+\.f) = (?:\((s1|s2)\))?(-?\d+)(i64)?;$");
+    /// <summary>an object of 64 bytes and more is aligned to 16, and there RdrConstantVectorInitToIntrin 1004f200 joins neighbouring constants of one signed type to 16 bytes (rc_passes 68.5).  Members that were objects of their own of less than
+    /// 64 bytes (small: name -> place in the new object) had no such alignment and kept their constants apart: here they are written as unsigned ones, which are not joined</summary>
+    static void apart(Src o, string w, Dict<string, long> small) {
+        for (int i = 0; i < o.body.Count; i++) {
+            long z = -1, first = 0; int j = i; string of = "", type = "";
+            for (; j < o.body.Count && CONSTMEMBER.match(o.body[j]) is { } m && m.g(1) == w && small.TryGet(m.g(2), out long b); j++) {
+                string t = m[7] is not null ? "8" : m[5] is { } c ? c[1..] : "4"; long p = b + long.Parse(m[3] ?? m.g(4));
+                if (j == i) { if (p % 16 != 0) break; (z, first, of, type) = (p, p, m.g(2), t); } else if (m.g(2) != of || t != type || p != z) break;
+                z += long.Parse(t); if (z == first + 16) { j++; break; }
+            }
+            if (z < 0 || z != first + 16) continue;
+            for (int k = i; k < j; k++) { var q = o.body[k].IndexOf(" = "); string v = CONSTMEMBER.match(o.body[k])!.g(6); o.body[k] = $"*(u{type}*)&{o.body[k][..q]} = {(type == "8" ? $"(u8){v}i64" : $"(u{type}){v}")};"; }
+            i = j - 1;
+        }
+    }
 
     /// <summary>v is the only member of a class object (a guard, a handle, an iterator): the allocator takes aggregates like floats
     /// before every integer (NColPrioritizeCandidates 10184d70: type class outside 1..4 comes first)</summary>
@@ -740,7 +770,7 @@ public static partial class rcread {
     /// <summary>parameter v is a class object with one member (an iterator, a handle): its value is a part of an aggregate, no scalar of its own (NColPrioritizeCandidates 10184d70), and a store through
     /// a pointer that was loaded itself may reach it</summary>
     public static Alt wrappedarg(string v) => s => {
-        if (!s.formals().TryGet(v, out var T) || !(SCALAR.Contains(T) || T == "P") || any(s.body, x => x.Contains("&" + v))) return null;
+        if (!s.formals().TryGet(v, out var T) || !(SCALAR.Contains(T) || T == "P")) return null;          // its address may be taken: &a.o is the same place
         string h = s.head[-1L]; var px = re.compile($@"\b(\w+) {v}\b"); if (px.search(h) is not { } m) return null;
         var o = s.copy(); var rx = word(v);
         o.head = s.head.Cut(0, -1) + [$"struct W_{v} {{ {m.g(1)} o; }};", px.sub($"W_{v} {v}", h)];
@@ -823,6 +853,17 @@ public static partial class rcread {
         return o;
     };
 
+    static readonly Rx CALLSOF = re.compile(@"\b(FUN_\w+)\(");
+    /// <summary>the same at every one of these lines: a helper that is expanded at each of them (`f(get(p), ..)` time and again) makes a variable of its own each time (ActualsToFormals 10060930), and the source has written all of them alike</summary>
+    public static Alt nameall(Set<string> lines, string x) => s => {
+        var o = s.copy(); long n = 0;
+        for (long i = o.body.Count - 1; i >= 0; i--) {
+            string ln = o.body[i]; if (!lines.Has(ln)) continue; long c = ln.StartsWith(x + " = ") ? x.Length + 3 : 0; if (!ln.Cut(c).Contains(x)) continue;
+            string v = o.@new(); o.body[i] = ln.Cut(null, c) + ln.Cut(c).Replace(x, v); o.body.Insert(i, $"auto {v} = {x};"); n++;
+        }
+        return n > 1 ? o : null;
+    };
+
     public static readonly Lst<string> SCALAR = ["s1", "u1", "s2", "u2", "s4", "u4", "s8", "u8", "f4", "f8", "P"];
 
     static readonly Rx PLACE = re.compile(@"\*\(|\.\w|DAT_");
@@ -837,7 +878,7 @@ public static partial class rcread {
             if (m is null || m.g(1)[0] != 'v' || !pure(m.g(2)) || !PLACE.Has(m.g(2))) continue;
             var (v, e) = (m.g(1), m.g(2));
             var rx = free(v);
-            if (defs(B, v).Count != 1 || any(B, x => x.Contains("&" + v))) continue;
+            if (defs(B, v).Count != 1 || any(B, x => x.Takes(v))) continue;
             ctx ??= rcmem.of(s);
             var P = rcmem.refs(e, ctx);
             long j = i + 1;
@@ -884,7 +925,7 @@ public static partial class rcread {
     // rcread.py:879
     public static string? narrower(Src s, string v) {
         var (T, arr) = s.type(v);
-        if (T is null || !SIZE.Has(T) || arr || any(s.body, x => x.Contains("&" + v))) return null;
+        if (T is null || !SIZE.Has(T) || arr || any(s.body, x => x.Takes(v))) return null;
         var t = new Set<string>();
         foreach (string ln in s.body) {
             var m = DEF.match(ln);
@@ -1008,10 +1049,22 @@ public static partial class rcread {
     }
 
     static readonly Rx OBJECT = re.compile(@"\b([av]\d+)(\[[^\]]*\])?;$"), OWNED = re.compile(@"(?<![\w.&])(v\d+(?:\.mv\d+)?)\.(?:m\d+_\d+_\d+\.f|o\d+)\b"), OFFSET = re.compile(@"\(\(s8\)([av]\d+) \+ (\d+)i64\)");
+    static readonly Rx FLOATVAR = re.compile(@"^    f4 (v\d+);$", re.M), LANE = re.compile(@"^(\s*(?:v\d+(?:\.\w+)*|\*\(f4\*\).+?) = )(_mm_(?!cvtss_f32|cvtsd_f64)\w+)(\(.*\));$", re.M);
+    /// <summary>what C++ asks for and the bytes do not show: the first lane of a vector as a float by name; there is no assignment to a volatile vector</summary>
+    static string lanes(string t) {
+        var F = FLOATVAR.finditer(t).Select(m => m.g(1)).ToHashSet();
+        return LANE.sub(m => { string to = m.g(1).Strip(), v = to.Cut(0, -2); return (F.Contains(v) || v.StartsWith("*(f4*)")) && rcmem.close(m.g(3), 0) == m.g(3).Length - 1 ? $"{m.g(1)}_mm_cvtss_f32({m.g(2)}{m.g(3)});" : m.g(); }, t).Replace("volatile __m128", "__m128");
+    }
+    static readonly Rx SELF = re.compile(@"\(P\)(DAT_[0-9a-f]+) = \(P\)\1, ");
+    /// <summary>a place set to itself in a condition: the variable it was loaded into has become the place</summary>
+    static string selfset(string t) => SELF.sub("", t);
+
     /// <summary>[(kind, name, function)]</summary>
     // rcread.py:958
     public static Lst<(string, string, Alt)> alternatives(Src s, long far = 3) {
         var M = rcalt.alternatives(s);
+        if (env("RC_rolls") != "0") M += rcroll.alternatives(s);
+        if (env("RC_vec") != "0") M += rctriple.alternatives(s);
         var B = s.body;
         var defs = new Dict<string, long>();
         foreach (string ln in B) if (DEF.match(ln) is M m) defs[m.g(1)] = defs.Get(m.g(1), 0) + 1;
@@ -1037,11 +1090,12 @@ public static partial class rcread {
             M.Add(("ahead", $"ahead {t.Item1} in {x}", ahead(t)));
             M.Add(("ahead", $"ahead of the change of {t.Item1}, {x}", ahead(t, false)));
         }
+        foreach (string how in new[] { "m", "f" }) M.Add(("order", "arguments of an expanded function, " + (how == "m" ? "members" : "members and objects"), x => rcargs.values(x, how)));
         M.Extend(rcwhole.alternatives(s));
         if (CALLS != "0") M.Extend(rccall.alternatives(s));
         M.Extend(rcagg.alternatives(s));
         foreach (string v in defs)
-            if (v[0] == 'v' && s.type(v) is var (T, arr) && (T is null || SCALAR.Contains(T) && !arr) && !any(B, ln => ln.Contains("&" + v))) M.Add(("object", "object " + v, wrapped(v)));
+            if (v[0] == 'v' && s.type(v) is var (T, arr) && (T is null || SCALAR.Contains(T) && !arr) && T is not null | !any(B, ln => ln.Takes(v))) M.Add(("object", "object " + v, any(B, ln => ln.Takes(v)) ? rcalt.celled(v) : wrapped(v)));
         if (any(B, ln => ln.Contains("tgu()")) || s.formals().Values.Any(t => t.StartsWith("U_") || t.StartsWith("W_")))
             foreach (var (v, _) in s.formals().Items) {
                 M.Add(("object", "class parameter " + v, wrappedarg(v)));
@@ -1052,7 +1106,7 @@ public static partial class rcread {
         foreach (var (i, a, b, k) in parts_of(s)) if (k != "call") many.SetDefault(B[i].Cut(a, b), () => []).Add(i);
         foreach (var (x, at) in many.Items) if (at.Count > 1) M.Add(("share", "share " + x.Cut(0, 60), shared(x)));
         var obj = s.decl.Select(d => OBJECT.search(d)).Where(m => m is not null).Select(m => m!.g(1)).ToLst();
-        var fr = obj.Where(v => any(B, ln => ln.Contains("&" + v))).ToLst();
+        var fr = obj.Where(v => any(B, ln => ln.Takes(v))).ToLst();
         if (fr.Count > 0) {
             M.Add(("scope", "scopes " + " ".Join(fr), scope(fr)));
             if (fr.Count > 1) foreach (string v in fr) M.Add(("scope", "scope " + v, scope([v])));
@@ -1078,9 +1132,12 @@ public static partial class rcread {
             if (STORE.Is(ln)) M.Add(("reload", "reload " + ln.Cut(0, 50), reload(ln, n)));
             if (ln.StartsWith("if (") && ln.EndsWith(") {")) foreach (string how in new[] { "in", "out", "own" }) M.Add(("loop", $"loop {how} {ln.Cut(0, 40)}", pretest(ln, n, how)));
         }
-        if (any(B, ln => CST.Is(ln))) {
+        if (any(B, ln => CST.Is(ln) || MEMBER4.Is(ln))) {
             M.Add(("float", "floats", floats(false)));
             M.Add(("float", "floats and zeros", floats(true)));
+            var K = B.Where(ln => stored(ln) is not null).Distinct().ToList();                                  // one object after the other, one store after the other
+            foreach (var g in K.GroupBy(ln => stored(ln)!)) if (g.Count() > 1 && g.Count() < K.Count) M.Add(("float", $"floats in {g.Key.Cut(0, 50)}", floats(true, new(g))));
+            if (K.Count > 1) foreach (string ln in K.Take(40)) M.Add(("float", $"float {ln.Cut(0, 60)}", floats(true, new([ln]))));
         }
         var off = new Dict<string, Dict<long, long>>();
         foreach (string ln in B) foreach (var m in OFFSET.finditer(ln)) { var q = off.SetDefault(m.g(1), () => new()); long x = int64(m.g(2)); q[x] = q.Get(x, 0) + 1; }
@@ -1090,15 +1147,19 @@ public static partial class rcread {
                 foreach (long n in new long[] { 8 * 2, 1 << 20, 64, 24, 32 })
                     if (K.Cut(i).Where(k => k < c + n).Sum(k => U[k]) > 1 && c >= 8) M.Add(("base", $"address {v}+{c} {n}", based(v, c, n)));
         }
-        var seen2 = new Set<(long, string)>();
+        var seen2 = new Set<(long, string)>(); var often = new Dict<string, Lst<long>>();
         foreach (var (i, a, b, k) in parts_of(s, true)) {
             string ln = s.body[i];
             long n = places(s.body, ln).Index(i);
             string x = ln.Cut(a, b);
             if (seen2.Add((i, x))) {
-                if (k != "at") M.Add(("name", $"name {x.Cut(0, 40)} in {ln.Cut(0, 30)}", name(ln, n, x)));
+                if (k != "at") { M.Add(("name", $"name {x.Cut(0, 40)} in {ln.Cut(0, 30)}", name(ln, n, x))); often.SetDefault(x, () => []).Add(i); }
                 if (k is "bin" or "cast" or "cmp" or "at") M.Add(("keep", $"keep {x.Cut(0, 40)} in {ln.Cut(0, 30)}", keepart(ln, n, x)));
             }
+        }
+        foreach (var (x, L) in often.Items) {                                          // the same value in several lines: all of them, and those that hand it to the same function
+            if (L.Count < 2) continue; M.Add(("name", $"name {x.Cut(0, 60)} everywhere", nameall(new(L.Select(i => s.body[i])), x)));
+            foreach (var g in L.GroupBy(i => CALLSOF.search(s.body[i])?.g(1) ?? "")) if (g.Key != "" && g.Count() > 1 && g.Count() < L.Count) M.Add(("name", $"name {x.Cut(0, 60)} at every {g.Key}", nameall(new(g.Select(i => s.body[i])), x)));
         }
         var seen = new Dict<string, long>();
         foreach (var (a, b) in runs(s))
@@ -1142,6 +1203,9 @@ public static partial class rcread {
     }
 
     public static readonly Rx FRAME = re.compile(@"\[rsp(?: \+ (?:0x[0-9a-f]+|\d+))?\]|\[rbp - (?:0x[0-9a-f]+|\d+)\]");
+
+    /// <summary>an instruction without the names of its registers and its places in the frame</summary>
+    public static string shape(rccmp.GI x) => x.mn + " " + nameless(FRAME.sub("[F]", x.ops));
 
     /// <summary>rows that differ when registers, places in the frame and the order inside a differing run are left out: what the
     /// passes before the register allocator decided</summary>
@@ -1270,16 +1334,18 @@ public static partial class rcread {
     /// texts: end after this number of texts; the clock decides nothing then (runs that are compared with each other).</summary>
     // rcread.py:1215
     public static (long, Src, long) search(Src s, long va, long size, Lst<string> flags, long cap = 200, long rounds = 6, double secs = 12.0, Lst<(long, long, Lst<string>)>? log = null, long width = 3,
-        long? first = 3, bool deep = false, long texts = 0) {
+        long? first = 3, bool deep = false, long texts = 0, HashSet<string>? past = null) {
         cap *= WIDER; rounds *= WIDER; if (rcoracle.on) (cap, first) = (4000, null);
-        double t0 = time();
+        double t0 = time(), begun = t0;                        // the clock starts again with every step that brought the text closer: a large function needs many of them one after the other
         var cost = new Dict<string, Cost?>(); var text = new Dict<string, Src>();
         long tried = 0;
         // what a text compiles to, said by its differing rows; the ones that were starting points already
         var sig = new Dictionary<string, string>(); var from = new HashSet<string>();
         static string code(rccmp.Res r) => string.Join("\n", r.diff.Select(d => d.tag + (d.G.Count > 0 ? d.G[0].addr : 0) + ":" + string.Join(";", d.O.Select(x => x.mn + " " + x.ops))));
 
-        bool over(double share = 1.0) => texts != 0 ? tried > texts * share : time() - t0 > secs * share;
+        double asked = 0;                                      // the questions to the passes are not taken from the time for the texts, up to as much again
+        bool over(double share = 1.0) => texts != 0 ? tried > texts * share : time() - t0 - Math.Min(asked, secs) > secs * share || time() - begun > secs * STRETCH;
+        void again() { if (STRETCH > 1) (t0, asked) = (time(), 0); }
 
         Lst<Cost> judge(IEnumerable<Src> L) {
             var T = new Lst<string>(); var todo = new Lst<(Val, string, long, long)>();
@@ -1315,7 +1381,7 @@ public static partial class rcread {
         bool[] phases = first is long f0 && lt(sc0, FAIL) && sc0.skel > f0 ? [true, false] : [false];
         top = (sc0, s);
         foreach (bool early in phases) {
-            double lim = early ? 0.6 : 1;
+            double lim = early ? 0.6 : 1; if (!early && phases.Length > 1) again();
             Cost key(Cost c) => rcoracle.on ? (c.shape + (rcoracle.bridge && c.rows != 0 ? 1 << 15 : 0), c.rows, c.skel) : early ? (c.skel, c.rows, c.shape) : c.rows == 0 ? c : DECIDE ? (c.shape + max(SKELETON, 1) * c.skel, c.rows, c.skel) : SKELETON == 0 ? c : (c.rows + SKELETON * c.skel, c.shape, c.skel);
             Lst<(Cost c, Src s)> beam;
             if (!early && phases.Length > 1) {                // go on from the best of both orders
@@ -1339,12 +1405,17 @@ public static partial class rcread {
                     var r9 = LAST.Pop(stt, null!);
                     Lst<(string, string, Alt)> X = [];
                     if (r9 is not null && SCHED && !early) X = rcsched.alternatives(st, r9);
+                    double q0 = time(); if (r9 is not null && k == 0) foreach (var (nq, tq) in rcbatch.timed("objects", () => rcobjs.texts(stt, flags, r9))) X.Add(("object", "objects " + nq, _ => new Src(tq)));      // the allocator asked backwards
+                    if (r9 is not null && k == 0 && !early) foreach (var (nq, tq) in rcbatch.timed("scheduler", () => rcback.steps(stt, flags, va, r9))) X.Add(("order", nq, _ => new Src(tq)));      // the scheduler asked backwards
+                    asked += time() - q0;
                     foreach (var (kind, nam, f) in X + rcbatch.timed("alternatives", () => alternatives(st)) + (rcvars.ON ? rcvars.alternatives(st) : []) + (rcname.STEPS ? rcname.alternatives(st, alternatives(st) + rcvars.alternatives(st)) : []) + (!early && (top.c.rows <= MUT || rcoracle.on) ? rcmut.alternatives(st) : [])) {
                         if (early && kind == "order") continue;
                         var o = rcbatch.timed("apply", () => f(st));
                         if (o is not null && (!cost.Has(o.text()) || !early && phases.Length > 1))
                             C.Add((F is { } f2 ? min(reach(st, o, f2.Item1), 1 + reach(st, o, H)) : reach(st, o, H), kind, nam, f, o));
                     }
+                    // another start with the same machine code and the same steps: its way is known already
+                    if (past is not null && rd == 0 && k == 0 && early == phases[0] && !past.Add((r9 is null ? stt : code(r9)) + "|" + string.Join(";", C.Select(c => c.name).Order(StringComparer.Ordinal)))) return (top.c.rows, top.s, tried);
                     long m = k == 0 && !(rd > 0 && isnear()) ? cap : fdiv(cap, isnear() ? 4 : 3); var full = C; G0 = Math.Max(G0, C.Count);
                     Lst<(long d, string kind, string name, Alt f, Src o)>? first1 = null;
                     if (ALL && k == 0 && r9 is not null) {    // every change in a text with others, then those that helped, those without a stretch of their own, and half the usual number alone
@@ -1416,7 +1487,7 @@ public static partial class rcread {
                 if (SAY) print($"round {rd} {(early ? "structure" : "rows")}: {tried} texts, {time() - t0:0.0} s, {rcbatch.runs} runs ({string.Join(", ", rcbatch.spent.Select(q => $"{q.Key} {q.Value:0.0}"))}), best {L[0].r} before {old}, {G0} changes known, {string.Join("; ", L[0].nm.Skip((int)top.s.log.Count).Take(12)).Cut(0, 300)}");
                 if (lt(L[0].r, old)) {
                     top = (was(L[0].o), L[0].o);
-                    log?.Add((rd, top.c.rows, top.s.log.Copy()));
+                    log?.Add((rd, top.c.rows, top.s.log.Copy())); again();
                 }
                 stale = lt(key(top.c), old) ? 0 : stale + 1;
                 var zero = L.Cut(0, 40).Where(q => was(q.o).rows == 0).Select(q => q.o).ToLst();
@@ -1577,6 +1648,8 @@ public static partial class rcread {
     public static readonly long MUT = int64(env("RC_MUT", "8"));
     /// <summary>how many times the usual number of texts per round and of rounds</summary>
     public static readonly long WIDER = int64(env("RC_WIDER", "5"));
+    /// <summary>a search may take so many times its seconds as long as it goes on finding closer texts (1: the seconds are the whole time)</summary>
+    public static readonly double STRETCH = number(env("RC_STRETCH", "10"));
     /// <summary>"1": the search looks at the lines of that decision first (no gain measured)</summary>
     public static string FOCUS = env("RC_FOCUS", "0");
 
@@ -1624,14 +1697,16 @@ public static partial class rcread {
             if (o is not null) t = o.text();
         }
         if (O.Get("conv") != "0") t = rcalt.conversions(t);
+        if (t.Contains("_mm_") || t.Contains("volatile __m128")) t = lanes(t);
         if (O.Get("tagi") != "0" && t.Contains("tgu()")) t = iterated(t, L);
         if (t.Contains("FUN_eb0")) t = celled(t);
         if (t.Contains("FUN_ec00")) t = deadloop(t);
         if (on(kn)) t = rcalt.knowns(new Src(t)).text();
         if ((O.StrOr("ends") is { Length: > 0 } en0 ? en0 : env("RC_ends") ?? "1") is var en && en != "0" && t.Contains("goto L")) t = rcalt.unmerged(new Src(t), en).text();
         if (rcloop.WHY) rcloop.FOR.Value = L.addr;
+        if (O.Get("block") != "0" && (t.Contains("__stos") || t.Contains("FUN_"))) { rcloop.EXTENDED.Value = L.fillsign; t = rcloop.blocks(new Src(t)).text(); }       // loops given to one block operation
         if (O.Get("walk") != "0" && (t.Contains("while (") || t.Contains("do {"))) t = rcloop.walked(new Src(t)).text();
-        if (lp != "0" && O.Get("loopix") != "0" && t.Contains("do {")) t = rcloop.natural(new Src(t), w => w == "vec" ? L.fn.packed && L.opts.Get("unr") != "0" : O.Get("lp_" + w) != "0" && !(lp is "c" or "p" && w == "elem") && !(lp == "p" && w == "move")).text();     // "c": the constant stays in the stepped address
+        if (lp != "0" && O.Get("loopix") != "0" && t.Contains("do {")) t = rcloop.natural(new Src(t), w => w == "vec" ? L.fn.packed && L.opts.Get("unr") != "0" : (w == "size" ? O.Get("lp_size") == "1" : O.Get("lp_" + w) != "0") && !(lp is "c" or "p" && w == "elem") && !(lp == "p" && w == "move")).text();     // "c": the constant stays in the stepped address
         if (ix != "0" && O.Get("idx") != "0" && t.Contains("do {")) t = rcloop.indexed(new Src(t)).text();
         if (O.Get("elem") != "0" && t.Contains("while (")) t = rcloop.elements(new Src(t)).text();
         if (p.Get("mm") != "0" && t.Contains("*(__m128*)")) t = rcagg.vectors(t, mm, L.ins);
@@ -1646,7 +1721,21 @@ public static partial class rcread {
         }
         if (O.Get("pmask") != "0" && t.Contains(" & ") && t.Contains(" | ")) t = masked(t);
         if (!t.Contains("_FUN_ea00(")) foreach (var (_, n) in L.selfzeros) t = rcagg.zeros(t, n);       // members of a local object with a zero each (Lift.ranked, option bz)
-        if (!t.Contains("_FUN_ea00(")) foreach (string v in L.firstnames) if (VNAME.Is(v) && !t.Contains("&" + v) && wrapped(v)(new Src(t)) is { } w1) t = w1.text();       // registers given out of turn (Lift.ranked)
+        foreach (string f in L.quiets) if (rcalt.vowed(f)(new Src(t)) is { } wq && !t.Contains($"__declspec(noalias) " + f)) t = wq.text();
+        var objs1 = new Set<string>(); if (O.Get("itr") != "0" && t.Contains("volatile s8 v")) { var s1 = new Src(t); var s2 = rcalt.byref(s1, objs1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }
+        if (!t.Contains("_FUN_ea00(")) {          // the same for a local whose address was taken (Lift.ranked, option rkw); RC_CELL=all: every one of 8 bytes
+            var cl = L.cellnames.SelectMany(v => rcalt.cellsof(new Src(t), v)).Distinct().ToLst(); if (env("RC_CELL") == "all") foreach (System.Text.RegularExpressions.Match m in ADDRCELL.Matches(t)) if (!cl.Contains(m.Groups[1].Value)) cl.Add(m.Groups[1].Value);
+            foreach (string v in cl) if (rcalt.celled(v)(new Src(t)) is { } w2) t = w2.text();
+        }
+        if (!t.Contains("_FUN_ea00(")) foreach (string v in L.firstnames) if (!objs1.Has(v) && VNAME.Is(v) && !t.Takes(v) && wrapped(v)(new Src(t)) is { } w1) t = w1.text();       // registers given out of turn (Lift.ranked)
+        if (L.named.Count > 0) { var s2 = new Src(t); var s3 = rclow.numbered(s2, L.named); if (!ReferenceEquals(s2, s3)) t = s3.text(); }       // order of commutative operands (Lift.numbers)
+        if ((p.StrOr("roll", "") is { Length: > 0 } ro ? ro : env("RC_ROLL") ?? "0") != "0") t = rcroll.loops(new Src(t)).text();
+        if ((p.StrOr("tri", "") is { Length: > 0 } tr ? tr : env("RC_TRI") ?? "0") is var th && th != "0" && t.Contains("    f4 v")) t = rctriple.objects(new Src(t), th).text();
+        if ((p.StrOr("unsh", "") is { Length: > 0 } us ? us : env("RC_UNSH") ?? "0") is var uh && uh != "0" && rcalt.unshare(uh, 400)(new Src(t)) is { } us1) t = us1.text();       // values the optimizer shared (GoptOptimizeBlock 1005a0d0, HshEnterAssign): written out at every use
+        if ((p.StrOr("ops", "") is { Length: > 0 } os ? os : env("RC_OPS") ?? "0") is var oh && oh != "0" && rctriple.operators(new Src(t), oh) is { } os1) t = os1.text();       // x, y, z calculated alike: operators of one class
+        if (t.Contains(" = (P)DAT_")) t = selfset(t);
+        if ((p.StrOr("args", null) ?? env("RC_ARGS") ?? "0") is var ag && ag != "0" && rcargs.values(new Src(t), ag) is { } sa) t = sa.text();       // the values handed to an expanded function that sets members
+        if ((p.StrOr("onev", null) ?? env("RC_ONEV") ?? "0") != "0" && rcalt.once_copied(new Src(t)) is { } oc) t = oc.text();       // a copy whose source ends there
         return rcname.ON ? rcname.mark(t) : t;
     }
 
@@ -1723,6 +1812,9 @@ public static partial class rcread {
             }
             else if (make(with(cur, "ends", "0")) != best.t) (A["ends"], cur["ends"]) = (["", "0"], "");
             if (L0.opts.Get("rko") != "0" && make(with(cur, "rko", "0")) != best.t) (A["rko"], cur["rko"]) = (["", "0"], "");     // a register given out of turn (Lift.ranked, NColPrioritizeCandidates 10184d70): inferred from the order of the lives, the search may take it back
+            if (L0.vstats != 0 && make(with(cur, "vst", "i")) != best.t) (A["vst"], cur["vst"]) = (["", "i", "im"], "");     // vector results as statements of their own (Lift.fold, GoptSingleUseCopyProp 1010c770)
+            if (env("RC_unshaxis") != "0") { var u0 = make(with(cur, "unsh", "load")) != best.t; var u1 = make(with(cur, "unsh", "all")) != best.t; if (u0 || u1) (A["unsh"], cur["unsh"]) = (u0 && u1 ? ["", "load", "all"] : u0 ? ["", "load"] : ["", "all"], ""); }     // repeated expressions of the source against variables, all at once
+            if (env("RC_opsaxis") != "0" && rctriple.operators(s, "c") is not null) (A["ops"], cur["ops"]) = (["", .. rctriple.STYLES], "");
             if (AXIS != "0" && !ReferenceEquals(rcwhole.every(s), s)) {              // no byte shows it but the window it shortens: both are tried
                 A["whole"] = ["", "1"];
                 cur["whole"] = "";
@@ -1851,6 +1943,11 @@ public static partial class rcread {
                 if (S.Count > 1) S.Pop();
                 S.Add((other, null, new Lst<(long, long, Lst<string>)>()));
             }
+            bool ops(Low v) => v.q.Get("ops", "") != "";          // and one with operators of a class, one with loose members (rctriple.ops): the steps for members do not reach a text with operators
+            if (L[0].r != 0 && S.Count > 0 && S.All(x => ops(x.v) == ops(S[0].v)) && L.FirstOrDefault(v => ops(v) != ops(S[0].v)) is { f: not null, r: < 1 << 20 } way) {
+                if (S.Count > 1) S.Pop();
+                S.Add((way, null, new Lst<(long, long, Lst<string>)>()));
+            }
             // the text with every open point as the bytes prove it: another choice can have fewer differing rows and still drop something the original has (an argument the callee ignores), and then no step leads to the end
             bool proven(Low v) => v.q.Items.All(q => !dflt.Has(q.k) || q.v == dflt[q.k]);
             if (START != "0" && L[0].r != 0 && L.FirstOrDefault(v => proven(v)) is { f: not null, r: < 1 << 20 } own) { if (START == "only") { S.Clear(); F.Clear(); } if (!S.Any(x => x.v.t == own.t)) S.Add((own, null, new Lst<(long, long, Lst<string>)>())); }
@@ -1865,8 +1962,9 @@ public static partial class rcread {
                 }
                 S = sorted(P, p => p.b).Cut(0, 2).Select(p => (p.v, p.s, p.lg)).ToLst();
             }
+            var past = new HashSet<string>();
             foreach (var (v, s0, lg) in S) {
-                var (b, s, n) = search(s0 ?? new Src(v.t), int64(addr, 16), size, v.f!, log: lg, secs: secs, texts: texts);
+                var (b, s, n) = search(s0 ?? new Src(v.t), int64(addr, 16), size, v.f!, log: lg, secs: secs, texts: texts, past: past);
                 tried += n;
                 if (best is null || b < best) {
                     (best, src, log) = (b, s, lg);

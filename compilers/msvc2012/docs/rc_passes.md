@@ -4512,3 +4512,89 @@ argument (option `inpa`). `strcmp` against 0, expanded in place, is one loop ove
 **81.3 The writer** (`rc/rcname.cs`, switch `RC_name=1`, off). `marked`: the printer of a true list marks the nameless variables it could not make a helper function for (`register`, a word this compiler ignores). `expand`, at the moment a text is compiled: the statements from behind the setting to the last reading become a `__forceinline` function with the variable as parameter; what the statements write goes in by reference. Refused: jumps out of the stretch, a `return` inside, `case` marks. Measured on 94 known functions from 300 bytes on: exact from the true first list 60 instead of 56, none lost.
 
 **81.4 Not decidable from the bytes so far.** In lists the reader makes, most of these variables are gone. Marking every address that is set once and read twice loses 3 of 800 larger functions and gains none (`mark`); as a step of the search (`RC_nameless=1`) it repairs one more place of 310. Both off.
+
+## 82. Vector code (29 December)
+
+Measured first: of the 788 different functions of 400 to 2,000 bytes in the two big sets, 99 compute with packed vectors, and none of them was exact.
+
+**82.1 Comparisons of whole vectors** (option `vcmp`, `Lift.fcmp`, `rclow.condition`). A relation of two floats is always `comis`, `==` and `!=` are always `ucomis` (LoCmp 101860b0, which may also exchange the operands).
+The intrinsics `_mm_comi.._ss` and `_mm_ucomi.._ss` keep the instruction of their name and the order of their operands, and CgiXmmCmpPeep 101a93e0 lets the jump or the choice behind them read the flags directly, inverted for `!`.
+So `ucomis` with ja, jae, jb, jbe (or cmov, set) and `comis` with je, jne can only be the intrinsic. Compiled with all twelve intrinsics as value, condition and negated condition; the 60 probes of this routine that failed before are exact.
+`comis` with an order relation and `ucomis` with equality stay open: both sources give them (not separated yet).
+
+**82.2 A constant in the frame that is read as a float** (option `punc`, `Lift.puns`). `mov dword [x],imm` with `movss r,[x]`: GrgIdentifyCandidates 100de7e0 asks for every operand on its own whether it can live in a register, an integer written and a float
+read are two candidates and meet in memory. The source is a union or `(float*)&i`; a float constant gives `movss` twice instead. It is no spill: a constant is loaded from the pool again. Before this rule the constant was converted as a number, which gave a wrong value.
+
+**82.3 One float in all four places** (option `ld1`, `Lift.vectors`). `_mm_set_ps1(literal)` is folded to a constant of 16 bytes; `movss t,[literal]; shufps t,t,0` is `_mm_load_ps1(&x)` with a known x. The statement stands where the load does: SchSelectInstrs 100e5600
+takes the first of the list among equals, a load is free from the beginning, the shuffle waits for it.
+
+**82.4 Results as statements** (axis `vst` of the search, `Lift.fold`). GoptSingleUseCopyProp 1010c770 puts only plain copies into their reader; what an intrinsic makes is marked as never to be moved. So `t = f(a, b); g(t, c)` and `g(f(a, b), c)` stay two forms
+and give two orders. Values: nested, results as statements in the order of the bytes, loads too. On the big sets statements bring 11 functions nearer (up to 71 rows) and 13 further, one exact one is lost: a choice, no rule. What separates them is not known yet.
+
+**82.5 Without effect:** `((T*)p)[i]` for `*(T*)((s8)p + i*K)` (0 of 800 functions change; a wrong index on purpose changes 70 of 400), and a vector or float variable as an object with one member (0 new, 4 nearer, 9 further).
+
+## 83. Loops rolled out, objects of floats, block operations (29 December, afternoon)
+
+"Read" = the routine was read in the decompiled compiler; "choice" = the bytes do not decide it, the search tries it; "not verified" = the effect was seen on probes or functions, the routine that decides it was not found.
+
+**83.1 Complete unrolling undone** (`rc/rcroll.cs`; read). LurDetermineDoUnrollAmount 10086ac0 asks LurCompletelyUnroll 101a0370 first: a loop with a known count of at most 10, at most 44 operations and 4 blocks is written out. Runs of statements that are alike but
+for one step in addresses and numbers are written as a loop again, the longest run first, inner lists first. A fill or copy of single elements below 8 bytes is left alone (such a loop becomes a block operation). Whether the source had the loop or the list is a choice.
+
+**83.2 Three or four floats as one object** (`rc/rctriple*.cs`, option `ops` and search kind `vec`; choice). Members that are set in place give the same code as loose floats (0 of 800 texts change), so the object itself decides nothing for scalar floats. What it changes:
+the order of the calculations (arguments of a constructor are evaluated from the last to the first), copies made as a whole, the place in the frame, and values the optimizer cannot put into their reader because the next member is set first (GoptSingleUseCopyProp
+1010c770, read). The operators of one small class are written in the usual ways (constructor, copy, member by member, dot product by value); which one it was leaves no other trace.
+
+**83.3 Loops given to one block operation** (`rc/rcloop.fill.cs`, option `block`; read). LoptBlockMoveInit 10158ea0, LoptCalcBlockLength 10157cc0, LoptGenerateBlockMoveInit 10157e20: `if (a < n) fill(p + a*S, x, (n - a)*S)` was a loop over the elements. Several with one
+count came from one loop, in turned order. LoptCheckBlockMoveInitInterf 10158520: two different objects give `memcpy`; `memmove` needs two parts of one object.
+
+**83.4 A fill cut into single stores** (`rc/rclow.fill.cs`, options `fill`, `fillz`; read). CgiMemset 10153e30, CgiGcpuMemsetUnrollWorthIt 101ae970 (at most 128 bytes and fewer than ten elements with /O2, fewer than four with /O1), CgiSetupXVal 1014d300, CgiUnrollBlockIntrin 10151a10.
+Sign that it was one fill: the byte stands in the whole register though it is stored in parts, a variable byte was spread, or a whole piece is set again before anything read it (GoptDeadStores 1009cb80 would have removed a store of its own).
+
+**83.5 Sums with a constant** (`rc/rclow.sums.cs`, options `step2`, `inl1`; read). BuildAddr 10062950 makes `sub` when the result goes into the same variable or the operand has a link to its definition, else `lea`, printed as `add r,-C` (LoFinalLower 100b00b0).
+
+**83.6 Order of operands from the numbers of the variables** (`rc/rclow.numbers.cs`, options `numb`, `ntst`; read, section 8). FactCanonSort 100ac2c0 and OptLeftWeightTree 100abf60 sort by falling keys; `(void)v;` in front of the body gives a variable its number and makes no code.
+
+**83.7 What a call leaves alone** (`rc/rclow.quiet.cs`, options `quiet`, `cins`; read). A member of an object whose address went out, loaded three times or more into one register that lives over a call: the call cannot write it. ItfBuildCallInterf 100d0d40 and
+ItfBuildNoAliasCallInterf 101a06d0 allow that for a `noalias` callee without a pointer to the object. `cins`: a constant inside the calculation of the next statement stands behind it (SchSelectInstrs 100e5600, ties SchAddToReadyList 100e5ea0).
+
+**83.8 Iterator objects** (`rc/rcalt.byref.cs`, option `itr`; read). A place in the frame that is only stored while the value stays in its register, with a locked instruction later: an object of one member whose address was taken. ComputeAddressTaken 1010be60,
+ComputeReachesAndAliases 101ca080: the volatile access may read every variable whose address was taken, so the last stores stay (GdfRemoveDeadStores 1009ea20, RewriteAsGlobregs 100e1f70).
+
+**83.9 Container pointers** (`rc/rclow.g.cs`, options `own1`, `own2`). `own2` (read): Schedule 100bf7e0 would have taken a load in front of a store through the same variable, so the load had a pointer of its own. `own1` (one pointer per container instead of one for all
+repeated places): a rule of thumb, no routine decides it.
+
+**83.10 Values handed to an expanded function** (`rc/rcargs.cs`, option and search step `args`; choice). Reads of a group of members that all stand in front of the first store were arguments, evaluated from the last to the first (LoProcessArgs 10147180 for real calls; the
+expanded call keeps that order).
+
+**83.11 Float neighbours** (`rc/rclow.kin.cs`, option `fkin`; read). A zero stored between two floats, or a float copied from memory to memory, is an integer instruction: LoTurnFloatIntoInt 1014dfb0 through a pointer, GrgAvoidFpConstantLoads 1016ad10 for objects of the frame.
+The neighbours say the type. `fbits` (`rclow.b.cs`) does the same for stored constants.
+
+**83.12 A truth value whose compare reads memory** (`rc/rclow.flagged.cs`, option `flg1`; read). LoFinalLower 100b00b0 makes compare and `setcc` of one statement; Schedule may put a store between them.
+
+**83.13 Constants as one 16-byte value** (search steps `join`, `apart`; read, 68.5). RdrConstantVectorInitToIntrin 1004f200 joins neighbouring signed constants that fill 16 bytes of an object of 64 bytes or more; unsigned ones stay apart. Both ways are tried.
+
+**83.14 One place in the frame, several widths** (`rc/rclow.lives.cs` `apart`, option `livw`). StackPack::colorElemental 10052ec0 (read) gives one place to variables whose lives never meet; the lives come from ComputeLocalLiveness 100d4540 and ComputeReachesAndAliases 101ca080 (read).
+So an 8-byte place that is stored and read with 4 bytes in one life and with 8 in another held two variables: a life without its address taken is printed as a plain variable (the allocator had spilled it), one whose address goes out as an object in a scope of its own.
+Lives of one width stay one variable, the bytes do not tell them apart. Also in the home places of parameters that do not exist. On 400 functions of 900 to 2,000 bytes: 0 exact more, 8 nearer (one from 70 rows to 6), 3 further; on smaller functions one exact first text was lost (temporaries that were
+one object), the search tries both (`apart`).
+
+**83.15 Members handed to an expanded constructor** (`rc/rcargs.cs`, option `args`, off for the first text). As values in the order of the arguments (LoProcessArgs 10147180, ActualsToFormals 10060930). Plain assignments give the same stores in another order of loads, and the bytes do not show which one it was: as a default it repaired
+some functions and broke others, so it is a step of the search.
+
+## 84. The allocator and the scheduler asked backwards inside the reader (29 December, evening)
+
+**84.1 The allocator** (`model/ColorWhy.cs`, `rc/rcobjs.cs`, tools `objwhy`, `colorder`). Given: our text, its machine code and the machine code wanted, matched as far as they match. The compiler's own list for our text goes through the proven allocator model. NColPrioritizeCandidates
+10184d70 (read): every value whose type class is outside 1 to 4 (floats, vectors, and also structs, unions and arrays of 1, 2, 4 or 8 bytes that are used as a whole) goes into a list of its own that is served in front of all whole numbers. So a variable that has to
+be served earlier was an object with one member. (The question puts new objects in front of all others; the routine sorts them among themselves by the rules for whole numbers. That only changes which one is suggested first.) The question tries that for every variable and keeps what brings more registers right; the names of the values come from the compiler's own record (`cname`), lives of several joined variables have none.
+Two variables that have to share a register were one (`joins`). On first texts of 900 to 2,000 bytes: 171 nearer, 3 further.
+
+**84.2 The scheduler** (`model/ScheduleWhy.cs`, `rc/rcback.cs`, tool `backask`). New answers: `later` (the instruction that was taken first stands behind the other one: a second variable, set there) and `shared` (two accesses of one pointer that need no order). On 382 first texts
+3 more exact, 36 to 39 nearer; 64 answers cannot be written as C++ yet.
+
+**84.3 A reload that is jumped over.** Enterloads 100cd7a0 and GrgAirlockEnterloads 100cdf60 (read) put the load of a register candidate that also lives in memory on the one edge where its value is not in the register. A local variable gives that only when its address is taken; a
+parameter of a class type stays in memory without that. Of 35 such places in 400 big functions 16 are plain spills of the allocator, 19 have the address taken: no gap of its own.
+
+**84.4 The clock of the search** (`rcread.search`, `RC_STRETCH`, 10). A text that gets better gives the search its time again: a large function needs many steps one after the other. The number of restarts is not limited, the total is: ten times the limit for each starting text
+(120 s at 12 s), and the time of the questions to the passes comes on top. So results with "12 s per start" from before 29 December are not comparable with newer ones. A start whose machine code and steps are those of an earlier start is dropped.
+
+**84.5 Which pass made it** (`rc births`). For the instructions our text has too much: the first of the compiler's lists that holds each of them (front end, optimizer, lowering, late optimizer, registers and later).

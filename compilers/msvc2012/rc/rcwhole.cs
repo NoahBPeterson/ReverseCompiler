@@ -216,7 +216,7 @@ public static partial class rcwhole {
             if (mem.Count > 0 && how != "late") return null;
             foreach (var (i, p) in mem.Items) {
                 var e = ASSIGN.match(B[i])!;
-                string m = p.w switch { 1 => "s1", 2 => "s2", 4 => "s4", 8 => "s8", _ => throw new KeyError(str(p.w)) };
+                string m = p.w switch { 1 => "s1", 2 => "s2", 4 => "s4", 8 => "s8", 16 => "__m128", _ => throw new KeyError(str(p.w)) };
                 @new[i] = $"*({m}*){TAIL0.sub($"+ {p.o}i64)", x)} = {e.g(2)};";
             }
             string z = $"*({T}*){y} = *({T}*){x};";
@@ -255,7 +255,7 @@ public static partial class rcwhole {
                     if (m is null) continue;
                     string a = m.g(1); long o = int64(m.g(2));
                     var L = sets.TryGet(a, out var S) ? S.Where(q => q.Item1 < o + p.w && o < q.Item1 + q.Item2).ToList() : [];
-                    if (L.Count > 0 ? all(L, q => q.Item2 >= p.w && q.Item1 <= o) : any(s.body, ln => ln.Contains("&" + a))) continue;
+                    if (L.Count > 0 ? all(L, q => q.Item2 >= p.w && q.Item1 <= o) : any(s.body, ln => ln.Takes(a))) continue;
                     var r = one(key(c), "late")(s);
                     if (r is not null && r.body != s.body) {
                         done = r;

@@ -75,6 +75,7 @@ public static class first {
             try { X = rcbatch.run(new(B.Select(b => ((Val)b.a, b.t, b.va, b.size))), fl); } catch (Exception e) { X = new(); warn($"first: a batch of {B.Count} functions has no result: {errname(e)}: {e.Message.Cut(0, 200)} {(e.StackTrace ?? "").Split('\n')[0].Trim()}"); }
             foreach (var (a, t, va, size) in B) {
                 if (!X.TryGet(a, out var r) || r is null) { o.Add(row(a, size, null, "no result", [])); continue; }
+                r = rcobjs.best(t, va, size, fl, r).r;                                    // the allocator asked once (RC_OBJS=0: not)
                 var d = new Lst<object?>(r.diff.Cut(0, 400).Select(x => (object?)new Lst<object?> { x.tag, new Lst<string>(x.G.Select(i => str(i))).Cut(0, 12), new Lst<string>(x.O.Select(i => str(i))).Cut(0, 12) }));
                 SK[a] = whole(r);
                 o.Add(row(a, size, rcread.dist(r), (r.err ?? "").Cut(0, 160), d));

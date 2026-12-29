@@ -3,7 +3,7 @@ namespace scripts;
 /// <summary>needed OUT PROJECT:ADDR|PROJECT@FILE|PROJECT@FILE.jsonl ..: which decisions of a function's source the bytes depend on and the reader gets wrong.  The compiler's own first list of the true source is printed as a text (B); the reader's text (A: the first one, or that of a
 /// result file) is laid over it line by line, its variables named after those of B.  Then every differing piece of B is replaced by the reader's, one by one and variable by variable, as long as the compiler makes the same code.  What is left is needed.
 /// Works for functions the reader does not solve, so it also shows decisions no step of the reader knows.  A test set: it ranks what to read next, it is never where a rule comes from.
-/// runs/low/OUT.json: [[project:address, size, {all, need: [[lines of B, lines of A, line above, instructions that differ with this one replaced]]}]]</summary>
+/// runs/low/OUT.json: [[project:address, size, {all, need: [[lines of B, lines of A, line above, instructions that differ with this one replaced, with RC_NDMARKS=1 the decisions that then go another way: [[decision, times, times without it]]]]}]]</summary>
 public static class needed {
     static readonly System.Text.RegularExpressions.Regex V = new(@"\bv(\d+)\b"), CAST = new(@"\((?:[suf][1248]|P|B\d+(?:a\d+)?)\)|\*\((?:[suf][1248]|B\d+(?:a\d+)?)\*\)|(?<=\d)(?:u?i64|u)\b"), NEST = new(@"^\{ (.*;)$"), DECL = new(@"^(.*?)\s*\b(v\d+)((?:\[[^\]]*\])?);?$"), OWN = new(@"\b([UL]_v)(\d+)\b");
     sealed class Text { public rcread.Src s = null!; public Dictionary<string, string> type = new(); public List<string> body = []; }
@@ -146,7 +146,13 @@ public static class needed {
                 if (!any) break;
             }
             var need = new Lst<Val>(); Val lines(IEnumerable<string> L) => Val.Of(new Lst<Val>(L.Take(14).Select(l => (Val)l.Cut(0, 300))));
-            foreach (int k in S.Where(k => !took.Contains(k)).Order()) need.Add(Val.Of(new Lst<Val> { lines(P[k].b), lines(P[k].a), P[k].above, (long)eff.GetValueOrDefault(k, -1) }));
+            // RC_NDMARKS=1: which decisions of the compiler go another way without this piece (the proven model from the optimizer on, as in `decisions`; the marks have no order in time)
+            var ground = Environment.GetEnvironmentVariable("RC_NDMARKS") == "1" ? decisions.marks(made(took, tt, ts), fl, "rt_fn", out _) : null; if (ground is not null) o["marks"] = (long)ground.Count;
+            Val turned(int k) {
+                if (ground is null || eff.GetValueOrDefault(k, -1) <= 0) return Val.None; var M = decisions.marks(made([.. took, k], tt, ts), fl, "rt_fn", out string e); if (M is null || e != "") return Val.None;
+                return Val.Of(new Lst<Val>(ground.Keys.Union(M.Keys).Where(x => ground.GetValueOrDefault(x) != M.GetValueOrDefault(x)).Order(StringComparer.Ordinal).Select(x => Val.Of(new Lst<Val> { x, ground.GetValueOrDefault(x), M.GetValueOrDefault(x) }))));
+            }
+            foreach (int k in S.Where(k => !took.Contains(k)).Order()) need.Add(Val.Of(new Lst<Val> { lines(P[k].b), lines(P[k].a), P[k].above, (long)eff.GetValueOrDefault(k, -1), turned(k) }));
             foreach (string v in T.Where(v => !tt.Contains(v))) need.Add(Val.Of(new Lst<Val> { lines([B.type[v]]), lines([type[v]]), "declaration", -2L })); if (sigA != sigB && !ts) need.Add(Val.Of(new Lst<Val> { lines([sigB]), lines([sigA]), "signature", -2L }));
             o["need"] = Val.Of(need); o["B"] = made(took, tt, ts);
         } catch (Exception e) { o["err"] = errname(e) + " " + e.Message.Cut(0, 160); }
