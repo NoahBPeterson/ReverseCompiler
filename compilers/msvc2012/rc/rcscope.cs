@@ -167,7 +167,7 @@ public static partial class rcscope {
                     @out.Add(n);
                 }
                 else if (n is Region r) {
-                    var q = new Region(r.k, r.at);
+                    var q = new Region(r.k, r.at) { anew = r.anew };
                     (q.L, E) = go(r.L, E);
                     @out.Add(q);
                 }
@@ -273,7 +273,7 @@ public static partial class rcobj {
             if (!(p == w || p == m.g(2)) || !Py.on(t.b) || !t.b[-1].line || !t.b[-1].h.StartsWith(w + " = ")) return false;
             string last = t.b[-1].h.Cut(w.Length + 3);
             if (CALL.match(last) is null || rcscope.word("return", flat(t.b))) return false;
-            var q = new Region(r.k, r.at);
+            var q = new Region(r.k, r.at) { anew = r.anew };
             var z = (t.b.Cut(null, -1) + new Lst<Nd> { last }).Select(x => x.line ? new Nd(re.sub($@"\b{w}\b", m.g(2), x.h)) : x).ToLst();
             q.L = r.L.Select(n => !ReferenceEquals(n, t) ? n : new Nd(re.sub($@"\b{w}\b", m.g(2), t.h), z, null, "}")).ToLst();
             L.SetCut(i - 1, null, [q]);
@@ -292,7 +292,7 @@ public static partial class rcobj {
             long j = next(range(i - 1, -1, -1).Where(j => rcscope.word(w, flat([L[j]]))), -1);
             if (j < 0 || !L[j].line || re.match($@"^{w} = (?:\((?:s8|P)\))?0i64;$", L[j].h) is null ||
                 !rcscope.word(w, flat(L.Cut(i + 1)) + "\n" + later) || rcscope.word(w, flat(r.L.Where(n => !ReferenceEquals(n, t)).ToLst() + t!.b!.Cut(null, -1)) + t.h)) return false;
-            var q = new Region(r.k, r.at);
+            var q = new Region(r.k, r.at) { anew = r.anew };
             q.L = r.L.Select(n => !ReferenceEquals(n, t) ? n : new Nd(t.h, t.b!, [L[j]], "}")).ToLst();
             L[i] = q;
             L.Del(j);
@@ -342,7 +342,75 @@ public static partial class rcobj {
                     decl = decl + new Lst<string> { re.sub($@"\b{v}\b", w, d) };
                 }
             }
+            if (rcdtor.on("cell")) foreach (long k in K) {
+                if (_named.Has(new Id(S[k])) || regs(L).Count(r => r.k == k) != 1) continue;
+                string v, w = $"v{700 + _named.Count}", u = $"v{800 + _named.Count}";
+                try { v = this.var(S[k]); } catch (Fail) { continue; }
+                if (!type.Has(v) || !frame.Has(v) || extent(L, k, v, w, u) is not { } M || !rcscope.word(v, flat(M)) && !rcscope.word(u, flat(M))) continue;
+                L = M; _named[new Id(S[k])] = w;
+                string d = decl.FirstOrDefault(y => re.search($@"\b{v}(?:\[\d+\])?;$", y) is not null) ?? $"{type[v]} {v};";
+                foreach (string x in new[] { w, u }) if (rcscope.word(x, flat(M))) { type[x] = type[v]; frame[x] = frame[v]; decl = decl + new Lst<string> { re.sub($@"\b{v}\b", x, d) }; }
+                L = plainer(plainer(L, v), u); _shared.Add(v); _shared.Add(u);
+            }
             return L;
+        }
+        /// <summary>variables that share their place with an object</summary>
+        readonly Lst<string> _shared = [];
+        /// <summary>the declaration of v in the smallest block that holds its uses: a variable whose address is taken lives from its first definition to the end of its scope
+        /// (StackPack::ComputeLiveOnDef 100d3980), so only variables of blocks that lie apart get one place</summary>
+        (Lst<string>, Lst<string>) inblock(Lst<string> D, Lst<string> B, string v) {
+            var U = range(B.Count).Where(i => rcscope.word(v, B[(int)i])).ToLst(); string? d = D.FirstOrDefault(y => re.search($@"\b{v};$", y) is not null);
+            if (d is null || U.Count == 0) return (D, B);
+            if (re.search($@"\b{v}\b", B[U[0]]) is not { } f || !B[U[0]].Cut(0, f.start()).EndsWith("&") && re.match($@"^{v}(?:\.\w+)* = ", B[U[0]]) is null) return (D, B);     // read before it is written
+            Lst<(long a, long b)> blocks = []; Lst<long> up = [];
+            for (long i = 0; i < B.Count; i++) {
+                if (B[i].StartsWith("}")) blocks.Add((up.Pop(), i));
+                if (B[i].EndsWith("{")) up.Add(i);
+            }
+            var (lo, hi) = blocks.Where(q => q.a < U[0] && q.b > U[-1]).OrderBy(q => q.b - q.a).Append((-1L, (long)B.Count)).First();
+            long a = -1, b = -1;
+            for (long i = lo + 1; i < hi; ) {                                 // the statements of this block, one after the other
+                long e = i;
+                while (B[e].EndsWith("{")) e = blocks.First(q => q.a == e).b;
+                if (a < 0 && U.Any(u => i <= u && u <= e)) a = i;
+                if (U[-1] <= e) { b = e; break; }
+                i = e + 1;
+            }
+            if (a < 0 || b < 0 || a == lo + 1 && b == hi - 1 && lo < 0) return (D, B);
+            string rest = "\n".Join(B.Cut(0, a) + B.Cut(b + 1));
+            if (B.Cut(a, b + 1).Any(x => re.match(@"^[A-Z]\w* (\w+)[;(]", x) is { } m && rcscope.word(m.g(1), rest) || re.match(@"^\w+:", x) is not null)) return (D, B);
+            return (D.Where(y => y != d).ToLst(), B.Cut(0, a) + new Lst<string> { "{", d } + B.Cut(a, b + 1) + new Lst<string> { "}" } + B.Cut(b + 1));
+        }
+        /// <summary>a variable declared as a struct for the object that shares its place, of which only the first member is used: that member alone</summary>
+        Lst<Nd> plainer(Lst<Nd> L, string x) {
+            string tx = flat(L);
+            if (!type.TryGet(x, out string t) || !t.StartsWith("U_") || re.search($@"(?<!\(s8\)&)\b{x}\b(?!\.o0\b)", tx) is not null || !tx.Contains(x + ".o0")) return L;
+            if (re.search($@"(?m)^struct {t} \{{ (\w+) o0;", "\n".Join(head)) is not { } m || re.match(@"[suf]([1248])$", m.g(1)) is not { } z) return L;
+            type[x] = m.g(1); if (frame.Has(x)) frame[x] = (frame[x].Item1, int64(z.g(1)));
+            decl = decl.Select(d => d == $"{t} {x};" ? $"{m.g(1)} {x};" : d).ToLst();
+            return each(L, h => re.sub($@"\b{x}\.o0\b", x, h));
+        }
+        /// <summary>the same for an object and other variables in one place (StackPack::colorElemental 10052ec0 asks for the lifetimes and the size only, not for the kind): the list with w for v from
+        /// the statement that builds the object of region k to the call of its destructor behind the region, or to the end of the list where the destructor is expanded; behind it u stands for v (the object has overwritten what was there); null: nothing builds v
+        /// there (option RCOBJ_cell)</summary>
+        Lst<Nd>? extent(Lst<Nd> L, long k, string v, string w, string u) {
+            for (int i = 0; i < L.Count; i++) {
+                var n = L[i];
+                if (n is Region q && q.k == k) {
+                    int b = i, e = L.Count;
+                    if (b > 0 && L[b - 1].line && re.search($@"\w\((?:.*, )?(?:\(s8\))?&{v}[,)]", L[b - 1].h) is not null) b--;
+                    else while (b > 0 && L[b - 1].line && re.match($@"^(?:{v}(?:\.\w+)* = |\*\(\w+\*\)\(?\(s8\)&{v}\b)", L[b - 1].h) is not null) b--;
+                    if (b == i) return null;
+                    for (int j = b - 1; j >= 0 && L[j].line; j--)              // a store in front of it that nothing reads is the object's as well: to another variable it would be dead
+                        if (rcscope.word(v, L[j].h)) { if (re.match($@"^{v}(?:\.\w+)* = ", L[j].h) is null || re.search($@"\b{v}\b", L[j].h.Cut(L[j].h.Index(" = "))) is not null) break; b = j; }
+                    if (S[k].call is { } D && i + 1 < L.Count && L[i + 1].line && re.match($@"^(?:return )?\(*(?:\w+\(\*\)\([^()]*\)\))?(?:\w+_)?FUN_{D.Cut(2)}\)?\(\(s8\)&{v}\);$", L[i + 1].h) is not null) e = i + 2;
+                    return L.Cut(null, b) + each(L.Cut(b, e), t => re.sub($@"\b{v}\b", w, t)) + each(L.Cut(e), t => re.sub($@"\b{v}\b", u, t));
+                }
+                if (n is Region r && extent(r.L, k, v, w, u) is { } a) return L.Cut(null, i) + new Lst<Nd> { new Region(r.k, r.at) { anew = r.anew, L = a } } + L.Cut(i + 1);
+                if (n.block && extent(n.b!, k, v, w, u) is { } c) return L.Cut(null, i) + new Lst<Nd> { new Nd(n.h, c, n.e, n.z!) } + L.Cut(i + 1);
+                if (n.block && n.e is not null && extent(n.e, k, v, w, u) is { } d) return L.Cut(null, i) + new Lst<Nd> { new Nd(n.h, n.b!, d, n.z!) } + L.Cut(i + 1);
+            }
+            return null;
         }
         /// <summary>the list with w for v from the statements that build the object of region k to the end of the list it stands in; null: nothing in front of it builds v</summary>
         Lst<Nd>? part(Lst<Nd> L, long k, string v, string w) {
@@ -355,7 +423,7 @@ public static partial class rcobj {
                     if (b == i) return null;
                     return L.Cut(null, b) + each(L.Cut(b), t => re.sub($@"\b{v}\b", w, t));
                 }
-                if (n is Region r && part(r.L, k, v, w) is { } a) return L.Cut(null, i) + new Lst<Nd> { new Region(r.k, r.at) { L = a } } + L.Cut(i + 1);
+                if (n is Region r && part(r.L, k, v, w) is { } a) return L.Cut(null, i) + new Lst<Nd> { new Region(r.k, r.at) { anew = r.anew, L = a } } + L.Cut(i + 1);
                 if (n.block && part(n.b!, k, v, w) is { } c) return L.Cut(null, i) + new Lst<Nd> { new Nd(n.h, c, n.e, n.z!) } + L.Cut(i + 1);
                 if (n.block && n.e is not null && part(n.e, k, v, w) is { } d) return L.Cut(null, i) + new Lst<Nd> { new Nd(n.h, n.b!, d, n.z!) } + L.Cut(i + 1);
             }
@@ -417,7 +485,7 @@ public static partial class rcobj {
         // rcscope.py:319
         public rcdtor.Found? copy(Val B, State s, Lst<Nd> L, string v, Dict<long, string> last, string later) {
             if (B != "call") return B.As<rcdtor.Body>()!.match(L, v, head + structs, last, later);
-            var m = Py.on(L) && L[0].line ? re.match($@"^(return )?(?:v\d+ = )?{rcscope.CAST}*(?:\w+_)?FUN_{s.call!.Cut(2)}\(\(s8\)&{v}\);$", L[0].h) : null;
+            var m = Py.on(L) && L[0].line ? re.match($@"^(return )?(?:v\d+ = )?{rcscope.CAST}*(?:(?:\w+_)?FUN_{s.call!.Cut(2)}|\(\(\w+\(\*\)\([^()]*\)\)(?:\w+_)?FUN_{s.call!.Cut(2)}\))\(\(s8\)&{v}\);$", L[0].h) : null;
             return m is not null ? new rcdtor.Found(L.Cut(1), [], Py.on(m[1])) : null;
         }
 
@@ -530,7 +598,7 @@ public static partial class rcobj {
             Nd f(Nd n) {
                 if (n.line) return g(n.h);
                 if (n.block) return new Nd(g(n.h), n.b!.Select(f).ToLst(), n.e is null ? null : n.e.Select(f).ToLst(), g(n.z!));
-                if (n is Region r) return new Region(r.k, r.at) { L = r.L.Select(f).ToLst() };
+                if (n is Region r) return new Region(r.k, r.at) { anew = r.anew, L = r.L.Select(f).ToLst() };
                 return n;
             }
             return L.Select(f).ToLst();
@@ -766,7 +834,7 @@ public static partial class rcobj {
                     return @out + sc_put(v, f) + ways(f.rest, k, B, v, now, later, s);
                 }
                 if (n.block) n = new Nd(n.h, ways(n.b!, k, B, v, now, later, s), n.e is null ? null : ways(n.e, k, B, v, now, later, s), n.z!);
-                else if (n is Region r) n = new Region(r.k, r.at) { L = ways(r.L, k, B, v, now, later, s) };
+                else if (n is Region r) n = new Region(r.k, r.at) { anew = r.anew, L = ways(r.L, k, B, v, now, later, s) };
                 @out.Add(n);
             }
             return @out;
@@ -789,23 +857,44 @@ public static partial class rcobj {
             throw why!;
         }
 
+        /// <summary>`T s = f(U(..), ..);`: the object s is complete while the temporaries of its declaration are alive.  NumOPDTORACTION 100983e0 destroys a temporary that is not the top of the state
+        /// stack like this: the object on top and the temporary are popped, a copy of the top's record is pushed (new_copy_ehinfo, ehstate_push 10098370): the same object with a new number whose
+        /// chain has no temporary.  So the region behind that of the temporary r, with the same state behind it, is the object made inside r, and it begins with the temporary's destructor</summary>
+        public Region? survivor(Region r, Lst<Nd> after) {
+            if (!rcdtor.on("outlive") || after.Count == 0 || after[0] is not Region q) return null;
+            var (s, t) = (S[r.k], S[q.k]);
+            if (t.kind != "obj" || t.to != s.to || t.cell == s.cell) return null;
+            if (regs(r.L).Any(x => S[x.k].kind == "obj" && S[x.k].cell == t.cell)) return q;
+            string? v = _named.TryGet(new Id(t), out string own) ? own : frame.Items.Where(x => x.v.Item1 == t.cell).Select(x => x.k).FirstOrDefault();
+            return v is not null && rcscope.word(v, flat(r.L)) ? q : null;
+        }
+        static bool nothing(Lst<Nd> L) => L.All(n => n is Region r && nothing(r.L));
+
         // rcscope.py:670
         public (string, long, string, Val, Lst<Nd>, Lst<Nd>) scoped(Lst<Nd> L, long i, string later, State s, Val B) {
             var r = (Region)L[i];
             string v = this.var(s);
+            var next = survivor(r, L.Cut(i + 1));
+            if (next is not null && r.L.Count > 0 && r.L[-1] is Region z && S[z.k].cell == S[next.k].cell && nothing(z.L)) r = new Region(r.k, r.at) { anew = r.anew, L = r.L.Cut(null, -1) };
             var (b, how, data) = built(L, i, v);
             var front = how == "early" ? L.Cut(b, i) : how == "body" ? ((Tup)data)[1].As<Lst<Nd>>()! : [];
             var after = L.Cut(i + 1);
             var body = front + ways(r.L, r.k, B, v, last(v, L.Cut(b, i)), flat(after) + "\n" + later, s);
             if (falls(body)) {
                 var q = halves.Has(r.k) ? halves[r.k].Item2 : [];
-                var f = copy(B, s, after, v, last(v, L.Cut(b, i) + q + r.L), later);
+                var f = copy(B, s, next is not null ? next.L : after, v, last(v, L.Cut(b, i) + q + r.L), later);
                 if (f is not null) {
                     @void |= f.@void;
-                    after = f.rest;
+                    if (next is null) after = f.rest;
+                    else if (nothing(f.rest) && (after.Count == 1 || after[1] is Region w && S[w.k].cell == S[next.k].cell)) after = after.Cut(1);      // the number between two temporaries
+                    else after = new Lst<Nd> { new Region(next.k, next.at) { anew = next.anew, L = f.rest } } + after.Cut(1);
                     body.Extend(sc_put(v, f));
                 }
-                else if (!dead(body)) throw new Fail("copy of the destructor");
+                else if (!dead(body)) {
+                    if (env("RCOBJ_SAY") == "1") print(F("copy: state %d %s cell %s call %s B %s | behind: %s | end of body: %s", r.k, v, s.cell, s.call, B == "call" ? "call" : "body",
+                        flat(after).Replace("\n", " ~ ").Cut(null, 420), flat(body).Replace("\n", " ~ ").Cut(-200)));
+                    throw new Fail("copy of the destructor");
+                }
             }
             if (rcscope.word(v, flat(L.Cut(null, b) + after))) throw new Fail("object used outside of its scope");
             return (v, b, how, data, body, after);
@@ -870,10 +959,33 @@ public static partial class rcobj {
             var s = S[R.k];
             long K = s.cell > 0 && (long)s.cell % 8 == 0 ? fdiv((long)s.cell, 8) - 1 : 9;
             if (K > 1 || K >= this.par.Count) throw new Fail("place of the result");
-            string v = $"a{K}";
-            var M = L.Cut(null, i) + R.L + L.Cut(i + 1);
-            if (!Py.on(M) || !M[-1].line || re.match($@"^return (?:{rcscope.CAST})*{v};$", M[-1].h) is null || rcscope.word("return", flat(M.Cut(null, -1)))) throw new Fail("other returns");
             quiet = !Py.on(rcdtor.calls(flat(R.L), new()));
+            return result(L.Cut(null, i) + R.L + L.Cut(i + 1), s, K);
+        }
+
+        /// <summary>the flag of the result is set to 0 and never to 1 (mark `// result`, rclow.flagstore): nothing behind the place where the result is built can throw, so the expanded destructors behind it are `throw()`.
+        /// The compiler takes the state and the store of 1 away; the front end makes the flag for a class with a destructor only</summary>
+        public Lst<Nd> unthrown(Lst<Nd> L) {
+            var m = Py.on(L) && L[-1].line ? re.match($@"^return (?:{rcscope.CAST})*a([01]);$", L[-1].h) : null;
+            if (m is null) throw new Fail("place of the result");
+            string v = "a" + L[-1].h.TrimEnd(';')[^1];
+            // behind the last statement that names the place of the result
+            Lst<Nd> flagged(Lst<Nd> Q) {
+                long j = next(range(Q.Count - 1, -1, -1).Where(j => rcscope.word(v, flat([Q[j]]))), -1);
+                if (j < 0) throw new Fail("result not built");
+                if (Q[j] is Region r) return Q.Cut(null, j) + new Lst<Nd> { new Region(r.k, r.at) { anew = r.anew, L = flagged(r.L) } } + Q.Cut(j + 1);
+                if (!Q[j].line) throw new Fail("result in a block");
+                return Q.Cut(null, j + 1) + new Lst<Nd> { new Flag() } + Q.Cut(j + 1);
+            }
+            long K = v == "a0" ? 0 : 1;
+            var @out = result(flagged(L.Cut(null, -1)) + new Lst<Nd> { L[-1] }, new State(-1, 0, 0) { kind = "returned", cell = 8 * (K + 1), call = "0x0" }, K);
+            structs = structs.Select(x => re.sub(@"(__forceinline ~\w+\(\)) \{", m => m.g(1) + " throw() {", x)).ToLst();
+            return @out;
+        }
+
+        Lst<Nd> result(Lst<Nd> M, State s, long K) {
+            string v = $"a{K}";
+            if (!Py.on(M) || !M[-1].line || re.match($@"^return (?:{rcscope.CAST})*{v};$", M[-1].h) is null || rcscope.word("return", flat(M.Cut(null, -1)))) throw new Fail("other returns");
             n += 1;
             rclass = $"R{n}_D{s.call!.Cut(2)}";
             var @out = rvalue(M.Cut(null, -1), v, s);
@@ -1041,6 +1153,10 @@ public static partial class rcobj {
                     return re.sub($@"\b{x}\b", $"*({t}*){b}", tx);
                 });
             }
+            if (name.StartsWith("(s8)&DAT_") && !any(head, h => re.search($@"\b{name.Cut(5)}\b", h) is not null)) {     // only parts of the object are named in the main path
+                head.Add($"extern \"C\" char {name.Cut(5)}[];");
+                name = "(s8)" + name.Cut(5);
+            }
             type[me] = "s8";
             long i = next(range(L.Count).Where(i => L[i] is Region r && S[r.k].cell == "g"), -1);
             if (i < 0) throw new Fail("global object in a block");
@@ -1049,12 +1165,14 @@ public static partial class rcobj {
             string c = $"T{n}";
             Lst<Nd> @out;
             if (any(N, q => q.Item3)) {
-                var K = N[0].Item2.Cut(1);
-                N[0] = (N[0].Item1, N[0].Item2.Cut(null, 1), N[0].Item3);
+                // a call of the destructor is one statement; expanded, it is all there is: the exit function of a global object holds nothing else
+                long few = N[0].Item2.Count > 1 && N[0].Item2[0] is { line: true } l0 && !rcobj.Raise.CALLED.Is(l0.h) && ret == "void" ? N[0].Item2.Count : 1;
+                var K = N[0].Item2.Cut(few);
+                N[0] = (N[0].Item1, N[0].Item2.Cut(null, few), N[0].Item3);
                 var M = bases(N, me);
                 var (p, _, tx) = this.body(write(L.Cut(null, i) + own), me, 0, flat(K));
                 if (Py.on(p)) throw new Fail("value for a destructor");
-                structs.Add(F("struct %s { %s __forceinline ~%s() { %s } };", c, " ".Join(M), c, tx));
+                structs.Add($"{outer(c, M)} __forceinline ~{c}() {{ {tx} }} }};");
                 @out = new Lst<Nd> { $"(({c}*){name})->~{c}();" } + K;
             }
             else {
@@ -1070,6 +1188,67 @@ public static partial class rcobj {
             return each(write(@out), tx => re.sub($@"\(s8\){me}\b|\b{me}\b", name, tx));
         }
 
+        static readonly Rx ONCE = re.compile(@"^if \(\(DAT_([0-9a-f]+) & (\d+)\) == 0\) \{$"), NAMED = re.compile(@"\bDAT_([0-9a-f]+)\b");
+        /// <summary>`static T x(..);` in a function: the front end writes `if (!(guard &amp; bit)) { guard |= bit; construct; atexit(..); }` with the state that takes the bit back (rceh kind guard),
+        /// one guard for 32 objects, bits in their order.  The block L[i] becomes the declaration, its statements the constructor, x keeps its address in its name.  Null: not this form
+        /// (option RCOBJ_static)</summary>
+        Lst<Nd>? @static(Lst<Nd> L, long i, string later) {
+            if (!rcdtor.on("static") || ONCE.match(L[i].h) is not { } o || L[i].e is not null || L[i].b is not { Count: >= 2 } B) return null;
+            long g = int64(o.g(1), 16), bit = int64(o.g(2));
+            long k = next(range(B.Count).Where(j => B[j] is Region q && S[q.k].kind == "guard"), -1);
+            if (k < 0 || S[((Region)B[k]).k] is not { } s || s.glob != g || s.n != bit) return null;
+            var front = B.Cut(null, k).Where(q => !(q.line && q.h == $"DAT_{o[1]} = DAT_{o[1]} | {bit};")).ToLst();
+            if (front.Count > 0 || k + 1 != B.Count) throw new Fail("local static with more around it");
+            var K = ((Region)B[k]).L.Copy(); bool exit = false; Lst<long> X = [];
+            if (K.Count > 0 && K[-1].line && re.match(@"^(?:x\d+_)?FUN_[0-9a-f]+\(\(s8\)&?FUN_([0-9a-f]+)\);$", K[-1].h) is { } at) { exit = true; X = exitof(int64(at.g(1), 16)); K = K.Cut(null, -1); }
+            var N = NAMED.findall(flat(K)).Select(q => int64((string)q, 16)).Where(q => q != g && rcpe.image().variable(q)).ToLst();
+            if (any(N, q => any(X, a => abs(q - a) < 1024))) N = N.Where(q => any(X, a => abs(q - a) < 1024)).ToLst();
+            if (N.Count == 0) throw new Fail("local static without a name");
+            long x = min(N);
+            long hi = Enumerable.Max(N.Where(q => q >= x && q < x + 4096 && (g < x || q < g)).Append(x)) + 8;
+            string me = "a91", c;
+            n += 1; c = $"T{n}"; type[me] = "s8";
+            K = laid(K, x, hi, me);
+            var K2 = L.Cut(i + 1);
+            var (M, init, par, args, own) = klass(c, K, me, "g", flat(K2) + "\n" + later, hi - x);
+            own = write(own, flat(K2) + "\n" + later);
+            var (bp, ba, tx) = this.body(own, me, 0, flat(K2) + "\n" + later);
+            rcscope.more(par, args, bp, ba);
+            structs.Add(F("struct %s { %s __forceinline %s(%s)%s { %s }%s };", c, " ".Join(M), c, ", ".Join(par), rcscope.inits(init), tx, exit ? $" ~{c}();" : ""));
+            string name = F("DAT_%x", x), decl = $"static {c} {name}" + (args.Count > 0 ? $"({", ".Join(args)});" : ";");
+            var rest = each(laid(K2, x, hi, me), t => re.sub($@"\(s8\){me}\b|\b{me}\b", $"(s8)&{name}", t));
+            return L.Cut(null, i) + new Lst<Nd> { decl } + rest;
+        }
+        /// <summary>the variables an exit function names: the object it destroys or its members, and others</summary>
+        static Lst<long> exitof(long va) {
+            Lst<long> x = [];
+            try {
+                foreach (var q in rceh.funclet(va).Item4) {
+                    var m = re.search(@"\[rip ([+-]) (0x[0-9a-f]+)\]", str(q));
+                    if (m is null) continue;
+                    long a = q.addr + q.raw.Count + int64(m.g(2), 16) * (m[1] == "+" ? 1 : -1);
+                    if (rcpe.image().variable(a)) x.Add(a);
+                }
+            } catch (Exception e) when (e is ValueError or ArgumentException) { }
+            return x;
+        }
+        /// <summary>the data from g to hi, named by its addresses, as places behind the address me</summary>
+        Lst<Nd> laid(Lst<Nd> L, long g, long hi, string me) {
+            foreach (string h in head) {
+                var m = re.match(@"^extern (?:""C"" )?(\w+) DAT_([0-9a-f]+)(\[\])?;$", h);
+                if (m is null || !(g <= int128(m.g(2), 16) && int128(m.g(2), 16) < hi)) continue;
+                long d = int64(m.g(2), 16) - g;
+                string x = "DAT_" + m.g(2), at = d != 0 ? $"(s8){me} + {d}i64" : "(s8)" + me, t = m.g(1);
+                L = each(L, tx => {
+                    tx = re.sub($@"(?<=[(])\(s8\)&?{x}(?=[,)])|(?<=, )\(s8\)&?{x}(?=[,)])", at, tx);
+                    string b = d != 0 ? $"({at})" : at;
+                    tx = re.sub($@"\(s8\)&?{x}\b|&{x}\b", b, tx);
+                    return re.sub($@"\b{x}\b", $"*({t}*){b}", tx);
+                });
+            }
+            return L;
+        }
+
         /// <summary>f applied to every line of a tree</summary>
         // rcscope.py:948
         public Lst<Nd> each(Lst<Nd> L, Func<string, string> f) {
@@ -1080,7 +1259,7 @@ public static partial class rcobj {
                     string h = f(n.h); var b = each(n.b!, f); var e = n.e is null ? null : each(n.e, f);
                     @out.Add(new Nd(h, b, e, Py.on(n.z) ? f(n.z) : n.z!));
                 }
-                else if (n is Region r) @out.Add(new Region(r.k, Py.on(r.at) ? f(r.at) : r.at) { L = each(r.L, f) });
+                else if (n is Region r) @out.Add(new Region(r.k, Py.on(r.at) ? f(r.at) : r.at) { anew = r.anew, L = each(r.L, f) });
                 else @out.Add(n);
             }
             return @out;
@@ -1167,7 +1346,7 @@ public static partial class rcobj {
             var (bp, ba, tx) = this.body(own, p, 0, z);
             rcscope.more(par, args, bp, ba);
             structs.Add(F("struct %s { %s __forceinline %s(%s)%s { %s } };", c, " ".Join(M), c, ", ".Join(par), rcscope.inits(init), tx));
-            return (j, L.Cut(null, j) + new Lst<Nd> { $"(({c}*){p})->{c}::{c}({", ".Join(args)});" } + rest);
+            return (j, L.Cut(null, j) + new Lst<Nd> { $"{through(c, p, (Region)L[i])}{c}::{c}({", ".Join(args)});" } + rest);
         }
 
         /// <summary>statements of a destructor: a value read from the object in front of them is read again there (the compiler had forwarded it)</summary>
@@ -1245,7 +1424,7 @@ public static partial class rcobj {
             foreach (var x in L) {
                 var n = x;
                 if (n.line && n.h == "") continue;
-                if (n is Region r) n = new Region(r.k, r.at) { L = empty(r.L) };
+                if (n is Region r) n = new Region(r.k, r.at) { anew = r.anew, L = empty(r.L) };
                 else if (n.block) n = new Nd(n.h, empty(n.b!), n.e is null ? null : empty(n.e), n.z!);
                 @out.Add(n);
             }
@@ -1254,6 +1433,26 @@ public static partial class rcobj {
 
         // ---- variables the pieces read, try blocks
         static readonly Rx sc_PINNED = re.compile(@"^(?:x\d+_)?FUN_ea([0-9a-f]{2})\((.*)\);$");
+        static readonly Rx WITHIN = re.compile(@"\b(v\d+) = ((?:[^(),]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*), (?:x\d+_)?FUN_ea([0-9a-f]{2})\((?:\((?:s8|P)\))*\1\)");
+        /// <summary>stores into a cell a handler reads that stand inside of a condition: `(v = new .., store(v), v == 0)`, and a store of a constant right behind `v = constant;`.  Both are the
+        /// one variable v, whose every value goes to its cell because the handler reads it (the allocation of a container with its `try` behind it).  The marks inside lose their place, the
+        /// constant becomes v.  Only when every store of the cell is one of v (option RCOBJ_within)</summary>
+        void within(Lst<string> B, Lst<string> @out, Lst<(long i, long c, string e)> P, Set<long> C) {
+            Dict<long, Set<string>> N = new();
+            foreach (string b in B) foreach (var m in WITHIN.finditer(b)) N.SetDefault(cells[int64(m.g(3), 16)], () => []).Add(m.g(1));
+            foreach (var (c, V) in N.Items) {
+                if (!C.Has(c) || V.Count != 1) continue;
+                string v = min(V);
+                var Q = range(P.Count).Where(k => P[k].c == c).ToLst();
+                if (Q.Count == 0 || !all(Q, k => P[k].e == v || P[k].i > 0 && re.fullmatch($@"{v} = {rcscope.CAST}*{re.escape(P[k].e)};", B[P[k].i - 1]) is not null)) continue;
+                foreach (long k in Q) {
+                    P[k] = (P[k].i, c, v);
+                    @out[P[k].i] = re.sub(@"\(.*\);$", _ => $"({v});", B[P[k].i]);
+                }
+                foreach (long i in range(@out.Count)) @out[i] = WITHIN.sub(m => m.g(1) == v && cells[int64(m.g(3), 16)] == c ? $"{v} = {m.g(2)}" : m[0]!, @out[i]);
+            }
+        }
+
         /// <summary>lines: the store of a variable into a cell a handler reads, when the variable changes later without another store: the cell
         /// is a variable of its own (the start of a range that is destroyed again)</summary>
         // rcscope.py:1118
@@ -1264,6 +1463,7 @@ public static partial class rcobj {
             Lst<(long i, long c, string e)> P = [];
             foreach (var (i, b) in enumerate(B)) if (sc_PINNED.match(b) is M m) P.Add((i, cells[int64(m.g(1), 16)], re.sub(@"^(?:\((?:s8|P)\))+", "", m.g(2))));
             var @out = B.Copy();
+            if (rcdtor.on("within")) within(B, @out, P, C);
             foreach (long c in sorted(set(P.Select(p => p.c).Where(C.Has)))) {
                 var Q = P.Where(p => p.c == c).Select(p => (p.i, p.e)).ToLst();
                 var V = Q.Select(q => q.e).ToSet();
@@ -1321,15 +1521,18 @@ public static partial class rcobj {
         }
 
         /// <summary>parameters nobody uses: such a parameter keeps its home, that of a parameter which lives in a register is given to the first
-        /// variable that needs a cell.  A cell of the compiler above homes that stand empty, or below the frame, tells how many there are</summary>
+        /// variable that needs a cell.  A cell of the compiler above homes that stand empty, or below the frame, tells how many there are.
+        /// MdmInitParamShadowUsage 1008f910 with MdmAddDummyParams 1008fb20: homes of parameters that do not exist are free for variables, up to four; ColorStackElements 100e1b40 takes the first free one.
+        /// A register saved in such a home says nothing: MdmCalculateFrameInfo 1006c4c0 uses the homes nothing mentions, whether the parameter exists or not</summary>
         // rcscope.py:1178
         public void unused() {
             long n = par.Count;
-            var U = x is not null && rcdtor.on("unused") ? sorted(set(held) | set(kept)).Where(c => !(rceh.homes(va).Has(c) && fdiv(c, 8) <= n)).ToLst() : [];
+            var N = x is not null && rcdtor.on("unused2") ? rceh.newcells(va) : new();
+            var U = x is not null && rcdtor.on("unused") ? sorted(set(held) | set(kept) | N).Where(c => !(rceh.homes(va).Has(c) && fdiv(c, 8) <= n)).ToLst() : [];
             if (!Py.on(U) || n > 3 || any(enumerate(par), q => rcscope.last(q.x) != $"a{q.i}")) return;
             U.Extend(frame.Values.Where(q => q.Item2 <= 8).Select(q => q.Item1));
             long top = min(U) < 0 ? 40 : max(U);
-            var E = new Lst<long> { 8, 16, 24, 32 }.Where(c => c < top && fdiv(c, 8) > n && !U.Contains(c) && !rceh.taken(va).Has(c)).ToLst();
+            var E = new Lst<long> { 8, 16, 24, 32 }.Where(c => c < top && fdiv(c, 8) > n && !U.Contains(c) && !(rcdtor.on("unused2") ? rceh.cells(va).Item1.Has(c) || rceh.cells(va).Item2.Has(c) : rceh.taken(va).Has(c))).ToLst();
             foreach (long i in range(n, Py.on(E) ? fdiv(max(E), 8) : 0)) {
                 par = par + new Lst<string> { $"s8 a{i}" };
                 type[$"a{i}"] = "s8";
@@ -1451,7 +1654,7 @@ public static partial class rcobj {
                 var n = x;
                 if (n is Out o && o.k == k) continue;
                 if (n.block) n = new Nd(n.h, ways_out(n.b!, k), n.e is null ? null : ways_out(n.e, k), n.z!);
-                else if (n is Region r) n = new Region(r.k, r.at) { L = ways_out(r.L, k) };
+                else if (n is Region r) n = new Region(r.k, r.at) { anew = r.anew, L = ways_out(r.L, k) };
                 @out.Add(n);
             }
             return @out;

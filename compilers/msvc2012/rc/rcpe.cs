@@ -56,6 +56,9 @@ public static partial class rcpe {
             return null;
         }
 
+        /// <summary>does va lie in the variables of the program (.data with what follows its file part)</summary>
+        public bool variable(long va) => any(secs, q => q.Item1.StartsWith(".data") && @base + q.Item2 <= va && va < @base + q.Item2 + max(q.Item3, q.Item5));
+
         // rcpe.py:55
         public Bytes read(long va, long n) {
             long o = off(va - @base);
@@ -164,6 +167,34 @@ public static partial class rcpe {
             }
         _IMPORTS = (im, D); return D;
     }
+
+    static (object im, Dict<long, string> D)? _SLOTS;
+    /// <summary>name of the function whose address the import slot at va holds, null: no slot or no name</summary>
+    public static string? slotname(long va) {
+        if (EXT is null) return imports().Get(va);
+        var im = image();
+        if (_SLOTS is not { } t || !ReferenceEquals(t.im, im)) _SLOTS = t = (im, new(EXT.symbols.Items.Where(q => q.Item1.StartsWith("__imp_")).Select(q => (q.Item2, q.Item1.Cut(6))).ToLst()));
+        return t.D.Get(va);
+    }
+    static (object im, Dict<long, string?> D)? _CALLED;
+    /// <summary>name of the imported function behind va: a slot of the import table, a jump to one, or a function the linker had no body for</summary>
+    public static string? called(long va) {
+        var im = image();
+        if (_CALLED is not { } t || !ReferenceEquals(t.im, im)) _CALLED = t = (im, new());
+        lock (t.D) if (t.D.TryGet(va, out var known)) return known;
+        string? r = slotname(va);
+        if (r is null && EXT is { } x && x.stubs.TryGet(va, out string? stub)) r = stub;
+        if (r is null) try {
+            long o = im.off(va - im.@base);
+            if (im.b.U8(o) == 0xff && im.b.U8(o + 1) == 0x25) r = slotname(va + 6 + unchecked((int)im.b.U32(o + 2)));
+        }
+        catch (Exception e) when (e is not SystemExit) { }
+        lock (t.D) return t.D[va] = r;
+    }
+    /// <summary>the functions malloc.h and stdlib.h of Visual C++ 2012 declare `__declspec(noalias)`: such a call touches nothing but what its arguments point at (ItfBuildNoAliasCallInterf 101a06d0,
+    /// WpaTupIsNoAliasCall 100cf940), so a store to an object that dies behind it is dead</summary>
+    public static readonly Set<string> NOALIAS = ["free", "malloc", "calloc", "realloc", "_recalloc", "_aligned_free", "_aligned_malloc", "_aligned_offset_malloc", "_aligned_offset_realloc",
+        "_aligned_offset_recalloc", "_aligned_realloc", "_aligned_recalloc"];
 
     static (object im, Set<long> S)? _THROW;
     /// <summary>where this program has _CxxThrowException: by its symbol, by the import and the jumps through it, or, in a program that holds the runtime library itself, the function that calls

@@ -7,7 +7,7 @@ routines. What the bytes leave open is tried out with the real compiler, which a
 
 Test material is Fallout 4 (1.10.163) and eleven open-source projects built with the same compiler.
 
-Current reverse-reader performance: 90.1 % of the game's functions and 54.7 % of its code bytes come back exact (estimate from random samples, with search); 72.3 % of 8,000 random functions up to 900 bytes with the
+Current reverse-reader performance: 90.2 % of the game's functions and 55.2 % of its code bytes come back exact (estimate from random samples, with search); 72.3 % of 8,000 random functions up to 900 bytes with the
 first text already, without any search. Details and next steps: `docs/STATUS.md`.
 
 ## Progress by module
@@ -92,7 +92,7 @@ Powers-of-two size bands up to `> 32K` bytes (`rc rcbench table --pow2`), measur
 | `64–128 B` | 72,000 (26.4%) | 16.6% | 75 / 77 (97.4%, 91–99%) | 100.0% / 100.0% | 0 / 0 / 2 |
 | `128–256 B` | 38,664 (14.2%) | 17.2% | 47 / 54 (87.0%, 76–94%) | 100.0% / 100.0% | 0 / 0 / 7 |
 | `256–512 B` | 19,199 (7.0%) | 17.1% | 25 / 42 (59.5%, 44–73%) | 100.0% / 93.0% | 1 / 0 / 16 |
-| `512–1K` | 8,469 (3.1%) | 15.1% | 4 / 29 (13.8%, 5–31%) | 82.9% / 54.0% | 0 / 0 / 25 |
+| `512–1K` | 8,469 (3.1%) | 15.1% | 5 / 29 (17.2%, 8–35%) | 82.9% / 54.0% | 0 / 0 / 24 |
 | `1K–2K` | 2,954 (1.1%) | 10.3% | 1 / 21 (4.8%, 1–23%) | 83.4% / 61.1% | 0 / 1 / 19 |
 | `2K–4K` | 1,015 (0.4%) | 7.0% | 0 / 18 (0.0%, 0–18%) | 56.1% / 20.0% | 0 / 0 / 18 |
 | `4K–8K` ¹ | 279 (0.1%) | 3.8% | 0 / 14 (0.0%, 0–22%) | 12.7% / 0.0% | 2 / 1 / 11 |

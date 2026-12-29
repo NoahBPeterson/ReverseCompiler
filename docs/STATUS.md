@@ -56,8 +56,8 @@ Current performance of the C# reverse compiler (`compilers/msvc2012/rc/`):
 
 | Measure | Result |
 |---|---|
-| Whole reader with search (12 s/function, `g41a–e` 360 functions, `g41f–j` 84 functions above 900 B, 28 December) | **90.1%** of functions (±2.0%), **54.7%** of code bytes (±4.0%); 318 of 360 and 3 of 84 exact (the 84 were not run again with the rules of the night) |
-| Whole reader by size (< 32, 32–60, 60–120, 120–300, 300–900 B) | 79/80, 80/80, 78/80, 52/60, 29/60 |
+| Whole reader with search (12 s/function, `g41a–e` 360 functions, `g41f–j` 84 functions above 900 B, 29 December) | **90.2%** of functions (±2.0%), **55.2%** of code bytes (±4.1%); 320 of 360 and 3 of 84 exact (the 84 were not run again since 28 December) |
+| Whole reader by size (< 32, 32–60, 60–120, 120–300, 300–900 B) | 79/80, 80/80, 79/80, 52/60, 30/60 (29 December) |
 | First text, no search (8,000 random 24–900 B functions, seed 31) | **72.3%** exact |
 | Validation samples (`v42c`, `v42d`, `v42e`; counts only) | 59/60, 48/60, 19/60 |
 | Functions with exception tables (first text, seed 7) | 262 / 400 functions; 224 / 300 cleanup/catch pieces |
@@ -70,9 +70,9 @@ By powers-of-two byte band (`g41a–j`; `rc rcbench table --pow2`; above 4 KB (�
 | `< 32 B` | 72,710 (26.6%) | 2.4% | 79 / 80 (98.8%, 93–100%) | 100.0% / 100.0% | 0 / 0 / 1 |
 | `32–64 B` | 57,706 (21.1%) | 6.9% | 88 / 88 (100.0%, 96–100%) | 100.0% / 100.0% | 0 / 0 / 0 |
 | `64–128 B` | 72,000 (26.4%) | 16.6% | 75 / 77 (97.4%, 91–99%) | 100.0% / 100.0% | 0 / 0 / 2 |
-| `128–256 B` | 38,664 (14.2%) | 17.2% | 46 / 54 (85.2%, 73–92%) | 100.0% / 100.0% | 0 / 0 / 8 |
-| `256–512 B` | 19,199 (7.0%) | 17.1% | 23 / 42 (54.8%, 40–69%) | 100.0% / 88.3% | 1 / 0 / 18 |
-| `512–1K` | 8,469 (3.1%) | 15.1% | 3 / 29 (10.3%, 4–26%) | 80.6% / 54.0% | 0 / 0 / 26 |
+| `128–256 B` | 38,664 (14.2%) | 17.2% | 47 / 54 (87.0%, 76–94%) | 100.0% / 100.0% | 0 / 0 / 7 |
+| `256–512 B` | 19,199 (7.0%) | 17.1% | 25 / 42 (59.5%, 44–73%) | 100.0% / 93.0% | 1 / 0 / 16 |
+| `512–1K` | 8,469 (3.1%) | 15.1% | 5 / 29 (17.2%, 8–35%) | 82.9% / 54.0% | 0 / 0 / 24 |
 | `1K–2K` | 2,954 (1.1%) | 10.3% | 1 / 21 (4.8%, 1–23%) | 83.4% / 61.1% | 0 / 1 / 19 |
 | `2K–4K` | 1,015 (0.4%) | 7.0% | 0 / 18 (0.0%, 0–18%) | 56.1% / 20.0% | 0 / 0 / 18 |
 | `4K–8K` ¹ | 279 (0.1%) | 3.8% | 0 / 14 (0.0%, 0–22%) | 12.7% / 0.0% | 2 / 1 / 11 |
@@ -142,7 +142,25 @@ The check on functions nobody had looked at (random, seed 83, 24 to 900 bytes, s
 
 This check found two faults first (8 functions lost), both repaired: a rule about `T()` handed over on the stack did not ask whether another value explains the register, and the parser all text steps share lost a closing bracket behind `{ B16 v;` (78.15).
 
-Not measured: how many wrong places are only consequences of an earlier one.
+**Missing source forms, second round (29 December, night; `rc_passes.md` 78.16, 78.17 and 79).** Exact first texts without search on three random samples of 1,500 functions per program (seeds 77, 83, 91; 24 to 900 bytes, pieces of exception functions counted as functions):
+
+| Set | Functions | Before | Now | Lost |
+|---|---:|---:|---:|---:|
+| Boost | 4,500 | 2,598 (57.7 %) | 2,930 (65.1 %) | 0 |
+| Bullet | 4,500 | 2,486 (55.2 %) | 2,627 (58.4 %) | 2 |
+| libfbxsdk | 4,500 | 2,247 (49.9 %) | 2,386 (53.0 %) | 2 |
+| Ogre | 4,500 | 2,867 (63.7 %) | 2,958 (65.7 %) | 0 |
+| opengl32sw | 4,500 | 2,081 (46.2 %) | 2,123 (47.2 %) | 0 |
+| Fallout 4 | 4,500 | 3,269 (72.6 %) | 3,281 (72.9 %) | 1 |
+| together | 27,000 | 15,548 (57.6 %) | 16,305 (60.4 %) | 5 |
+
+What was added: objects with virtual destructors and pointer conversions between classes, the scheduler asked backwards inside the reader (77.1), copied ends (`FgCodeMotion` 10048d90), values set several times by copies (`NColSpillGlobreg` 10186460), widened values with two readers, the order of argument set-up in functions the scheduler leaves alone, objects of empty classes, parameters of a class type, declarations of the C runtime, library code optimized for size (`GetSegmentAlign` 1011cbf0, `PpSsaMovZero` 10076230), arguments the called function ignores.
+
+- **Whole reader:** of 120 random misses of the first text (24 to 900 bytes, all programs) the search solves 55 (50 before tonight's later rules, measured without the size mode). Benchmark `g41a–e`: 320 of 360 exact (79, 80, 79, 52, 30), 318 before.
+- **Lost:** `bullet` 0x1400c5830 and 0x14013def0, `libfbxsdk` 0x14029aec0 (typing rule `sx4`), 0x1403d48a0 (argument count behind a jump to an import), Fallout 4 0x14078f150 (the text is nearer to a source, two registers are exchanged). Each is exact with the rule switched off, and the search tries that.
+- **One line each, not followed:** `std::find` that returns an iterator (ogre 0x14054b4e0, 0x140384c40, 0x14047da40); two stores of 0 into argument places (ogre 0x1404be500 and four more); fbx 0x14003bc20; `and eax, 0xfffff000; or eax, 0x20` in 15 functions of one family in opengl32sw (0x140d06480), which no plain expression gives.
+
+Not measured: how many wrong places are only consequences of an earlier one; the 84 functions above 900 bytes and the two samples of 400 to 2,000 bytes with the rules of the second round.
 
 ## Large functions (28 December, being worked on)
 

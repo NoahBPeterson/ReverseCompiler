@@ -78,11 +78,46 @@ public static partial class rcbench {
     /// parity jump). The flags are part of what is unknown about a function.</summary>
     // rcbench.py:100
     public static Lst<Lst<string>> flag_sets_of(string addr, rccmp.IL? G = null) {
-        if (rcpe.EXT is not null) return [new(rcpe.EXT.flags.Select(f => f == "/GS-" && G is not null && guarded(G) ? "/GS" : f))];      // another project: its own command line
+        if (rcpe.EXT is not null) {                                                  // another project: its own command line
+            bool size = env("RC_SIZED") != "0" && env("RCEXT_FLAGS") is null or "" && sized(int64(addr, 16));
+            return [new(rcpe.EXT.flags.Select(f => f == "/GS-" && G is not null && guarded(G) ? "/GS" : size && f is "/O2" or "/Ox" ? "/O1" : f))];
+        }
         bool has;
         try { has = on(rcbase.true_source(addr)); } catch (Exception) { has = false; }
         if (has) return [fpset(addr, new(rcbase.flags_for(addr)))];
         return guess_sets(addr, G);
+    }
+    static (object im, long[] at, Dictionary<long, long> size, Dictionary<long, long> seen)? _MODE;
+    static readonly Rx STORED = re.compile(@"^(?:word|dword|qword) ptr \[[^\]]*\], (?:0|-1|0xffff|0xffffffff|0xffffffffffffffff)$");
+    /// <summary>is the function of another program optimized for size (/O1, /Os), although the program is built for speed?  A library linked into it has its own command line.  What shows it:
+    ///   `and [m], 0`, `or [m], -1` in place of a store: only for size; `mov [m], 0` of 2, 4 or 8 bytes where nothing reads the flags: only for speed (PpSsaMovZero 10076230, PpSsaMovMinusOne 100762b0)
+    ///   a start that is no multiple of 16: only for size, which aligns to 4; four filler bytes and more in front of it: only for speed, where the segment's alignment holds (GetSegmentAlign 1011cbf0)
+    /// and where the function itself shows nothing, the nearest functions on both sides that do: an object file has one command line, and the linker keeps its functions together</summary>
+    public static bool sized(long va) {
+        var im = rcpe.image(); var X = rcpe.EXT!;
+        if (_MODE is not { } M || !ReferenceEquals(M.im, im)) { var at = X.sizes.Items.Select(q => q.Item1).Order().ToArray(); _MODE = M = (im, at, X.sizes.Items.ToDictionary(q => q.Item1, q => q.Item2), new()); }
+        long mode(long a) {
+            lock (M.seen) if (M.seen.TryGetValue(a, out long k)) return k;
+            long r = 0;
+            try {
+                var G = rccmp.game(a, M.size[a]); bool part = G.Count > 3 && G.Take(6).Any(g => g.mn == "mov" && g.ops == "rbp, rdx");      // a piece of exception handling stands behind its function
+                for (int i = 0; i < G.Count && r == 0 && !part; i++) {
+                    if (G[i].mn is not ("and" or "or" or "mov") || !STORED.Has(G[i].ops)) continue;
+                    if (G[i].mn == (G[i].ops.EndsWith(" 0", StringComparison.Ordinal) ? "and" : "or")) r = 1;
+                    else if (G[i].mn == "mov") for (int j = i + 1; j < G.Count; j++) {
+                        string m = G[j].mn; if (m[0] == 'j' || m.StartsWith("set") || m.StartsWith("cmov") || m is "adc" or "sbb") break;
+                        if (m is "add" or "sub" or "and" or "or" or "xor" or "cmp" or "test" or "inc" or "dec" or "neg" or "shl" or "shr" or "sar" or "imul" or "mul" or "call" or "ret" or "bt" or "comiss" or "comisd" or "ucomiss" or "ucomisd") { r = -1; break; }
+                    }
+                }
+                if (r == 0 && !part) r = a % 16 != 0 ? 1 : im.read(a - 4, 4) == new Bytes([0xcc, 0xcc, 0xcc, 0xcc]) ? -2 : 0;
+            }
+            catch (Exception e) when (e is not SystemExit) { }
+            lock (M.seen) M.seen[a] = r; return r;
+        }
+        if (mode(va) is var own && own is 1 or -1) return own > 0;                         // the filler (-2) can belong to assembler code in front, so the neighbours decide
+        int p = Array.BinarySearch(M.at, va); if (p < 0) return false;
+        long side(int d) { for (int i = p + d; i >= 0 && i < M.at.Length; i += d) if (mode(M.at[i]) is not 0 and long k) return k; return 0; }
+        return side(-1) > 0 && side(1) > 0;
     }
     /// <summary>does the function test the security cookie (/GS)?</summary>
     static bool guarded(rccmp.IL G) => G.Any(g => g.mn == "xor" && g.ops.Replace(" ", "").EndsWith(",rsp", StringComparison.Ordinal));

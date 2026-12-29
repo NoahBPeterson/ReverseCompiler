@@ -2,6 +2,8 @@ public static partial class rcdtor {
     /// <summary>a region of a function with destructors (rcdtor.Region): state, its statements, where it began</summary>
     // rcdtor: class Region
     public sealed class Region : rcalt.Nd {
+        /// <summary>the address was stored (again) in front of this region</summary>
+        public bool anew;
         public long k; public Lst<rcalt.Nd> L = []; public string? at;
         public Region(long k, string? at = null) : base("") { this.k = k; this.at = at; }
         public override bool line => false;

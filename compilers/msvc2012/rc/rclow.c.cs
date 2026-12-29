@@ -185,7 +185,12 @@ public static partial class rclow {
                         ranks += 1;
                         continue;
                     }
+                    if (latecall(s, q, n)) continue;
                     if (twob.Has(s.dw) || unfolded(s, q, n) || aliased(s, q)) continue;
+                    if (walled(i, p - 1, j.Value, n)) {
+                        walls += 1;
+                        continue;
+                    }
                     if (shifted(i, p - 1, j.Value, n)) {
                         ch = true;
                         scan();
@@ -209,6 +214,37 @@ public static partial class rclow {
                 }
             }
             return ch;
+        }
+        /// <summary>two shifts by constants the optimizer would have joined to a mask, with ONE reader of the inner one and a change of the exception state behind them: GoptSingleUseCopyProp 1010c770
+        /// moves a variable into its only reader, but every mark of an exception state (0x579, 0x581, those of `try` and `catch`) is a barrier: a variable set in front of it to something
+        /// computed stays one for good.  So `n = (q - p) >> 3; copy(d, p, n * 8);` keeps both shifts there and `(q - p >> 3) * 8` does not.  The same for a value loaded in front of another load
+        /// (the arguments of an expanded function, set from the last to the first): it keeps its place (option RC_WALL)</summary>
+        // probes: runs/low/claude/fh/sar1.cpp, sar2.cpp
+        bool walled(long i, long p, long j, N n) {
+            if (WALL == "0" || fn.eh is null) return false;
+            var S = B[i].S; var (s, q) = (S[p], S[j]);
+            bool pair = s.e is { op: "b" } e && e.i is SHR or SHL && s.e.a[1]!.op == "c" && oneshift(s.e, q, n);
+            // a load in front of another one that stays a variable: written at its reader it would come behind it
+            bool order = !pair && WALL != "1" && s.e!.op == "m" && any(S.Cut(p + 1, j), x => x.kind == "def" && x.e is { op: "m" } && useof(x.dw).Count > 1);
+            if (!pair && !order) return false;
+            bool mark(St x) => x.kind == "eff" && x.e is { op: "call" } c && c.call.t is >= 0xe000 and < 0xe900;
+            var T = S.Cut(j + 1);
+            for (int k = 0; k < 12; k++) {
+                if (any(T, mark)) return true;
+                var next = B[i].succ.Where(b => b > i && B[b].pred.Count == 1).ToLst();
+                if (next.Count != 1 || B[i].succ.Count != 1) return next.Any(b => any(B[b].S, mark));
+                i = next[0]; T = B[i].S;
+            }
+            return false;
+        }
+        static readonly string WALL = env("RC_WALL") ?? "2";
+        public long walls;
+        /// <summary>does OptFoldShifts 1016f3a0 make one operation of the shift e and the one its value n is shifted by in statement q?</summary>
+        static bool oneshift(N e, St q, N n) {
+            if (q.nodes().FirstOrDefault(m => m.op == "b" && ReferenceEquals(m.a[0], n)) is not { } o || o.a[1]!.op != "c" || o.T.n != e.T.n) return false;
+            // under a multiplication it folds only when the constant holds the whole factor 2^k, under a left shift always
+            bool left = o.i == SHL || o.i == MUL && (Int)e.a[1]!.x is var k && k > 0 && k < 32 && (Int)o.a[1]!.x > 1 && (Int)o.a[1]!.x % (1L << (int)k) == 0;
+            return !(e.i == SHR ? !left : o.i != SHR || o.T.c == 1);
         }
         /// <summary>statement p of block i shifts a value by a constant, and its only reader n, in statement j, shifts the result by a constant again:
         /// `(x >> 3) * 8`.  GoptSingleUseCopyProp 1010c770 moves a value with ONE reader into the reader, and there OptFoldShifts 1016f3a0
@@ -238,6 +274,28 @@ public static partial class rclow {
         }
         /// <summary>how many pairs of shifts were written again at the readers (`shifted`)</summary>
         public long rescaled;
+        /// <summary>`x = a - b;` in one place and `x & -2^k` in another one.  PpSsaShl 1019a890 makes `and r, -1 &lt;&lt; k` of `sar` or `shr r,k; shl r,k` (k below 32) when the first result has no other
+        /// reader; it runs behind the register allocation, which still saw both shifts.  OptFoldShifts 1016f3a0 would have joined them earlier if GoptSingleUseCopyProp 1010c770 had brought the
+        /// first to the second, so a difference that stayed a variable was the number of elements: `n = (a - b) >> k` and `n * 2^k` (size() of a container; option cnt)</summary>
+        // probe: runs/low/claude/fh/vt8.py
+        public void counts() {
+            if (opts.Get("cnt") == "0") return;
+            bool ch = false;
+            scan();
+            foreach (long i in order)
+                foreach (var s in B[i].S)
+                    foreach (var n in s.nodes().ToLst()) {
+                        if (n.op != "b" || n.i != AND || n.T.n != 8 || n.a[1] is not { op: "c" } c || n.a[0] is not { op: "r" } r || pweb.Contains(r.i) || dfnof(r.i).Count != 1 || useof(r.i).Count != 1) continue;
+                        long m = -unchecked((long)(ulong)((Int)c.x & ulong.MaxValue)), k = m > 1 && (m & m - 1) == 0 ? System.Numerics.BitOperations.Log2((ulong)m) : 0;
+                        if (k is 0 or > 31 || sts().FirstOrDefault(x => x.kind == "def" && x.dw == r.i) is not { e: { op: "b" } e } d || e.i != SUB || e.T.n != 8 || ReferenceEquals(d, s)) continue;
+                        d.e = new N("b", [e, new N("c", null, (1, 1), k)], (1, 8), SHR);
+                        n.set(new N("b", [r, new N("c", null, (1, 8), m)], (1, 8), MUL));
+                        ch = true;
+                        sizes += 1;
+                    }
+            if (ch) scan();
+        }
+        public long sizes;
         /// <summary>`lea r,[x*2, 4, 8]` with several readers.  BuildAddr 10062950 (from AddrModes 10062620) makes a product by 2, 4 or 8 a shift when it is copied to a temporary that is
         /// not read in an address, and a `lea` when it is copied directly into one that is.  A variable of the source stands behind such a temporary (product -> temporary -> variable): it becomes `shl`, and
         /// LateGlobalOptimize 1007bac0 puts that into the memory operands as [b + x*8].  The `lea` that stayed is the value the common subexpressions made: the source wrote
@@ -823,8 +881,9 @@ public static partial class rclow {
             (N, long)? core(N n, Dict<long, St> one) {
                 var (q, s) = shr(n, 1);
                 var h = high(q, one); bool add = false; N? y = null;
-                if (h is null && q.op == "b" && (q.i == ADD || q.i == SUB))
-                    foreach (var (a, b) in q.i == ADD ? both(q) : [both(q)[0]]) {
+                bool address = q is { op: "ea", mem: { va: null or 0, so: null, s: 0, d: 0 } } && q.a[0] is not null && q.a[1] is not null;       // x + high half as an address calculation (lea)
+                if (h is null && (address || q.op == "b" && (q.i == ADD || q.i == SUB)))
+                    foreach (var (a, b) in q.op == "b" && q.i == ADD || q.op == "ea" ? both(q) : [both(q)[0]]) {
                         h = high(a, one);
                         if (h is not null) {
                             (add, y) = (true, b);
@@ -835,9 +894,42 @@ public static partial class rclow {
                 var (x, m, _) = h.Value;
                 long bits = 8 * n.T.n;
                 long M = sx(m, n.T.n);
-                if (add && (rclow.bare(y!) != rclow.bare(x) || (q.i == ADD) != (M < 0))) return null;
+                if (add && (rclow.bare(y!) != rclow.bare(x) || (address || q.i == ADD) != (M < 0))) return null;
                 long? d = divisor(M, s, add, bits, true);
                 return d is null ? null : (x, d.Value);
+            }
+
+            // the terms of a sum, address calculations included; what is added to the quotient takes part in the order of the sum, so the two halves of `q + sign` need not stand next to each other
+            Lst<N> terms(N n) {
+                if (n.op == "b" && n.i == ADD) return terms(n.a[0]!) + terms(n.a[1]!);
+                if (n.op == "b" && n.i == SUB && n.a[1]!.op == "c" && n.T.c != 5) return terms(n.a[0]!) + [C(-(Int)n.a[1]!.x, n.T.n)];
+                if (n is { op: "ea", mem: { va: null or 0, so: null, s: 0 } } && n.a[0] is not null && n.a[1] is not null) return terms(n.a[0]!) + terms(n.a[1]!) + (n.mem.d != 0 ? [C(n.mem.d, 8)] : new Lst<N>());
+                return [n];
+            }
+
+            // signed: q + (q >> 31), other terms in the same sum
+            bool signs(N n, Dict<long, St> one) {
+                var L = terms(n);
+                if (L.Count < 2) return false;
+                foreach (var (j, b) in enumerate(L)) {
+                    var (v, c) = shr(b, 2);
+                    if (c != 8 * b.T.n - 1) continue;
+                    foreach (var (i, a) in enumerate(L)) {
+                        if (i == j || a.T.n != b.T.n || rclow.bare(v) != rclow.bare(a)) continue;
+                        long? w = a.op == "r" && one.Has(a.i) && useof(a.i).Count == 2 ? a.i : null;
+                        if (core(w is not null ? one[w.Value].e! : a, one) is not var (x, d)) continue;
+                        var q = rclow.B(DIV, x.copy(), C(d, a.T.n), a.T.n, 1);
+                        if (w is not null) {
+                            one[w.Value].e = q;
+                            q = a.copy();
+                        }
+                        N? all = null;
+                        foreach (var (k, t) in enumerate(L)) if (k != j) all = all is null ? k == i ? q : t.copy() : rclow.B(ADD, all, k == i ? q : t.copy(), n.T.n);
+                        n.set(all!);
+                        return true;
+                    }
+                }
+                return false;
             }
 
             bool step() {
@@ -846,22 +938,9 @@ public static partial class rclow {
                 foreach (var (w, D) in dfn.Items) if (D.Count == 1 && !pweb.Contains(w)) one[w] = D[0].Item3;
                 foreach (var s in sts()) {
                     foreach (var n in s.nodes()) {
+                        if ((n.op == "ea" || n.op == "b" && n.i is ADD or SUB) && signs(n, one)) return true;
                         if (n.op != "b") continue;
                         long bits = 8 * n.T.n;
-                        if (n.i == ADD)                            // signed: q + (q >> 31)
-                            foreach (var (a, b) in both(n)) {
-                                var (v_, c_) = shr(b, 2);
-                                if (c_ != bits - 1 || rclow.bare(v_) != rclow.bare(a)) continue;
-                                long? w = a.op == "r" && one.Has(a.i) && useof(a.i).Count == 2 ? a.i : null;
-                                var r = core(w is not null ? one[w.Value].e! : a, one);
-                                if (r is null) continue;
-                                var q = rclow.B(DIV, r.Value.Item1.copy(), C(r.Value.Item2, n.T.n), n.T.n, 1);
-                                if (w is not null) {
-                                    one[w.Value].e = q;
-                                    n.set(a.copy());
-                                } else n.set(q);
-                                return true;
-                            }
                         var (v, c) = shr(n, 2);
                         if (n.i == SHR && n.T.c == 2 && v.op == "b" && v.i == ADD)      // unsigned, 33-bit multiplier
                             foreach (var (a, b) in both(v)) {
@@ -885,6 +964,12 @@ public static partial class rclow {
                     }
                     foreach (var n in s.nodes()) {                       // unsigned: high half, shifted or not
                         var (v, c) = shr(n, 2);
+                        if (c > 0 && v.op == "r" && one.Has(v.i) && useof(v.i).Count == 1 && one[v.i].e is { op: "in" } e && e.s == "mulhi" && e.T.c == 2 && e.T.n == n.T.n &&
+                            high(e, new()) is var (y, k, _) && divisor(k & Py.mask(8 * e.T.n), c, false, 8 * e.T.n, false) is long by) {     // the high half stands in a register of its own
+                            one[v.i].e = rclow.B(DIV, y.copy(), C(by, e.T.n), e.T.n, 2);
+                            n.set(v.copy());
+                            return true;
+                        }
                         if (v.op == "in" && v.s == "mulhi" && v.T.c == 2) {
                             if (high(v, new()) is not var (x, m, _) || ReferenceEquals(n, v) && shifted(s, v)) continue;
                             long? d = divisor(m & Py.mask(8 * v.T.n), c, false, 8 * v.T.n, false);

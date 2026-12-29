@@ -1206,11 +1206,21 @@ public static partial class rcdec {
             }
         }
 
+        /// <summary>is the instruction k the `mul` for the size of `new T[n]`: a cmovo behind it takes -1 when the product does not fit</summary>
+        public bool newsize(long k) {
+            if (k < 0 || k >= fn.ins.Count || fn.ins[(int)k].mn != "mul") return false;
+            for (long j = k + 1; j < min(fn.ins.Count, k + 9) && fn.ins[(int)j].mn != "call"; j++) if (fn.ins[(int)j].mn == "cmovo") return true;
+            return false;
+        }
+
         // rcdec.py:1171
         public bool is_undef(V v) {
             v = v.op != "part" ? core(v) : v;
             if (v.op == "part") return is_undef(v.a[0]);
-            if (v.op == "undef") return true;
+            // the high half of the product that gives the size of `new T[n]`: only its overflow is asked (cmovo), what stands in rdx is a leftover
+            if (v.op == "mulhi" && v.ins is long at && newsize(at)) return true;
+            // a frame cell this function never writes: a callee filled it through the address of the object it lies in; the compiler loads nothing undefined (option slotv)
+            if (v.op == "undef") return !(opt.Get("slotv") != "0" && v.x.IsTup && v.x.As<Tup>()!.Count > 1 && v.x.As<Tup>()![0].IsStr && (string)v.x.As<Tup>()![0] == "slot");
             if (v.op == "init") {
                 Val loc = v.x;
                 if (loc.IsTup) return false;
@@ -1227,6 +1237,7 @@ public static partial class rcdec {
             return false;
         }
 
+        static readonly bool NAMED = env("RC_NAMED") != "0";
         // rcdec.py:1190
         public Sig? callsig(V c) {
             if (c.call.target is not long tgt) return null;
@@ -1252,6 +1263,12 @@ public static partial class rcdec {
                     (sk2, bool var) = @fixed(sk2);
                     return new Sig { args = rcsig.from_pdb(sk2, has_this), ret = ret, src = "pdb", var = var, pt = devcalls.pointees(sk2, has_this) };
                 }
+            }
+            if (NAMED && rcpe.called(tgt) is { } called && rcsig.named(called) is { } sn) {        // an import: the decorated name tells the parameters
+                bool own = on(sn.Get("cls")) && !sn.Bool("static");
+                Tup? ret = rcsig.parse_type(sn.StrOr("ret"));
+                (sn, bool var) = @fixed(sn);
+                return new Sig { args = rcsig.from_pdb(sn, own), ret = ret, src = "name", var = var, pt = devcalls.pointees(sn, own) };
             }
             var (reads, nstack, complete) = rcsig.live_in(tgt);
             Lst<(string, Tup)> kinds = new(rcsig.kinds_from_live(reads, nstack).Select(k => (k, new Tup("?"))));
@@ -1336,6 +1353,14 @@ public static partial class rcdec {
                 long last = args.Count - 1;
                 foreach (var i in range(args.Count, _fnptr_limit(c)))
                     if (wr.Has(ARG_G[i]) || wr.Has(ARG_X[i]) && !left(i)) last = i;
+                // nothing tells the prototype: a register that is read before the call as well can hold a value of the function alone (a variable whose first register NColDeterminePhysregAvail 10069570 found taken
+                // by a load that was folded later; probes with one and with three arguments give the same bytes).  Those stay open for rclow.arity (option xkeep)
+                if (opt.Get("xkeep") != "0" && (sig is null ? opt.Get("xkeep") == "2" : sig.src == "live-")) {
+                    long keep = args.Count - 1;
+                    foreach (var i in range(args.Count, last + 1))
+                        if (!wr.TryGet(ARG_G[i], out long w) || wr.Has(ARG_X[i]) || !any(range(w + 1, (long)c.ins!), k => _mentions(fn.ins[k], ARG_G[i]) && !_arg_copy(fn.ins[k], ARG_G[i]) && !_const_lea(fn.ins[w], fn.ins[k], ARG_G[i]))) keep = i;
+                    last = keep;
+                }
                 if (sig is null && last < 0 && on(c.a)) last = !is_undef(argv[ARG_G[0]]) && (_vcall_this(c) || _pair(c)) ? 0 : -1;
                 if (sig is not null && sig.src == "live") {
                     // a complete callee scan gives the registers the callee reads. A register this function loads for
@@ -1428,6 +1453,10 @@ public static partial class rcdec {
         // rcdec.py:1384
         public static bool _arg_copy(Ins x, string reg) =>
             x.mn == "mov" && x.ops.Count == 2 && x.ops[0].k == "r" && x.ops[1].k == "r" && x.ops[1].reg == reg && ARG_G.Contains(x.ops[0].reg!) && x.ops[0].reg != reg;
+
+        /// <summary>`mov edx, 10h; lea ecx, [rdx+30h]`: a second constant made from the first one, no reader of a variable (the text has two constants)</summary>
+        public static bool _const_lea(Ins d, Ins x, string reg) =>
+            d.ops.Count == 2 && (d.mn == "mov" && d.ops[1].k == "i" || d.mn == "xor" && d.ops[0].k == "r" && d.ops[1].k == "r" && d.ops[0].reg == d.ops[1].reg) && x.mn == "lea" && x.ops.Count == 2 && x.ops[1].k == "m" && x.ops[1].@base == reg && x.ops[1].index is null or "";
 
         /// <summary>an indirect call through an argument register (`call [rdx+18h]`, `call r8`): that register holds the
         /// function pointer or the table it is read from, so it and the argument registers after it carry no

@@ -578,7 +578,50 @@ public static partial class rclow {
                 else if (y.mn == "mov" && y.ops[1].k == "i" && y.ops[0].w == 8) @out[i] = y.ops[1].val & 255;
             }
             if (on("tagst")) foreach (long i in range(4, L.Count)) if (cleartag(k, L[i], lo) is long v) @out[i] = v;
+            if (on("tagu")) foreach (long i in range(0, L.Count)) if (!@out.Has(i) && rawtag(k, L[(int)i], i, lo)) @out[i] = 256;
             return @out;
+        }
+
+        /// <summary>an object of an empty class that nobody has set (`Tag t; return t;`, as the library's _Iter_cat and _Ptr_cat make it): the class value is copied in memory, so its byte is
+        /// read from the object's place although nothing was ever stored there.  A plain variable without a value stays in a register and is not read at all; the byte of a parameter
+        /// that was stored at the entry would come out of its register (the optimizer hands stored values on).  MdmPackLocals lays the object into a home place, 18.3, also into
+        /// one that a parameter of a class type uses.  Probes em1.cpp to em3.cpp</summary>
+        bool rawtag(long k, (Val, (long, long)) a, long i, long lo) {
+            long g;                                                                    // where the byte is read
+            if (i < 4) {
+                string r = rcfn.ARG_G[(int)i];
+                if (a.Item1 != r || lastwrite(r, k, lo) is not long d || !byteread(d)) return false;
+                g = d;
+            }
+            else {
+                if (!a.Item1.Is<Tup>()) return false;
+                long off = (long)a.Item1.As<Tup>()[1];
+                if (next(range(k - 1, lo - 1, -1).Where(j => ins[j].mn == "call" || ins[j].ops.Count == 2 && ins[j].ops[0].k == "m" && soff(ins[j].ops[0], j) == off).Select(j => (long?)j), null) is not long s) return false;
+                var x = ins[s];
+                if (x.mn != "mov" || x.ops[1].k != "r" || x.ops[1].w != 8 || lastwrite(x.ops[1].reg!, s, lo) is not long d || !byteread(d)) return false;
+                g = d;
+            }
+            return true;
+
+            bool byteread(long d) {
+                var x = ins[d];
+                if (x.mn != "movzx" || x.ops[1].k != "m" || x.ops[1].w != 8 || soff(x.ops[1], d) is not long at || at < 8 || at > 0x27) return false;
+                bool whole = false, calls = false; long stored = 0;
+                foreach (var (n, y) in enumerate(ins)) {
+                    if (y.mn == "call" && n < d) calls = true;
+                    foreach (var (z, o) in enumerate(y.ops)) {
+                        if (o.k != "m" || soff(o, n) is not long q) continue;
+                        if (y.mn == "lea") { if (q >= 8 && q <= at) return false; continue; }
+                        if (q > at || q + fdiv(o.w, 8) <= at) continue;
+                        if (z == 0 && y.mn != "cmp" && y.mn != "test") {
+                            if (y.mn != "mov" || q != at || o.w != 64 || y.ops[1].k != "r" || y.ops[1].reg != rcfn.ARG_G[(int)fdiv(q - 8, 8)] || lastwrite(y.ops[1].reg!, n, 0) is not null) return false;
+                            stored++;
+                        }
+                        else if (o.w == 64) whole = true;
+                    }
+                }
+                return stored == 0 || stored == 1 && (whole || !calls);
+            }
         }
 
         /// <summary>the same for an argument on the stack: 0 = `Tag()`, -8 / -4 = a class with one member of that size made by `T()`; null = a plain value.
@@ -615,6 +658,37 @@ public static partial class rclow {
             if (x.mn != "mov" || x.ops.Count != 2 || x.ops[0].k != "m" || x.ops[1].k != "r" || x.ops[1].w is not (32 or 64) || rcfn.SAVED.Contains(x.ops[1].reg!) || !blk.Has(j)) return false;
             string r = x.ops[1].reg!;
             return lastwrite(r, j, B0[blk[j]].start) is long d && ins[d] is { mn: "xor" } z && z.ops[1].k == "r" && z.ops[1].reg == z.ops[0].reg;
+        }
+
+        Set<long>? _fimm;
+        /// <summary>is `mov dword [frame or global],0` at k the store of a float 0?  A float constant stored into a variable is `movss [v],const` up to GrgAvoidFpConstantLoads 1016ad10, which
+        /// writes the constant into the instruction when two operands of the function use it; it never is a register candidate.  An integer 0 is one (CmdIdentifyImmedCandidates 10067bc0,
+        /// used by two operands of 4 or 8 bytes in the whole function), and the allocator gives it a scratch register when no call lies between the stores, a saved one from four stores on
+        /// (NColBenefitOfUsesInRange; probes fz/c.cpp s, t, u).  Constants that stayed in two such instructions are floats then.  Through a pointer both kinds are the same integer.
+        /// Only inside an object whose address is taken or that is read as a whole: an argument on the stack keeps its type.  Probes fz/z.cpp a_, b_, e_.  Option fimm</summary>
+        bool floatzero(long k) {
+            if (_fimm is null) {
+                _fimm = [];
+                if (!on("fimm")) return false;
+                Lst<long> Z = [], F = []; Lst<(long lo, long n)> objects = [];
+                foreach (var b in fn.blocks)
+                    for (long j = b.start; j < b.end; j++) {
+                        var x = ins[j];
+                        if (x.ops.Count == 0) continue;
+                        if (x.ops.Count == 2 && x.ops[1].k == "m" && soff(x.ops[1], j) is long o && (x.mn == "lea" || x.ops[1].w >= 64)) objects.Add((o, x.mn == "lea" ? 64 : fdiv(x.ops[1].w, 8)));
+                        if (x.mn != "mov" || x.ops[0].k != "m" || x.ops[1].k != "i" || x.ops[1].val != 0 || x.ops[0].w is not (32 or 64)) continue;
+                        if (fn.eh is not null && fn.eh.cell is not null && fn.eh.cell.Has(j)) continue;
+                        Z.Add(j);
+                    }
+                foreach (long j in Z) {
+                    var d = ins[j].ops[0];
+                    if (d.w != 32) continue;
+                    if (d.@base == "rip" || soff(d, j) is long o && any(objects, q => q.lo <= o && o < q.lo + q.n)) F.Add(j);
+                }
+                if (F.Count < 2) return false;
+                if (Z.Count >= 4 || !range(Z.Min(), Z.Max()).Any(j => ins[j].mn == "call")) _fimm = set(F);
+            }
+            return _fimm.Has(k);
         }
 
         // ---- truth values

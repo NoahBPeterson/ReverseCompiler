@@ -83,7 +83,7 @@ public static partial class rcsig {
                     long? @base = b == "rsp" ? rsp : b is not null && alias.TryGet(b, out long at) ? at : null;
                     if (@base is null || mn == "lea") continue;
                     long slot = @base.Value + o.mem.disp;
-                    bool wr = n == 0 && mn is "mov" or "movss" or "movsd" or "movaps" or "movups" or "movdqa" or "movdqu" or "movq" or "movd";
+                    bool wr = n == 0 && (mn is "mov" or "movss" or "movsd" or "movaps" or "movups" or "movdqa" or "movdqu" or "movq" or "movd" || mn is "and" or "or" && ops[1].type == capstone.X86_OP_IMM && ops[1].imm == (mn == "or" ? -1 : 0));
                     if (slot >= 0x28 && !wr) nstack = max(nstack, fdiv(slot - 0x28, 8) + 1);
                 }
                 if (mn is "call" or "jmp" || ins.group(capstone.CS_GRP_JUMP)) rr.Discard("rsp");
@@ -96,6 +96,15 @@ public static partial class rcsig {
                     rsp -= probe;                                                                                      // frame over one page: __chkstk leaves the arguments alone
                     addr += ins.size + 3;
                     continue;
+                }
+                if (mn is "call" or "jmp" && imported(ins) is { } known_as) {                                              // an import whose name tells its parameters reads those that nothing has set
+                    foreach (var (i, (kind, _)) in enumerate(from_pdb(known_as, on(known_as.Get("cls")) && !known_as.Bool("static")))) {
+                        if (known_as.List("params").Count > 0 && known_as.List("params")[-1L] == "void" && i >= known_as.List("params").Count - 1) break;      // `...`
+                        if (i >= 4) { if (mn == "jmp") nstack = max(nstack, i - 3); continue; }
+                        var r = kind == "x" ? rcfn.ARG_X[i] : rcfn.ARG_G[i]; if (!written.Has(r)) reads.Add(r);
+                    }
+                    if (mn == "jmp") break;
+                    written.Update(_ARGS); addr += ins.size; continue;
                 }
                 if (mn == "call") {
                     if (on(ops) && ops[0].type == capstone.X86_OP_IMM && depth < 2) {
@@ -147,6 +156,12 @@ public static partial class rcsig {
         return _LIVE[(va, depth)];
     }
 
+    /// <summary>the signature of the import a call or jump goes to, through its slot or the linker's jump to it; null: no import, or its name tells nothing</summary>
+    static Obj? imported(CsInsn ins) {
+        if (!on(ins.operands)) return null; var o = ins.operands[0];
+        long to = o.type == capstone.X86_OP_IMM ? o.imm : o.type == capstone.X86_OP_MEM && o.mem.index == 0 && o.mem.@base != 0 && ins.reg_name(o.mem.@base) == "rip" ? ins.address + ins.size + o.mem.disp : 0;
+        return to != 0 && rcpe.called(to) is { } n ? named(n) : null;
+    }
     /// <summary>['r' | 'x' | '?'] per argument position from a live-in set</summary>
     // rcsig.py:159
     public static Lst<string> kinds_from_live(Set<string> reads, long nstack) {
@@ -195,6 +210,21 @@ public static partial class rcsig {
         }
         return @out;
     }
+
+    static readonly Rx BYVALUE = re.compile(@"\b(?:class|struct|union) [^*&]*$");
+    static readonly Dict<string, Obj?> _NAMED = new();
+    /// <summary>the parameters and the return type of an imported C++ function: its decorated name holds them.  A C name is looked up in the list of the runtime library (rccrt).  Null for another C name, for data, and for a function that returns a class by value
+    /// (whether the caller hands over a place for the result depends on the class)</summary>
+    public static Obj? named(string n) {
+        lock (_NAMED) if (_NAMED.TryGet(n, out var known)) return known;
+        var r = n.StartsWith("?") ? rcext.prototype(n) : env("RC_CRT") == "0" ? null : rccrt.of(n);
+        if (r is not null && n.StartsWith("?") && BYVALUE.search(rcext.undecorate(n).Partition("__cdecl").Item1.Strip()) is not null) r = null;
+        lock (_NAMED) return _NAMED[n] = r;
+    }
+
+    static readonly Set<string> VOIDS = ["free", "_aligned_free", "qsort", "srand", "longjmp", "exit", "_exit", "abort"];
+    /// <summary>is the function at va an import that returns nothing, by its decorated name or as a runtime function?</summary>
+    public static bool novalue(long va) => rcpe.called(va) is { } n && (VOIDS.Has(n) || named(n) is { } s && s.StrOr("ret") == "void");
 
     /// <summary>{address: number of fixed parameters} of the functions declared with `...`, read from their own bodies
     /// 

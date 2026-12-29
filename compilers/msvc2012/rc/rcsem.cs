@@ -1104,6 +1104,8 @@ public static partial class rcsem {
             _bin(x, "ror");
         }
 
+        public void i_bswap(rcfn.Ins x) => wg(x.ops[0].reg, x.ops[0].w, new("bswap", [rg(x.ops[0].reg, x.ops[0].w)], x.ops[0].w, "i", default, k));
+
         // rcsem.py:1031
         public void i_imul(rcfn.Ins x) {
             var o = x.ops;
@@ -1852,7 +1854,7 @@ public static partial class rcsem {
         put((s, x) => s.i_nop(x), "nop"); put((s, x) => s.i_mov(x), "mov", "movabs"); put((s, x) => s.i_movzx(x), "movzx"); put((s, x) => s.i_movsx(x), "movsx", "movsxd");
         put((s, x) => s.i_cdqe(x), "cdqe"); put((s, x) => s.i_cwde(x), "cwde"); put((s, x) => s.i_cdq(x), "cdq"); put((s, x) => s.i_cqo(x), "cqo");
         put((s, x) => s.i_lea(x), "lea"); put((s, x) => s.i_add(x), "add"); put((s, x) => s.i_sub(x), "sub"); put((s, x) => s.i_and(x), "and"); put((s, x) => s.i_or(x), "or"); put((s, x) => s.i_xor(x), "xor");
-        put((s, x) => s.i_shl(x), "shl", "sal"); put((s, x) => s.i_shr(x), "shr"); put((s, x) => s.i_sar(x), "sar"); put((s, x) => s.i_rol(x), "rol"); put((s, x) => s.i_ror(x), "ror");
+        put((s, x) => s.i_shl(x), "shl", "sal"); put((s, x) => s.i_shr(x), "shr"); put((s, x) => s.i_sar(x), "sar"); put((s, x) => s.i_rol(x), "rol"); put((s, x) => s.i_ror(x), "ror"); put((s, x) => s.i_bswap(x), "bswap");
         put((s, x) => s.i_imul(x), "imul"); put((s, x) => s.i_mul(x), "mul"); put((s, x) => s.i_idiv(x), "idiv"); put((s, x) => s.i_div(x), "div"); put((s, x) => s.i_inc(x), "inc"); put((s, x) => s.i_dec(x), "dec");
         put((s, x) => s.i_neg(x), "neg"); put((s, x) => s.i_not(x), "not"); put((s, x) => s.i_cmp(x), "cmp"); put((s, x) => s.i_test(x), "test"); put((s, x) => s.i_bt(x), "bt"); put((s, x) => s.i_btr(x), "btr");
         put((s, x) => s.i_bts(x), "bts"); put((s, x) => s.i_btc(x), "btc"); put((s, x) => s.i_sbb(x), "sbb"); put((s, x) => s.i_push(x), "push"); put((s, x) => s.i_pop(x), "pop");

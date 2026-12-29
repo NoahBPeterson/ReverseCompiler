@@ -282,6 +282,12 @@ public static partial class rccmp {
                 continue;
             }
             if (gt is null || sym is null) return false;
+            if (obj is not null && (sym.name.StartsWith("?$S", "??__F") || sym.name == "atexit" && _sym_addr(sym) is null)) {                                            // the guard of local statics and their exit functions: one name, one address
+                if (obj.bound.TryGet(sym.name, out var at0)) { if (at0 != gt.Value - add) return false; }
+                else if (any(obj.bound.Items, q => q.v == gt.Value - add)) return false;
+                else obj.bound[sym.name] = gt.Value - add;
+                continue;
+            }
             a = _sym_addr(sym);
             if (a is not null) {
                 if (gt.Value == (Int)a.Value + add) continue;                                                           // our addend sits in the field (0 or an offset)
@@ -315,6 +321,7 @@ public static partial class rccmp {
     public static Res compare(Lst<GI> G, Lst<GI> O, rccoff.Obj? obj = null) {
         Lst<string> a = new(G.Select(g => g.key));
         Lst<string> b = new(O.Select(o => o.key));
+        obj?.bound.Clear();
         var sm = new SequenceMatcher<string>(a, b, autojunk: false);
         var ops = sm.get_opcodes();
         Dict<long, long> gmap = new();

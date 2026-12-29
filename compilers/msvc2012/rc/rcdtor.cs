@@ -140,6 +140,32 @@ public static partial class rcdtor {
     public static readonly Rx STORE = re.compile(@"^(\*\((?:volatile )?(\w+)\*\)(.*?)|(\w+)((?:\.\w+)*)) = (.*);$");
     static readonly Rx RETURN = re.compile(@"^return\b ?(.*?);$"), JUMP = re.compile(@"^(?:goto|break|continue)\b|^L\d+:");
 
+    /// <summary>the parts of a condition at its top level, split at op (" && " or " || ")</summary>
+    static Lst<string> parts(string c, string op) {
+        Lst<string> @out = []; long d = 0, k = 0;
+        for (long j = 0; j < c.Length; j++) {
+            d += depth(c.At(j));
+            if (d == 0 && c.StartsAt(op, j)) {
+                @out.Add(c.Cut(k, j));
+                k = j + op.Length;
+            }
+        }
+        return @out + new Lst<string> { c.Cut(k) };
+    }
+    /// <summary>the tests of a condition with their calls in the order RdrShortCircuit makes them: a call behind && or || runs only when the parts in front of it let it, so
+    /// `if (p && p->v()) X` and `if (p) { c = p->v(); if (c) X }` give the same nodes</summary>
+    static Lst<Node> tests(string c, Lst<Node> A, Lst<Node> B, Dict<string, string> slot, long t, string h) {
+        c = c.Strip();
+        while (c.StartsWith('(') && close(c, 0) == c.Length - 1) c = c.Cut(1, -1).Strip();
+        var P = parts(c, " || ");
+        bool or = P.Count > 1;
+        if (!or) P = parts(c, " && ");
+        if (P.Count == 1 || !on("short") || !P.Cut(1).Any(x => calls(x, slot).Count > 0))
+            return calls(c, slot).Select(e => new Node("E", t, h, e)).ToLst() + new Lst<Node> { new Node("I", t, c, null, A, B) };
+        var rest = tests((or ? " || " : " && ").Join(P.Cut(1)), A, B, slot, t, h);
+        return or ? tests(P[0], A, rest, slot, t, h) : tests(P[0], rest, B, slot, t, h);
+    }
+
     /// <summary>statements -> nodes; mine(address text) = a store there hits the object</summary>
     // rcdtor.py:134
     public static Lst<Node> nodes(Lst<Nd> L, Func<string, bool> mine, Dict<string, string> slot, long? top = null) {
@@ -163,8 +189,12 @@ public static partial class rcdtor {
             else if (n is { block: true }) {
                 string h = n.h;
                 if (h.StartsWith("if (") && h.EndsWith(") {")) {
-                    foreach (var c in calls(h.Cut(3, -1), slot)) @out.Add(new Node("E", t, h, c));
-                    @out.Add(new Node("I", t, h.Cut(4, -3), null, nodes(n.b!, mine, slot, t), nodes(n.e ?? [], mine, slot, t)));
+                    var (A, B) = (nodes(n.b!, mine, slot, t), nodes(n.e ?? [], mine, slot, t));
+                    if (h.Contains("&&") || h.Contains("||")) @out.Extend(tests(h.Cut(4, -3), A, B, slot, t, h));
+                    else {
+                        foreach (var c in calls(h.Cut(3, -1), slot)) @out.Add(new Node("E", t, h, c));
+                        @out.Add(new Node("I", t, h.Cut(4, -3), null, A, B));
+                    }
                 }
                 else {
                     var b = nodes(n.b!, mine, slot, t);
@@ -196,6 +226,9 @@ public static partial class rcdtor {
     static bool isnode(Val x) => x.Is<Node>();
     static Node node(Val x) => x.As<Node>()!;
 
+    /// <summary>nothing the optimizer has to keep: a plain assignment, or a test with nothing else in its arms (Body.prune leaves both out of the destructor)</summary>
+    static bool idle(Node n) => n.kind is "P" or "O" || n.kind == "I" && on("idle") && n.A.All(idle) && n.B.All(idle);
+
     /// <summary>T (the destructor) against M from i on: yields (index behind the copy, trace)</summary>
     // rcdtor.py:186
     public static IEnumerable<(long, Lst<Tup>)> seq(Lst<Node> T, Lst<Node> M, long i, Lst<Tup> tr, long depth = 0) {
@@ -205,7 +238,7 @@ public static partial class rcdtor {
             yield break;
         }
         long j = i;
-        while (j < M.Count && M[j].kind is "P" or "O") j++;
+        while (j < M.Count && idle(M[j])) j++;
         var t = T[0]; var m = j < M.Count ? M[j] : null;
         if (t.kind == "E") {
             if (m is not null && m.kind == "E" && same(t.ev!.Value, m.ev!.Value))
@@ -229,7 +262,7 @@ public static partial class rcdtor {
     // rcdtor.py:212
     public static IEnumerable<Lst<Tup>> full(Lst<Node> T, Lst<Node> M, Lst<Tup> tr, long depth) {
         foreach (var (i, x) in seq(T, M, 0, tr, depth)) {
-            var R = M.Cut(i).Where(n => n.kind is not ("P" or "O")).ToLst();
+            var R = M.Cut(i).Where(n => !idle(n)).ToLst();
             if (R.Count == 0 || R.Count == 1 && R[0].kind is "R" or "J") yield return x + R.Cut(null, 1).Select(q => new Tup("left", q.tx)).ToLst();
         }
     }

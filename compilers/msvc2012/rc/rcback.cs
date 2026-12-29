@@ -9,28 +9,118 @@ public static class rcback {
     /// <summary>one change: what, the two instructions it names, the accesses it is about</summary>
     public sealed record Change(string what, At a, At b, Lst<At> group);
     /// <summary>one stretch of the scheduler: the changes of which each is enough; or those that are needed together</summary>
-    public sealed class Stretch { public Lst<Change> any = [], all = []; public long size; }
+    public sealed class Stretch { public Lst<Change> before = [], any = [], all = []; public long size, from, to = -1; public string why = ""; public bool still; }
 
-    /// <summary>the scheduler asked backwards for a text that has the instructions of the function in another order; null = nothing can be said (other instructions), empty = the order is right</summary>
-    public static Lst<Stretch>? order(string text, IEnumerable<string> flags, rccmp.Res r) {
-        static bool filler(rccmp.GI g) => g.mn == "int3" || g.mn.StartsWith("nop"); var O = r.O!.Where(g => !filler(g)).ToList(); var G = r.G!.Where(g => !filler(g)).ToList(); if (O.Count != G.Count) return null;
-        var where = new Dictionary<string, Queue<int>>(); for (int i = 0; i < G.Count; i++) { if (!where.TryGetValue(G[i].key, out var q)) where[G[i].key] = q = new(); q.Enqueue(i); }
-        var to = O.Select(g => where.TryGetValue(g.key, out var q) && q.Count > 0 ? q.Dequeue() : -1).ToList(); if (to.Contains(-1)) return null; Lst<Stretch>? found = null;
-        var t = new rctrace.Tracer(); bool done = false;
-        t.on(0x100bf7e0, (q, c) => {
-            if (done) return 1; var m = new Mem(q, c); if (q.cstr(q.u32(q.u32(m.func) + 4), 400) != "rt_fn") return 1; done = true;
-            try {
-                var keep = m.mark(); Schedule.run(m); LoFinalRunAtEnd.run(m); var L = m.list().Where(x => x.instr).Select(x => x.p).ToList(); m.reset(keep); if (L.Count != O.Count) return 1;
-                var rank = new Dictionary<long, long>(); for (int i = 0; i < L.Count; i++) rank[L[i]] = to[i]; var w = new ScheduleWhy(m, rank); w.run(); found = [];
-                At at(long p) { var x = m.tu(p); var o = x.dsts().Where(z => z.kind == 6).Cast<Tu?>().FirstOrDefault(); bool st = o is not null; o ??= x.srcs().Where(z => z.kind == 6).Cast<Tu?>().FirstOrDefault(); return new(x.line, o?.disp ?? 0, st, o is not null); }
-                Change of(ScheduleWhy.Fact f) => new(f.what, at(f.a), at(f.b), new(f.group.Select(at)));
-                foreach (var z in w.answers) found.Add(new Stretch { any = new(z.alone.Select(of)), all = z.solved ? new(z.facts.Select(of)) : [], size = z.size });
-            } catch (Exception e) when (e is NotImplementedException or MemoryError) { }
-            return 1;
-        }, (q, c, s) => { });
-        t.run(text, new Lst<string>(flags), timeout: 60); return found;
+    static readonly Rx SP = re.compile(@"\[rsp(?: \+ (?:0x[0-9a-f]+|\d+))?");
+    /// <summary>the instruction without the names of its registers and without places in the frame: the scheduler's order does not depend on them (it runs before the frame is laid out, its weights ask for the class only)</summary>
+    static string blind(rccmp.GI g) => rcread.REG.sub(m => m.g(0) is var z && z.StartsWith("xmm") ? "X" : z == "rsp" ? z : z[0] == 'r' && !char.IsLetter(z[^1]) || z.Length == 3 && z[0] == 'r' ? "Q" : z[0] == 'e' || z[^1] == 'd' ? "D" : z[^1] is 'l' or 'h' or 'b' ? "B" : "W", SP.sub("[rsp", g.key));
+    /// <summary>why `order` had nothing to say</summary>
+    public static string WHY = "";
+    static bool filler(rccmp.GI g) => g.mn == "int3" || g.mn.StartsWith("nop");
+
+    /// <summary>which instructions of the function a run of ours stands for.  The two lists are aligned on `blind`; the run i0..i1 of ours lies between two aligned places (a stretch ends at labels, jumps and calls), and what the
+    /// function has between them has to be the same instructions in any order</summary>
+    sealed class Pairs {
+        readonly Lst<rccmp.GI> O, G; readonly Lst<string> o, g; readonly Lst<(string tag, long i1, long i2, long j1, long j2)> ops;
+        public Pairs(Lst<rccmp.GI> O, Lst<rccmp.GI> G) { (this.O, this.G) = (O, G); o = new(O.Select(blind)); g = new(G.Select(blind)); ops = new SequenceMatcher<string>(o, g, autojunk: false).get_opcodes(); }
+        /// <summary>the place in the function in front of our instruction i; behind = the side of a gap that counts</summary>
+        long? place(long i, bool behind) {
+            foreach (var q in behind ? ops : ops.AsEnumerable().Reverse()) if (q.tag == "equal" && q.i1 <= i && i <= q.i2) return q.j1 + (i - q.i1);
+            return i == 0 ? 0 : i == O.Count ? G.Count : null;
+        }
+        /// <summary>(the run in the function, for each of its instructions ours)</summary>
+        public (long, long, Lst<long>)? run(long i0, long i1) {
+            // in front: the end of the aligned part that stops at i0; behind: the beginning of the one that starts at i1
+            if (place(i0, true) is not long j0 || place(i1, false) is not long j1 || j1 - j0 != i1 - i0) return null;
+            var free = range(i0, i1).ToLst(); var of = new Lst<long>();
+            for (long j = j0; j < j1; j++) of.Add(-1);
+            foreach (bool exact in new[] { true, false }) for (long j = j0; j < j1; j++) {
+                if (of[j - j0] >= 0) continue;
+                long k = next(free.Where(i => exact ? O[i].key == G[j].key : o[i] == g[j]), -1); if (k < 0) { if (exact) continue; return null; }
+                of[j - j0] = k; free.Remove(k);
+            }
+            return (j0, j1, of);
+        }
     }
 
+    static readonly Lst<string> LOW = ["a", "c", "d", "b", "sp", "bp", "si", "di"];
+    /// <summary>(xmm, number of the register) of a register's name</summary>
+    static (bool, long)? number(string n) {
+        if (n.StartsWith("xmm")) return (true, long.Parse(n[3..])); if (n[0] == 'r' && n.Length > 1 && char.IsDigit(n[1])) return (false, long.Parse(new string([.. n.Skip(1).TakeWhile(char.IsDigit)])));
+        string k = n.Length == 3 && n[0] is 'r' or 'e' && n.Length == 3 ? n[1..] : n; long i = LOW.IndexOf(k); if (i < 0) i = LOW.IndexOf(k[..1]) is var j && j < 4 && k.Length == 2 && k[1] is 'x' or 'l' or 'h' ? j : -1; if (i < 0 && k.Length == 3) i = LOW.IndexOf(k[..2]); return i < 0 ? null : (false, i);
+    }
+    /// <summary>which register of the function stands where ours has one, in one instruction; null when that is not one for one</summary>
+    static Dictionary<(bool, long), long>? renamed(rccmp.GI o, rccmp.GI g) {
+        var A = rcread.REG.findall(o.ops); var B = rcread.REG.findall(g.ops); if (A.Count != B.Count) return null; var D = new Dictionary<(bool, long), long>();
+        foreach (var (a, b) in A.Zip(B)) { if (number((string)a) is not { } x || number((string)b) is not { } y || x.Item1 != y.Item1) return null; if (D.TryGetValue(x, out long was) && was != y.Item2) return null; D[x] = y.Item2; }
+        return D;
+    }
+
+    /// <summary>the function itself, plain or as a member of the class it was written into (rcobj)</summary>
+    static readonly Rx OURS = re.compile(@"^(rt_fn|\?rt_fn@.*|\?\?[01]rt_fn@@.*|\?FUN_[0-9a-f]+@rt_fn@@.*)$");
+    /// <summary>a line of the text the compiler saw -> the line of the same statement in the flat text; 0 = none (a class around the function holds it)</summary>
+    static Func<long, long> lines(string flat, string up) {
+        if (flat == up) return x => x; static string norm(string x) => x.Replace("this", "a0").Strip(); var s = new rcread.Src(flat); var u = new rcread.Src(up); var to = new Dictionary<long, long>();
+        foreach (var q in new SequenceMatcher<string>(new Lst<string>(u.body.Select(norm)), new Lst<string>(s.body.Select(norm)), autojunk: false).get_opcodes()) if (q.tag == "equal") for (long k = 0; k < q.i2 - q.i1; k++) to[q.i1 + k + 2 + u.decl.Count] = q.j1 + k + 2 + s.decl.Count;
+        return x => to.GetValueOrDefault(x);
+    }
+
+    /// <summary>the scheduler asked backwards for a text that has the instructions of a stretch in another order, whatever else differs in the function (registers, frame, other stretches); null = nothing can be said, empty = the order is right</summary>
+    public static Lst<Stretch>? order(string text, IEnumerable<string> flags, rccmp.Res r, long va = 0, double seconds = 6) {
+        Lst<rccmp.GI> O = new(r.O!.Where(g => !filler(g))), G = new(r.G!.Where(g => !filler(g))); var P = new Pairs(O, G); Lst<Stretch>? found = null;
+        WHY = "function not met"; var t = new rctrace.Tracer(); bool done = false; string up = va != 0 ? rcobj.raised(text, va) : text; var line = lines(text, up);
+        // /EHsc: a function with C linkage does not throw, the states around a call to it would go; the batch that made `r` compiles without it too
+        up = rcbatch.linked(up);
+        t.on(0x100bf7e0, (q, c) => {
+            if (done) return 1; var m = new Mem(q, c); string me = q.cstr(q.u32(q.u32(m.func) + 4), 400); if (env("SW_SAY") == "1") Console.Error.WriteLine("function " + me); if (!OURS.Is(me)) return 1; done = true;
+            try {
+                var keep = m.mark(); Schedule.run(m); LoFinalRunAtEnd.run(m); var L = m.list().Where(x => x.instr && x.op < 0x4f5).Select(x => x.p).ToList(); m.reset(keep); if (L.Count != O.Count) { if (env("SW_SAY") == "1") { foreach (long p in L) Console.Error.WriteLine($"  list {m.tu(p).op:x}"); foreach (var g in O) Console.Error.WriteLine($"  text {g.mn} {g.ops}"); } WHY = $"list: {(L.Count > O.Count ? "more" : "fewer")} than the text has"; return 1; }
+                var pos = new Dictionary<long, long>(); for (int i = 0; i < L.Count; i++) pos[L[i]] = i; var clock = System.Diagnostics.Stopwatch.StartNew(); var where = new Dictionary<long, (long, long)>(); var there = new Dictionary<long, rccmp.GI>();
+                List<long>? wanted(List<long> made) {
+                    if (made.Count == 0 || !made.All(pos.ContainsKey)) return null; var I = made.Select(p => pos[p]).Order().ToList(); if (I[^1] - I[0] != I.Count - 1 || P.run(I[0], I[^1] + 1) is not { } z) return null;
+                    foreach (long p in made) where[p] = (z.Item1, z.Item2); foreach (var (i, j) in z.Item3.Select((i, j) => (i, j))) there[L[(int)i]] = G[z.Item1 + j]; return z.Item3.Select(i => L[(int)i]).ToList();
+                }
+                var w = new ScheduleWhy(m, []) { ask = wanted, enough = () => clock.Elapsed.TotalSeconds > seconds, registers = p => there.TryGetValue(p, out var y) ? renamed(O[pos[p]], y) : null }; w.run(); found = [];
+                if (env("SW_SAY") == "1") foreach (var z in w.answers) {
+                    string name(long p) => pos.TryGetValue(p, out long k) ? $"{O[k].mn} {O[k].ops}" + (there.TryGetValue(p, out var y) ? $" => {y.ops}" : "") : $"mark {m.tu(p).op:x}"; Console.Error.WriteLine($"stretch {z.size}, right {z.right}, solved {z.solved}, why {z.left}, tries {z.tries}");
+                    foreach (var (k, L1) in new[] { ("before", z.before), ("alone", z.alone), ("facts", z.facts) }) foreach (var fa in L1) Console.Error.WriteLine($"  {k} {fa.what}: {name(fa.a)} | {name(fa.b)}");
+                }
+                At at(long p) { var x = m.tu(p); var o = x.dsts().Where(z => z.kind == 6).Cast<Tu?>().FirstOrDefault(); bool st = o is not null; o ??= x.srcs().Where(z => z.kind == 6).Cast<Tu?>().FirstOrDefault(); return new(line(x.line), o?.disp ?? 0, st, o is not null); }
+                Change of(ScheduleWhy.Fact f) => new(f.what, at(f.a), at(f.b), new(f.group.Select(at)));
+                foreach (var z in w.answers) { var (g0, g1) = where.GetValueOrDefault(z.first.p); found.Add(new Stretch { before = new(z.before.Select(of)), any = new(z.alone.Select(of)), all = z.solved ? new(z.facts.Select(of)) : [], size = z.size, why = z.left, still = z.still, from = g1 > g0 ? G[g0].addr : 0, to = g1 > g0 ? G[g1 - 1].addr : -1 }); }
+            } catch (Exception e) when (e is NotImplementedException or MemoryError) { WHY = errname(e) + ": " + e.Message.Cut(0, 60); }
+            return 1;
+        }, (q, c, s) => { });
+        t.run(up, new Lst<string>(flags), timeout: 60); return found;
+    }
+
+    /// <summary>the order put right as long as it helps: (rows, text, what went in, texts compiled).  Each round asks the scheduler once, compiles the answers, takes for every stretch the one that leaves the fewest rows there, and the best text of all</summary>
+    public static (long, string, Lst<string>, long) settle(string text, Lst<string> flags, long va, long size, rccmp.Res r, long rounds = 3) {
+        long d = rcread.dist(r), n = 0; Lst<string> log = [];
+        for (long k = 0; k < rounds && 0 < d && d < 1 << 20; k++) {
+            var S = order(text, flags, r, va); if (S is null || S.Count == 0) break; var s0 = new rcread.Src(text); if (s0.text() != text) break;
+            // what the registers ask for goes in front of every answer
+            var V = S.Select(z => new Lst<Change>(z.before.Where(c => c.a.line != c.b.line && c.a.line > 0 && c.b.line > 0).DistinctBy(c => (c.a.line, c.b.line)))).ToList();
+            var U = S.Select(z => new Lst<Change>((z.any.Count > 0 ? z.any : z.all).Where(c => write(s0, c) is not null).Take(z.any.Count > 0 ? 8 : 9))).ToList(); if (U.All(u => u.Count == 0) && V.All(u => u.Count == 0)) break;
+            string with(Func<int, long> pick) {                // the last stretch first, so that the lines of the others stay
+                var s = s0; foreach (int i in Enumerable.Range(0, S.Count).OrderByDescending(i => V[i].Concat(U[i]).Select(c => Math.Max(c.a.line, c.b.line)).DefaultIfEmpty(0).Max())) { long j = pick(i); if (j < 0) continue; foreach (var c in V[i]) s = shifted(s0, s, c) ?? s; if (U[i].Count == 0) continue; foreach (var c in S[i].any.Count > 0 ? [U[i][Math.Min(j, U[i].Count - 1)]] : U[i]) s = shifted(s0, s, c) ?? s; }
+                return s.text();
+            }
+            long wide = Enumerable.Range(0, S.Count).Max(i => S[i].any.Count > 0 && U[i].Count > 0 ? U[i].Count : Math.Min(1, U[i].Count + V[i].Count)); var T = new Lst<string>(range(wide).Select(j => with(_ => j)));
+            var R = rcbatch.run(new(T.Select((t, i) => ((Val)(long)i, t, va, size))), flags); n += T.Count;
+            long rows(rccmp.Res x, Stretch z) => x.ok != true ? 1 << 20 : x.diff.Sum(q => (long)q.G.Count(g => z.from <= g.addr && g.addr <= z.to));
+            var best = Enumerable.Range(0, S.Count).Select(i => { long keep = rows(r, S[i]); var b = range(wide).Select(j => (rows(R[j], S[i]), j)).Min(); return b.Item1 < keep ? b.j : -1; }).ToList(); string mix = with(i => best[i]);
+            var X = T.Select((t, i) => (rcread.dist(R[(long)i]), t, R[(long)i])).ToList(); if (mix != text && !T.Contains(mix)) { var y = rcbatch.run([((Val)0L, mix, va, size)], flags)[0L]; n++; X.Insert(0, (rcread.dist(y), mix, y)); }
+            var (e, t1, r1) = X.MinBy(q => q.Item1); if (e >= d) break; (d, text, r) = (e, t1, r1); log.Add($"scheduler {S.Count(z => z.any.Count + z.all.Count > 0)} of {S.Count}");
+        }
+        return (d, text, log, n);
+    }
+
+    /// <summary>what stays open in a text: per stretch the reason (the scheduler's rule at the first instruction it takes otherwise), and whether an answer was there that could not be written</summary>
+    public static Lst<string> open(string text, Lst<string> flags, rccmp.Res r, long va) {
+        if (order(text, flags, r, va) is not { } S) return ["no list: " + WHY]; var s0 = new rcread.Src(text);
+        return new(S.Select(z => (z.still ? "UNSCHEDULED " : "") + (z.before.Count > 0 ? "registers+" : "") + (z.why == "registers" ? "" : z.any.Count + z.all.Count == 0 ? "open: " : (z.any.Count > 0 ? z.any : z.all).Any(c => write(s0, c) is not null) ? "answer does not hold: " : "not written: " + string.Join("+", z.any.Concat(z.all).Select(c => c.what).Distinct().Order()) + ": ") + z.why));
+    }
     static long row(Src s, long line) => line - 2 - s.decl.Count is var i && i >= 0 && i < s.body.Count ? i : -1;
     /// <summary>the accesses of the group go through a new pointer</summary>
     static Src? own(Src s, Lst<At> group) {

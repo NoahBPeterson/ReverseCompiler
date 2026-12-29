@@ -70,7 +70,7 @@ public static partial class rcobj {
 
     // rcobj.py:88
     public class State {
-        /// <summary>none, ptr, obj, delete, returned, body, empty</summary>
+        /// <summary>none, ptr, obj, delete, returned, body, empty, vbase = a virtual base, destroyed when the bit n of the cell place is set (a constructor), guard = the bit n of the guard glob of a local static object</summary>
         public string kind = "none";
         /// <summary>the state behind the action; the address of the function that destroys; what is added to the pointer</summary>
         public long to; public string? call; public long add;
@@ -78,6 +78,7 @@ public static partial class rcobj {
         public Val cell;
         public long? place; public long n, glob;
 
+        static readonly Rx GUARD = re.compile(@"^(and|btr) eax, (0x[0-9a-f]+|\d+)$");
         static readonly Rx FIXED = re.compile(@"^lea rcx, \[rip [+-] 0x[0-9a-f]+\]$"), RIP = re.compile(@"\[rip ([+-]) (0x[0-9a-f]+)\]");
         // rcobj.py:89
         public State(long to, long act, long depth) {
@@ -100,11 +101,20 @@ public static partial class rcobj {
                 (kind, place, cell, call) = ("delete", C[0], C[1], g);
             else if (T.Count > 0 && T[0].StartsWith("mov eax, dword") && T.Contains("test eax, eax") && on(g) && C.Count >= 3 && T[-2].StartsWith("mov rcx, qword"))
                 (kind, cell, call) = ("returned", C[-1], g);
+            else if (T.Count > 4 && T[0].StartsWith("mov eax, dword") && T.Contains("test eax, eax") && on(g) && C.Count >= 3 && T[-2].StartsWith("add rcx, ") && T[-3].StartsWith("mov rcx, qword"))
+                (kind, place, cell, call, add, n) = ("vbase", C[0], C[-1], g, int64(T[-2].Words()[-1], 0), int64(T.First(t => t.StartsWith("and eax, ")).Words()[-1], 0));
             else if (T.Count > 0 && on(g) && FIXED.Is(T[0]) && (T.Count == 2 || T.Count == 3 && T[1].StartsWith("add rcx, "))) {
                 var r = next(rows.Where(r => str(r).Contains("lea rcx")));                                     // a base or member of a global object
                 var m = RIP.search(T[0])!;
                 (kind, cell, call, add) = ("ptr", "g", g, rceh.added(rows));
                 glob = r.addr + 7 + int64(m.g(2), 16) * (m[1] == "+" ? 1 : -1);
+            }
+            else if (T.Count == 3 && GUARD.match(T[1]) is { } mk && T[0].StartsWith("mov eax, dword ptr [rip ") && T[2].StartsWith("mov dword ptr [rip ")) {
+                var r = next(rows.Where(r => str(r).Contains("mov eax, dword ptr [rip")));                        // the guard of a local static object: its bit is taken back
+                var m = RIP.search(T[0])!;
+                (kind, call) = ("guard", null);
+                n = mk[1] == "and" ? ~int64(mk.g(2), 0) & 0xffffffff : 1L << (int)int64(mk.g(2), 0);
+                glob = r.addr + 6 + int64(m.g(2), 16) * (m[1] == "+" ? 1 : -1);
             }
         }
     }
@@ -157,6 +167,7 @@ public static partial class rcobj {
             env = null;
             held = new();
             tries = x is not null ? x.tries.ToDict(t => t.Item1, t => t) : new();
+            B = virtuals(B);
             tree = regions(rcscope.settle(rcalt.parse(older(B))), -1).Item1;
             if (rcdtor.on("split")) tree = split(tree);
             if (rcdtor.on("home")) tree = homed(tree);
@@ -174,6 +185,8 @@ public static partial class rcobj {
         }
 
         // ---- marks -> regions
+        /// <summary>cells an address was stored in since the last region that reads them began</summary>
+        readonly Set<long> renewed = [];
         // rcobj.py:156
         public Lst<long> up(long s) {
             Lst<long> @out = [];
@@ -194,6 +207,7 @@ public static partial class rcobj {
                     if (m is not null) {
                         long c = cells[int64(m.g(1), 16)];
                         pins[c] = m.g(2);
+                        renewed.Add(c);
                         held.SetDefault(c, () => []).Add(CASTS.sub("", m.g(2)));
                         continue;
                     }
@@ -224,6 +238,7 @@ public static partial class rcobj {
                     if (k != cur && (cur == -1 || up(k).Contains(cur))) {
                         var r = new Region(k);
                         r.at = S[k].kind == "ptr" && S[k].cell.IsInt ? pins.Get((long)S[k].cell) : null;
+                        if (S[k].cell.IsInt && renewed.Contains((long)S[k].cell)) { r.anew = true; renewed.Remove((long)S[k].cell); }
                         stack[-1].Add(r);
                         stack.Add(r.L);
                         inside.Add(k);
@@ -347,7 +362,7 @@ public static partial class rcobj {
         /// <summary>parameter types of a declared function</summary>
         // rcobj.py:303
         public Lst<string>? @params(string f) {
-            var m = re.search($@"(?m)^extern ""C"" (?:__declspec\(dllimport\) )?[\w ]+?\b{f}\((.*)\);$", "\n".Join(head));
+            var m = re.search($@"(?m)^extern ""C"" (?:__declspec\(dllimport\) )?(?:__declspec\(noalias\) )?[\w ]+?\b{f}\((.*)\);$", "\n".Join(head));
             return m is null ? null : arguments(m.g(1));
         }
 
@@ -475,7 +490,7 @@ public static partial class rcobj {
             foreach (var (j, (s, seg)) in enumerate(sub.Cut(1))) E.Add(outside(seg, me, s.add, j + 2 < sub.Count ? sub[j + 2].Item1.add : null));
             foreach (var (j, (s, segment)) in enumerate(sub)) {
                 var seg = segment;
-                long z = j + 1 < sub.Count ? sub[j + 1].Item1.add - s.add : 8;
+                long z = j + 1 < sub.Count ? sub[j + 1].Item1.add - s.add : vb is { } vq && me == "a0" ? vq.vbptr - s.add : 8;       // the bases end where the pointer to the virtual one lies
                 if (s.add < at || z <= 0) throw new Fail("bases out of order");
                 string after = "\n".Join(sub.Cut(j + 1).Select(x => flat(x.Item2)).Append(flat(own)).Append(shown(later)));
                 if (E[j] != 0) {
@@ -519,6 +534,7 @@ public static partial class rcobj {
             long i = 0;
             while (i < L.Count) {
                 var n = L[i];
+                if (n.block && @static(L, i, later) is { } st) { L = st; i += 1; continue; }
                 if (n.block) {
                     string z = flat(L.Cut(i + 1)) + "\n" + later;
                     if (!n.h.StartsWith("if (")) z = flat([n]) + "\n" + z;
@@ -586,7 +602,7 @@ public static partial class rcobj {
         public static readonly Rx COND = re.compile(@"^if \((?:\(s8\))?([av]\d+) != 0i64\) \{$");
 
         // rcobj.py:502
-        static readonly Rx NUMBERS = re.compile(@"^(?:(?:\(\w+\))?-?\d+(?:i64)?(?:, )?)*$");
+        static readonly Rx NUMBERS = re.compile(@"^(?:(?:\(\w+\))?-?\d+(?:u?i64)?(?:, )?)*$");
         /// <summary>`new C(args)` with an operator new of its own instead of `new ((void*)p) C(args)`: operator delete with the same extra parameters is the one the cleanup calls, and each of its
         /// arguments is kept in a cell.  A placement new keeps p twice (pointer and place), an ordinary one once.  Told by the bytes: one store of the pointer into the frame behind the call.  The
         /// allocation stands in front with constants as arguments and becomes the body of operator new.  Null: not this form (option RCOBJ_ordinary)</summary>
@@ -705,6 +721,12 @@ public static partial class rcobj {
                         else T = T.Cut(null, -1);
                     }
                 }
+                else if (t >= 0 && rcdtor.on("newp") && T.Count > 0 && T[-1].line && re.match($@"^{p} = (.*);$", T[-1].h) is { } own1 && CALLED.Is(own1.g(1)) &&
+                         CALL.match(own1.g(1) + ";") is { } mk && on(mk[4]) && CAST1.sub("", arguments(mk.g(4))[0]) == p) {
+                    // `p ? C(p, ..) : 0` (RdrQuestionOp 10112720) whose value goes into p itself: the arm of 0 needs no assignment, p is 0 there
+                    T = T.Cut(null, -1) + new Lst<Nd> { new Nd(own1.g(1) + ";") };
+                    res = p;
+                }
             }
             if (val is not null) {
                 string v = CAST1.sub("", val);
@@ -799,7 +821,7 @@ public static partial class rcobj {
             string fld = t.Contains("U_") ? "" : t + " o0;";
             if (fld == "" && re.search($@"(?m)^union {t} |^union \w*{v}\b", "\n".Join(head)) is not null) throw new Fail("object in a union");
             structs.Add(F("struct %s%s { %s %s __forceinline ~%s() { %s } };", c, fld != "" ? "" : " : " + t, fld, ctor, c, dtor(s)));
-            if (fld != "") body = body.Select(x => x.line ? new Nd(field(x.h, v)) : x).ToLst();
+            if (fld != "") body = each(body, h => field(h, v));
             if (any(L.Cut(null, b) + after, x => re.search($@"\b{v}\b", flat([x])) is not null)) throw new Fail("object used outside of its scope");
             used.Update(decl.Where(z => re.search($@"\b{v}(?:\[\d+\])?;$", z) is not null));
             var made = new Nd(F("%s %s%s;", c, v, args.Count > 0 ? "(" + ", ".Join(args) + ")" : ""));
@@ -825,7 +847,7 @@ public static partial class rcobj {
                     continue;
                 }
                 if (n.block) n = new Nd(n.h, leave(n.b!, k, dt), n.e is null ? null : leave(n.e, k, dt), n.z!);
-                else if (n is Region r) n = new Region(r.k, r.at) { L = leave(r.L, k, dt) };
+                else if (n is Region r) n = new Region(r.k, r.at) { anew = r.anew, L = leave(r.L, k, dt) };
                 @out.Add(n);
                 i += 1;
             }
@@ -880,7 +902,8 @@ public static partial class rcobj {
                 catch (Fail) { (type, par, swap) = (type0, par0, swap0); }
             }
             var L = tree;
-            if (any(S, s => s.cell == "g") && rcdtor.on("glob")) return globe(L);
+            if (vb is not null) return virtualbase(L);
+            if (any(S, s => s.cell == "g") && !any(S, s => s.kind == "guard") && rcdtor.on("glob")) return globe(L);
             var R = L.OfType<Region>().ToLst();
             bool old = any(regs(L), r => S[r.k].kind == "returned" && S[r.k].cell == 8);
             if (rcdtor.on("result") && any(regs(L), r => S[r.k].kind == "returned")) {
@@ -893,6 +916,9 @@ public static partial class rcobj {
                 try { return attempt(() => returned(L)); }
                 catch (Fail) { throw new Fail(why); }
             }
+            if (flag && !old && rcdtor.on("zero"))
+                try { return attempt(() => unthrown(L)); }
+                catch (Fail e) { if (env("RCOBJ_SAY") == "1") print("result without a state: " + e.Message); }
             if (old || flag) return returned(L);
             if (R.Count == 1 && S[R[0].k].kind == "ptr" && S[R[0].k].cell == 8 && par.Count > 0 && CASTS.sub("", on(R[0].at) ? R[0].at! : "a0") == "a0") return method(L);
             return write(L);
@@ -923,6 +949,7 @@ public static partial class rcobj {
         public Lst<Nd> method(Lst<Nd> L) {
             long i = next(range(L.Count).Where(j => L[j] is Region));
             var (N, own) = nest((Region)L[i], L.Cut(i + 1), "a0", 8);
+            copied = on(((Region)L[i]).at) && rcdtor.on("copied");
             var Q = N[0].Item2; bool hit = N[0].Item3;
             var K = Q.Where(q => !(q.line && ENDS.Is(q.h))).ToLst();
             if (K.Count > 0 && !any(N, x => x.Item3) && Q.Count > 0 && Q[-1] is { line: true, h: "return (s8)a0;" or "return a0;" } && !DELETES.Has(flat(K))) return inner(L, i, K);
@@ -931,12 +958,33 @@ public static partial class rcobj {
             if (L.Count > 0 && L[-1].line && ENDS0.Is(L[-1].h)) L = L.Cut(null, -1);
             (var M, var init, var kp, var args, own) = klass("rt_fn", L, "a0", 8, "");
             foreach (var (_, v) in zip(kp, args)) if (!others().Contains(v)) throw new Fail("a local in front of the bases");
+            if (copied) {                                     // expanded one level down, as a member
+                var (bp, ba, tx) = body(write(own), "a0", 0, "");
+                if (bp.Count == 0) {
+                    n += 1;
+                    string c = $"B{n}";
+                    structs.Add(F("struct %s { %s __forceinline %s(%s)%s { %s } };", c, " ".Join(M), c, ", ".Join(kp), init.Count > 0 ? " : " + ", ".Join(init) : "", tx));
+                    structs.Add(F("struct rt_fn { %s m0; rt_fn(%s); };", c, ", ".Join(par.Cut(1))));
+                    sig = F("rt_fn::rt_fn(%s) : m0(%s)", ", ".Join(par.Cut(1)), ", ".Join(args));
+                    return [];
+                }
+            }
             own = write(own);
             structs.Add(F("struct rt_fn { %s rt_fn(%s); };", " ".Join(M), ", ".Join(par.Cut(1))));
             sig = F("rt_fn::rt_fn(%s)%s", ", ".Join(par.Cut(1)), init.Count > 0 ? " : " + ", ".Join(init) : "");
             return own.Select(me).ToLst();
         }
 
+        /// <summary>does the cleanup code read a copy of `this` and not the parameter?  BuildArgMap 100b9e10 and ExamineInlinee 100bb180: the parameter of an expanded function is replaced by its argument when that is a
+        /// variable (`this` as the address of a base class at offset 0), any number of times, but an expression (`&this->member`) only when it is read once; else the expanded function gets a variable of its own.
+        /// The copy is stored behind the prologue, the parameter in front of it (MdmAdjustRegParams 1015d430): the member is a class whose constructor or destructor was expanded, the parameter a base class</summary>
+        bool copied;
+        /// <summary>the class c at the parameter p, as the object of a call that is expanded: a member of a class around it where the cleanup code reads a copy of the parameter (see copied)</summary>
+        public string through(string c, string p, Region r) {
+            if (!rcdtor.on("copied") || !on(r.at) || re.match(@"^a\d+$", p) is null) return $"(({c}*){p})->";
+            structs.Add(F("struct W%s { %s m0; W%s(); ~W%s(); };", c, c, c, c));
+            return $"((W{c}*){p})->m0.";
+        }
         /// <summary>a constructor whose state ends early: that of a base with a constructor of its own, expanded here; the state of
         /// the finished base covers only code that cannot throw, and the tables do not keep it</summary>
         // rcobj.py:781
@@ -952,8 +1000,9 @@ public static partial class rcobj {
                 }
             foreach (string v in args) if (!others().Contains(v)) throw new Fail("a local in front of the bases");
             structs.Add(F("struct %s { %s __forceinline %s(%s)%s { %s } };", c, " ".Join(M), c, ", ".Join(kp), init.Count > 0 ? " : " + ", ".Join(init) : "", tx));
-            structs.Add(F("struct rt_fn { %s m0; rt_fn(%s); };", c, ", ".Join(par.Cut(1))));
-            sig = F("rt_fn::rt_fn(%s) : m0(%s)", ", ".Join(par.Cut(1)), ", ".Join(args));
+            string f = copied || !rcdtor.on("based") ? "m0" : c;
+            structs.Add(F(f == "m0" ? "struct rt_fn { %s m0; rt_fn(%s); };" : "struct rt_fn : %s { rt_fn(%s); };", c, ", ".Join(par.Cut(1))));
+            sig = F("rt_fn::rt_fn(%s) : %s(%s)", ", ".Join(par.Cut(1)), f, ", ".Join(args));
             return write(K).Select(me).ToLst();
         }
 
@@ -984,7 +1033,8 @@ public static partial class rcobj {
         /// <summary>a destructor expanded in another function: `((T*)p)->~T();` (deleting destructors)</summary>
         // rcobj.py:823
         public Lst<Nd> @explicit(Lst<Nd> L, long i, string var, Val cell) {
-            var (N, own) = nest((Region)L[i], L.Cut(i + 1), var, cell);
+            var r0 = (Region)L[i];
+            var (N, own) = nest(r0, L.Cut(i + 1), var, cell);
             var rest = N[0].Item2;
             if (N[0].Item3) {                                 // behind the destructor's call: the caller's code
                 N[0] = (N[0].Item1, rest.Cut(null, 1), true);
@@ -1011,8 +1061,8 @@ public static partial class rcobj {
             if (p.Count > 0) throw new Fail("value for a destructor");
             n += 1;
             string c = $"T{n}";
-            structs.Add(F("struct %s { %s __forceinline ~%s() { %s } };", c, " ".Join(M), c, tx));
-            return write(L.Cut(null, i)) + [new Nd($"(({c}*){var})->~{c}();")] + write(rest);
+            structs.Add($"{outer(c, M)} __forceinline ~{c}() {{ {tx} }} }};");
+            return write(L.Cut(null, i)) + [new Nd($"{through(c, var, r0)}~{c}();")] + write(rest);
         }
 
         // rcobj.py:852
@@ -1045,17 +1095,39 @@ public static partial class rcobj {
                 string c = $"S{n}_FUN_{s.call!.Cut(2)}";
                 structs.Add(F("struct %s { char b[%d]; __forceinline ~%s() { %s } };", c, z, c, d));
                 if (s.add > at) M.Add($"char p{j}[{s.add - at}];");
-                M.Add($"{c} m{j};");
+                M.Add(j == 0 && s.add == 0 && !hit && shared(s, Q) ? $": {c}" : $"{c} m{j};");
                 at = s.add + z;
             }
             return M;
         }
 
+        /// <summary>the expanded destructor of a part at offset 0 has no `this` of its own: the cleanup code inside of it reads the same cell as the one around it.  Then the part is a base class: its address
+        /// is `this` itself, a plain variable, which takes the parameter's place (BuildArgMap 100b9e10, ExamineInlinee 100bb180); the address of a member is an expression and gets a variable</summary>
+        bool shared(State s, Lst<Nd> Q) {
+            if (!rcdtor.on("basedt")) return false;
+            Region? r = null;
+            foreach (var q in Q) if (q is Region x && S[x.k].kind == "ptr") { r = x; break; }
+            return r is not null && !r.anew && S[r.k].cell == s.cell;                 // stored a second time: a variable of its own that shares the cell
+        }
+
+        /// <summary>the head of a class with the parts M; a part `: C` is its base class</summary>
+        static string outer(string c, Lst<string> M) => M.Count > 0 && M[0].StartsWith(": ") ? $"struct {c} {M[0]} {{ {" ".Join(M.Cut(1))}" : $"struct {c} {{ {" ".Join(M)}";
+
         // rcobj.py:886
         public Lst<Nd> destructor(Lst<(long, Lst<Nd>, bool)> N, Lst<Nd> own) {
             var M = bases(N, "a0");
             while (own.Count > 0 && ends(own[-1])) own.Pop();
-            structs.Add(F("struct rt_fn { %s ~rt_fn(); };", " ".Join(M)));
+            if (copied) {
+                var (p, _, tx) = body(write(own), "a0", 0, "");
+                if (p.Count == 0) {
+                    n += 1;
+                    structs.Add($"{outer($"B{n}", M)} __forceinline ~B{n}() {{ {tx} }} }};");
+                    structs.Add(F("struct rt_fn { B%d m0; ~rt_fn(); };", n));
+                    sig = "rt_fn::~rt_fn()";
+                    return [];
+                }
+            }
+            structs.Add($"{outer("rt_fn", M)} ~rt_fn(); }};");
             sig = "rt_fn::~rt_fn()";
             return write(own).Select(me).ToLst();
         }
@@ -1133,6 +1205,7 @@ public static partial class rcobj {
                 var m = !D.Contains(d) ? re.search($@"\b{v}\b", tx) : null;
                 if (m is not null && !INNER.Has(tx.Cut(max(0, m.start() - 60), m.start()))) throw new Fail("object used outside of its scope");
             }
+            foreach (string v in _shared) (D, B) = inblock(D, B, v);
             var head = this.head.Where(h => !MARKS.Is(h)).ToLst();
             string s = on(sig) ? sig! : F("extern \"C\" %s rt_fn(%s)", ret, ", ".Join(par));
             return "\n".Join(head + structs + [s, "{"] + (D + B).Select(x => "    " + x).ToLst() + ["}"]) + "\n";

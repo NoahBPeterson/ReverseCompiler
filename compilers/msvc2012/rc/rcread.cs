@@ -228,7 +228,7 @@ public static partial class rcread {
         public Src(string? text = null) {
             if (text is null) return;
             var L = text.SplitBy("\n");
-            long i = next(range(L.Count).Where(k => (L[k].Contains(" rt_fn(") || L[k].Contains("::rt_fn(")) && !L[k].EndsWith(';')));
+            long i = next(range(L.Count).Where(k => (L[k].Contains(" rt_fn(") || L[k].Contains("::rt_fn(") || L[k].Contains("::~rt_fn(")) && !L[k].EndsWith(';')));
             head = L.Cut(null, i + 1);
             long j = i + 2;
             while (j < L.Count && LOCAL.Is(L[j]) && !L[j].Strip().StartsWith("return")) {
@@ -734,6 +734,25 @@ public static partial class rcread {
         return o;
     };
 
+    /// <summary>parameter v is a class object with one member (an iterator, a handle): its value is a part of an aggregate, no scalar of its own (NColPrioritizeCandidates 10184d70), and a store through
+    /// a pointer that was loaded itself may reach it</summary>
+    public static Alt wrappedarg(string v) => s => {
+        if (!s.formals().TryGet(v, out var T) || !(SCALAR.Contains(T) || T == "P") || any(s.body, x => x.Contains("&" + v))) return null;
+        string h = s.head[-1L]; var px = re.compile($@"\b(\w+) {v}\b"); if (px.search(h) is not { } m) return null;
+        var o = s.copy(); var rx = word(v);
+        o.head = s.head.Cut(0, -1) + [$"struct W_{v} {{ {m.g(1)} o; }};", px.sub($"W_{v} {v}", h)];
+        o.body = new(o.body.Select(x => rx.sub(v + ".o", x)));
+        return o;
+    };
+    /// <summary>a parameter of a class type, handed on by value to an expanded function: worked with through a copy.  The copy takes the parameter's place (MdmPackLocals), the parameter itself is not read any more</summary>
+    public static Alt copiedarg(string v) => s => {
+        if (!s.formals().TryGet(v, out var T) || !(T.StartsWith("U_") || T.StartsWith("W_")) || any(s.body, x => x.EndsWith($" = {v};"))) return null;
+        var o = s.copy(); var rx = word(v); string w = s.@new();
+        o.decl.Add($"{T} {w};");
+        o.body = [$"{w} = {v};", .. o.body.Select(x => rx.sub(w, x))];
+        return o;
+    };
+
     static readonly Rx FIELD = re.compile(@"^m(\d+)_(\d+)_(\d+)\.f$"), PLAIN = re.compile(@"^o\d+$");
     /// <summary>(offset, type) of the member f of the own object v</summary>
     // rcread.py:750
@@ -995,6 +1014,11 @@ public static partial class rcread {
         M.Extend(rcagg.alternatives(s));
         foreach (string v in defs)
             if (v[0] == 'v' && s.type(v) is var (T, arr) && (T is null || SCALAR.Contains(T) && !arr) && !any(B, ln => ln.Contains("&" + v))) M.Add(("object", "object " + v, wrapped(v)));
+        if (any(B, ln => ln.Contains("tgu()")) || s.formals().Values.Any(t => t.StartsWith("U_") || t.StartsWith("W_")))
+            foreach (var (v, _) in s.formals().Items) {
+                M.Add(("object", "class parameter " + v, wrappedarg(v)));
+                M.Add(("object", "copy of parameter " + v, copiedarg(v)));
+            }
         var many = new Dict<string, Set<long>>();
         foreach (var (i, a, b, k) in parts_of(s)) if (k != "call") many.SetDefault(B[i].Cut(a, b), () => []).Add(i);
         foreach (var (x, at) in many.Items) if (at.Count > 1) M.Add(("share", "share " + x.Cut(0, 60), shared(x)));
@@ -1560,6 +1584,7 @@ public static partial class rcread {
             var o = m is not null ? rcalt.result($"({m.g(1)}){early}")(s) : null;
             if (o is not null) t = o.text();
         }
+        if (O.Get("conv") != "0") t = rcalt.conversions(t);
         if (on(kn)) t = rcalt.knowns(new Src(t)).text();
         if ((O.StrOr("ends") is { Length: > 0 } en0 ? en0 : env("RC_ends") ?? "1") is var en && en != "0" && t.Contains("goto L")) t = rcalt.unmerged(new Src(t), en).text();
         if (rcloop.WHY) rcloop.FOR.Value = L.addr;
@@ -1687,6 +1712,16 @@ public static partial class rcread {
             var W = @out.Where(v => !on(v.q.Get("whole"))).ToLst();
             if (W.Count > 0) @out = W;
         }
+        if (env("RC_BACK") != "0" && @out.Count > 0 && 0 < @out[0].r && @out[0].r < 1 << 20) {        // the scheduler asked backwards, stretch by stretch (rcback, Schedule 100bf7e0)
+            var T = new Lst<Low>();
+            foreach (var v in @out) if (!any(T, x => x.t == v.t) && v.r <= @out[0].r * 1.2 + 2) T.Add(v);
+            foreach (var (_, q, f, t) in T.Cut(0, 2)) {
+                string t0 = new Src(t).text(); var r0 = rcbatch.run([((Val)0L, t0, va, size)], f!)[0L]; if (r0.ok != true) continue;
+                var (e, t1, log, _) = rcback.settle(t0, f!, va, size, r0);
+                if (log.Count > 0 && e < @out[0].r) @out.Insert(0L, (e, with(q, "back", "; ".Join(log)), f, t1));
+                if (e == 0) break;
+            }
+        }
         if (LOCKS != "0" && @out.Count > 0 && 0 < @out[0].r && @out[0].r < 1 << 20) {                 // an order the game kept and the scheduler changed (rc_passes 37)
             var T = new Lst<Low>();
             foreach (var v in @out) if (!any(T, x => x.t == v.t) && v.r <= @out[0].r * 1.2 + 2) T.Add(v);
@@ -1706,7 +1741,7 @@ public static partial class rcread {
             @out.Insert(0L, (N[0].Item1, with(q, "root", (q.Get("root", "") + "; " + N[0].Item2).Strip("; ")), f, N[0].Item3));
         }
         var dflt = dict(A.Items.Select(x => (x.k, x.v[0])));
-        dflt["root"] = ""; dflt["lock"] = "";
+        dflt["root"] = ""; dflt["lock"] = ""; dflt["back"] = "";
         return (@out, size, dflt);
     }
 

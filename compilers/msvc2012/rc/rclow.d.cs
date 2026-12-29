@@ -1843,7 +1843,8 @@ public static partial class rclow {
                 frame = dict(osym.Items.Where(e => !e.k.IsTup).Select(e => (e.v, L.lies.Get((long)e.k, (long)e.k))))
             };
             Set<Val> A = new(L.args.Values.SelectMany(V => V).Where(t => t.Item1.IsTup).Select(t => t.Item1[1]));
-            if (any(L.flagged, k => !L.taken.Has(k) && !A.Has(L.soff(L.ins[k].ops[0], k)))) F.result = 1;    // an object returned by value (rcobj)
+            // an object returned by value (rcobj); a cell inside a larger object is a member of it, no flag
+            if (any(L.flagged, k => !L.taken.Has(k) && L.soff(L.ins[k].ops[0], k) is long o && !A.Has(o) && !(on("fmem") && L.atobj(o) is long e && L.objs.Get(e, 4) > 4))) F.result = 1;
             if (L.byref.Count > 0) F.byref = new(L.byref.Where(w => wsym.Has(w)).Select(w => wsym[w]));
         }
 
@@ -2133,7 +2134,7 @@ public static partial class rclow {
                 return d.Count > 0 ? d[0] with { p = fresh() } : null;
             }
             if (n.op == "in") {
-                long d = n.x == "sat" ? 0xbb6 : n.x == "s1r" ? 0xbb7 : intrinsics().TryGet(n.s, out long k) ? k : throw new rcfn.Unsupported("operation " + n.s);
+                long d = n.x == "sat" ? 0xbb6 : n.x == "s1r" ? 0xbb7 : intrinsics().TryGet(n.s == "mulhi" && T.n == 8 ? T.c == 2 ? "__umulh" : "__mulh" : n.s, out long k) ? k : throw new rcfn.Unsupported("operation " + n.s);
                 src = leaves(n.a);
                 Lst<rcil.Leaf> r = T.c != 8 ? [temp(T)] : [];
                 row(0x553, kind: 0x12, src: src, dst: r, ty: ty).intr = d;
@@ -2490,7 +2491,7 @@ public static partial class rclow {
         else if (L.lone() == false) A["lock"] = ["", "1"];
         if (A.Has("thr") && L.rejoined == 0) A["thr"] = ["", "1"];
         if (A.Has("vain") && L.flip.Count == 0) A["vain"] = ["", "res", "0", "two", "again"];
-        foreach (var (k, v) in new[] { ("plain", L.plains != 0), ("prior", L.priors != 0), ("byte", L.bytes1 != 0), ("vol", L.volst != 0), ("rank", L.ranks != 0), ("early", L.early() is not null), ("zero", L.zeros != 0), ("aft", L.afts != 0), ("sext", L.sexts != 0), ("idxv", L.idxs != 0), ("unr", L.fn.unrolls != 0), ("pun", L.punned != 0), ("callto", L.calltos != 0),
+        foreach (var (k, v) in new[] { ("plain", L.plains != 0), ("prior", L.priors != 0), ("byte", L.bytes1 != 0), ("vol", L.volst != 0), ("rank", L.ranks != 0), ("early", L.early() is not null), ("zero", L.zeros != 0), ("aft", L.afts != 0), ("sext", L.sexts != 0), ("sx4", L.sx4s != 0), ("uncopy", L.uncopies != 0), ("w48", L.wide48s != 0), ("reld", L.reloads != 0), ("idxv", L.idxs != 0), ("unr", L.fn.unrolls != 0), ("pun", L.punned != 0), ("callto", L.calltos != 0),
                 ("range", L.ranged != 0), ("rmwk", L.rmwd != 0), ("btv", L.bitv != 0), ("nar", L.narrows != 0), ("ret4", L.wide4s != 0),
                 ("own", L.owns != 0), ("link", L.links != 0), ("onpl", L.places != 0), ("twin", L.pairs != 0), ("bad", L.outwards != 0) })
             if (v) A[k] = ["", "0"];                          // rules that are right nearly always

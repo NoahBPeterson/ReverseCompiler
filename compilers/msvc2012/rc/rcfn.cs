@@ -38,6 +38,12 @@ public static partial class rcfn {
 
     /// <summary>the runtime functions the headers of Visual C++ 2012 declare `__declspec(noreturn)`</summary>
     static readonly Rx GONE = re.compile(@"^(?:_CxxThrowException|_?exit|abort|longjmp|_invoke_watson|_invalid_parameter_noinfo_noreturn|_com_(?:issue|raise)_error|\?(?:terminate|unexpected|_X(?:bad_alloc|bad_function_call|invalid_argument|length_error|out_of_range|overflow_error|regex_error|runtime_error)|_Rethrow_future_exception|_Rng_abort|_Throw_future_error|_com_(?:issue|raise)_error)@.*)$");
+    /// <summary>is `f` (FUN_ and an address: a slot of the import table, a jump to one or a runtime function known by name) declared without return by the headers?  The declaration alone changes the
+    /// caller: RdrFunction 1014a5a0 puts the jump 0x54e behind the call, so a value set in front of it does not live on into the code behind, and the cells ColorStackElements 100e1b40 hands out change</summary>
+    public static bool vanishes(string f) {
+        if (re.match(@"^FUN_([0-9a-f]+)$", f) is not { } m) return GONE.match(f) is not null;
+        return rcpe.called(int64(m.g(1), 16)) is { } n && GONE.match(n) is not null;
+    }
     static (object im, Dict<long, bool> D)? _NEVER;
     /// <summary>does the function at va never come back?  No `ret` of it can be reached: every way ends in a call that does not come back itself (`throw`, a runtime function declared so), or a loop.
     /// The compiler knows it from the declaration (symbol +0x20 bit 7) or from the body it has compiled before (BottomUpInformation::get_ipIsNoReturn), and RdrFunction 1014a5a0 puts the jump 0x54e behind
@@ -167,6 +173,8 @@ public static partial class rcfn {
             }
             x.ops.Add(p);
         }
+        // `and [m], 0`, `or [m], -1`: a plain store of 0 or -1 in code optimized for size (PpSsaMovZero 10076230, PpSsaMovMinusOne 100762b0; only where nothing reads the flags)
+        if (!x.@lock && mn is "and" or "or" && x.ops.Count == 2 && x.ops[0].k == "m" && x.ops[0].w > 8 && x.ops[1].k == "i" && x.ops[1].val == (mn == "or" ? -1 : 0)) x.mn = "mov";
         return x;
     }
 

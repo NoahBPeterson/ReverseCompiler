@@ -1978,7 +1978,7 @@ instructions differs: the variable changes the input order of the scheduler.
 Code: `rcvar` (class `Rules`, a base of `rclow.Lift`), five call sites in `rclow`, the one-byte objects in
 `rcil2c`. Every rule is a default; `NAME=0` switches it off. Tests: `run/ruletest.py N SEED OUT`, `run/lst.py ADDR ..`.
 
-**40.1 What the bytes do NOT show: one variable or two.** A variable updated in place and a new variable give the same bytes,
+**40.1 What the bytes do NOT show: one variable or two.** (Corrected in 79.1: with a commutative operation and a computed operand they do.) A variable updated in place and a new variable give the same bytes,
 because the optimizer splits a variable into its webs before anything is coloured. 39 single `own w v` forms on the functions
 that the search had closed with an "own" link: 38 keep the number of rows, 1 changes it (0x1416ad2e0 39 -> 17). 30 `unshare` forms:
 28 keep it, 2 change it (0x140859f80 1 -> 0, 0x14168e930 26 -> 28). Chains of the search that can be replayed on the present first
@@ -4212,6 +4212,10 @@ of the choice say why it was passed over, and that names the fact:
 Measured on first texts of random functions that have the game's instructions in another order: 159 of 202 stretches explained, 108 of 218 functions exact after the change went into the text. Open: 43 stretches, and 26 functions where instructions moved from one block to another
 (not the scheduler).
 
+The reader uses this itself (`rc/rcback.cs`, switch `RC_BACK=0`): the first text is compiled, its list is compared with the bytes by operation and operands (registers and places in the frame left out, because the scheduler does not look at them), and
+the answer goes into the text. *own*: the access gets a pointer variable of its own. *moved*: the statement with the earlier instruction goes in front. The new text stays only when it is nearer. A function with exception states has no such answer,
+because `dop2_PreEncode` 10092050 does not schedule it. On first texts of six programs this step alone made 185 of 3,479 misses exact.
+
 **77.2 The register allocator** (`model/ColorWhy.cs`; `NColor` 10066390, `NColPrioritizeCandidates` 10184d70, `NColDeterminePhysregAvail` 10069570). It takes the lives in one fixed order, and each takes the first register that is free for it. So the first life with a wrong register
 names the decision: its place in the order, a register somebody else held, or a wish from a copy. The order depends on lengths and appearances, and those count every instruction of the list, also a copy that is joined afterwards.
 Measured on the 384 of 8,000 random functions whose first text differs only in registers: another place in the order explains 122.
@@ -4352,3 +4356,76 @@ Probe: the function with both texts, `rc passtext ADDR` shows the pass that join
   (probe: one to four wide zeros next to `(u1)0` and next to `T()`).
 - `rcil2c.scoped` writes a cell with a life of its own as `{ B16 v15;` on one line. The parser of the text steps, the block test of the reader and two more places counted only lines that end in a bracket: every step that rewrote such a text dropped a closing bracket. All of them ask `rcread.opens` now.
 - A text whose brackets do not close is compiled alone: in a batch it spoiled every text behind it.
+
+**78.16 Objects, second round** (`rc/rcobj.cs`, `rcobj.virt.cs`, `rcscope.cs`, `rcdtor.cs`, `rceh.cs`; every rule has a switch `RCOBJ_name=0`)
+- **Virtual bases** (`vbase`, `virtuals`, `virtualbase`; `ConstructorPrologProcessor::InitializeVirtualBases`, front end 1013e400). The front end adds a last `int` parameter (is this the constructor of the complete object). Under it: pointer to the table of virtual bases, the virtual
+  base built, a state, one bit of a flag. The clean-up piece tests and clears that bit and destroys `this + n`. None of it is written: `struct T : A, virtual V`. A state without an action inside it is the place of the same base in a class around which this one lies. Open: a temporary built in front of it.
+- **Local statics** (`static`): `if (!(guard & bit)) { guard |= bit; build; atexit(f); }` in a state whose piece clears the bit = `static T x(..);`. Names only the compiler gives (`$S1`, `??__F`) are bound to an address at their first use and then have to stay with it (`rccoff.Obj.bound`).
+- **A shared first part** (`based`, `copied`, `through`, `basedt`; `BuildArgMap` 100b9e10, `ExamineInlinee` 100bb180, `MdmAdjustRegParams` 1015d430). A variable handed to an expanded function takes the parameter's place, an expression gets a variable. So a part at offset 0 whose clean-up reads the
+  cell of the object around it is a base class; when the address is stored a second time it is a member with a `this` of its own.
+- **The flag of a returned object** (`zero`, `unthrown`): cleared and never set = nothing behind the place where the result is built can throw. `return C(T(x));` with `~T() throw()`. The cell stands above an argument area of a multiple of 16 (`MdmEstimateFrameInfo` 1006b900, `MdmCalculateFrameInfo` 1006c4c0).
+  A cleared cell inside a larger object is a member of it.
+- **A surviving object** (`outlive`, `scoped`; `NumOPDTORACTION` 100983e0, `ehstate_push` 10098370): `T s = f(U(..));` takes the object and the dying temporary from the list and puts a copy with a new number on it. The state behind the temporary's, with the same parent, is the same object.
+- Unused parameters come from all cells the clean-up code uses (`MdmInitParamShadowUsage` 1008f910, `MdmAddDummyParams` 1008fb20, `ColorStackElements` 100e1b40). Tests with calls behind `&&` / `||` are nested tests in a destructor (`RdrShortCircuit` 1008bca0). Exit functions of global objects (`globe`).
+
+**78.17 Pointer conversions between classes** (`rc/rcalt.conv.cs`, option `conv`). `p ? p + k : 0` is what the front end makes of a conversion to a base at offset k (back: `p - k`). `RdrQuestionOp` 10112720 gives a select there, and the value gets no variable (`GoptCanCopyValue` 1010f280). The text
+uses `static_cast`. Read once: at the place of the reader, except behind `&&`, `||` or `?`, where it would be made later. Read more often: a variable set by the cast.
+
+**78.18 Arguments and their types** (`rc/rcsig.cs`, `rcdec.cs`, `rcfn.cs`, `rclow.b.cs`, `rcpe.cs`)
+- An imported C++ function tells its parameters and its result in the decorated name (`named`). Imports the library declares `noreturn` get it in the prototype (`vanishes`; `RdrFunction` 1014a5a0: liveness and homes change).
+- An argument register that is written before a call and read by something else too can be the function's own value (`xkeep`; `NColDeterminePhysregAvail` 10069570). Not when that reader is the `lea r, [r + k]` that makes a second constant out of the first, with `mov r, imm` or `xor r, r`.
+- `movsxd` whose value has a reader of 4 bytes and one of 8: a 4-byte variable (`sx4`, axis; `PpSsaSignZeroExtendProp` 100816e0 moves the extension to the definition, a register move included). A compare of 8 bytes with a constant is the compiler's own (count of an unrolled loop). A compare of two extended values speaks for 4-byte variables that the loop optimizer widened.
+- A scalar float of unknown width: the kind follows whole copies from `xorps` and from the value of the function (`fcopy`; not verified in the code).
+
+**78.19 Barriers and arithmetic** (`rc/rclow.c.cs`, `rcvar.cs`)
+- `GoptSingleUseCopyProp` 1010c770 does not move a value over a mark of an exception state, so two operations that would have become one stay two (`walled`). `PpSsaShl` 1019a890 turns a pair of shifts into a mask, which then is an element count (`counts`).
+- Divisions behind address sums and with further terms (`divs`; `MsSignedDivide`, `MsUnsignedDivide`). Float constants kept out of a register (`fimm`; `GrgAvoidFpConstantLoads` 1016ad10, `CmdIdentifyImmedCandidates` 10067bc0). `add rsp` or `lea rsp` at the end (`epi11`; `MdmGenEpilog` 100af9f0,
+  `MdmWillSaveEpilogBytes` 101a0b20).
+
+## 79. Decisions that show directly in the bytes (29 December 2026)
+
+Found by asking which instruction stands only on one side, then read in the compiler. Test sets only rank what to read.
+
+**79.1 One variable or two, corrected** (`rc/rclow.b.cs`, `updated`, option `inpl`; corrects 40.1). For `add`, `imul`, `and`, `or`, `xor` with a computed or loaded operand the bytes DO show it. The optimizer puts the computed operand
+in front of a plain variable (`OptFuncExpr`, `OptRebuildTuples`), and the two-operand form works in the register of the first one, so `z = x + (y << 3)` ends in the register of the shift. Only `Opeq` 1004dde0 / `opeq_tuple` 1004de80, which make
+`V = V op rest` of an assignment whose target stands among the operands, end in the register of the plain variable: `x += y << 3`. Not for loads folded into the instruction, sums of address form, signed divisions and floats.
+The same for a value handed over by `mov rax, R; ret`: a value of its own would have been worked out in `rax` (`NColCoalesce`), so its variable lives longer.
+
+**79.2 Copied ends** (`rc/rclow.b.cs`, `uncopy`, option `uncopy`: `0` off, `all` without the proof). The second part of `FgCodeMotion` 10048d90 puts the code behind a label, up to the next return or jump and at most 20 bytes, in the place of
+every `jmp` there. Two equal ends are such copies when one of them works with a register that holds a known constant on its way: in an end of its own the optimizer would have folded it. A plain copy of such a register into another one proves nothing: `CleanSsaMdSubstConst` 1013f7e0 makes it from the constant after the optimizer. Without any proof: 9 more exact, 21 lost.
+
+**79.3 A widened value with two readers** (`rc/rclow.b.cs`, `wide48`, option `w48`). A compare of a widened value with a constant takes the narrow value (`OptFuncExpr`, run on each tree by `Vectorize_Finish` 1009b380) once `GoptSingleUseCopyProp`
+1010c770 has put the widening into it, which happens only for a value with one reader. `cdqe; test rax, rax` therefore reads a variable of 8 bytes.
+
+**79.4 Order of the argument set-up** (`rc/rcszo.cs`, `setup`, `second`, `latecall`, option `lateb`). `dop2_PreEncode` 10092050 does not schedule a function with exception states, so its bytes stand in the order of the list. `LoProcessArgs`
+first sets the arguments that have to be worked out, then, from the last to the first, plain variables, constants, addresses of variables and plain places in memory. A `movzx` or `movsx` from memory in the second part is a parameter of 1 or 2 bytes;
+`mov r, rax` behind a later argument's constant shows that the call result stood in a variable.
+
+**79.5 An object of an empty class nobody has set** (`rc/rcvar.cs`, `rawtag`, option `tagu`; printed as `tgu()`). The library's tag functions (`Tag t; return t;`) hand over a class value that was never written. Aggregates are no register
+candidates, so its byte is read from its place: `movzx eax, byte [home]` with no store there. A plain variable without a value is not read at all. The place is often a home place (18.3), also one that a parameter of a class type uses; then the
+parameter's own store at the entry stays. Probes: a tag made by `Tag()` is `xor eax, eax; movzx r, al` instead. Which routine lets the two share a place: not verified in the code.
+
+**79.6 A value set several times by copies of itself** (`rc/rclow.b.cs`, `reloaded`, option `reld`). `NColSpillGlobreg` 10186460 (with `NColAddGlobregLoadStores`, `NColSpillGlobregInInstr` 10186680) keeps a value in memory and reads it
+back in front of its uses: `mov [rsp+8], rcx; ..; mov rcx, [rsp+90h]`. A variable whose every definition is a copy of one and the same value is that value. The value has to be a parameter or a definition outside of all loops. (`uncopy`, `w48` and `reld` = `0` are variants the search tries where the rule was used.)
+
+**79.7 Parameters of a class type** (search steps `class parameter aN`, `copy of parameter aN`, `rc/rcread.cs`). The value of such a parameter stays a part of an aggregate in memory. A store through a pointer that was itself loaded may reach it
+(probe em6: the same function with an 8-byte integer keeps the value in its register), so it is read again. Of 8,635 sampled functions 98 store a parameter in its home place and read it back; 79 of them were not exact before these steps.
+
+**79.8 C runtime functions** (`rc/rccrt.cs`, switch `RC_CRT=0`). Declarations of the functions a program imports by plain name: number and width of the arguments, result, `...`. A call or jump to an import with a known signature also reads the argument registers nothing has set, so they are parameters of the function itself (`rcsig.live_in`).
+
+**79.9 Library code with its own command line** (`rc/rcbench.cs`, `sized`, switch `RC_SIZED=0`; `rc/rcfn.cs`). A library linked into a program can be optimized for size (/O1) while the program is optimized for speed. The function shows it:
+
+| in the bytes | mode | routine |
+|---|---|---|
+| `and [m], 0`, `or [m], -1` of 2 to 8 bytes: a plain store of 0 or -1 | size | `PpSsaMovZero` 10076230, `PpSsaMovMinusOne` 100762b0 |
+| `mov [m], 0` of 2 to 8 bytes where nothing reads the flags behind it | speed | the same |
+| a start that is no multiple of 16 | size (alignment 4) | `GetSegmentAlign` 1011cbf0 |
+| four filler bytes or more in front of the start | speed (alignment 16); weaker, because assembler code in front can end with filler | the same |
+
+A function that shows nothing, or only the filler, takes the mode of the nearest functions that do, when both sides agree: an object file has one command line, and the linker keeps its functions together (this last step is about the linker, not verified in the compiler's code).
+
+**79.10 Arguments the called function ignores** (`rc/rclow.b.cs`, `arity`, `scanned`, option `ign`). The body of a called function tells which argument registers it reads, not how many parameters it has. A register the caller fills and nobody else reads is an
+argument all the same: `GdfRemoveDeadStores` 1009ea20 leaves no such write. The register has to be filled by a plain move and not read by any instruction on any way (`rep stos`, `mul` and a `cmov` that became an expression leave values nobody seems to read).
+
+**79.11 Tools.** `rc onestep NAME OUT` applies every single step of the search alone to the first texts of a sample and counts which kind makes how many functions exact: a ranking of the decisions the first text gets wrong.
+`rc asm list=FILE` prints the instructions of many functions.

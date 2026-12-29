@@ -36,6 +36,8 @@ public static partial class rccoff {
         public Dict<long, Sym> syms;
         public Dict<string, Sym> by_name;
         public Lst<Sec> secs;
+        /// <summary>names only the compiler gives (guard of a local static, its exit function) -> the address they stand for, bound by the first use of a comparison</summary>
+        public Dict<string, Int> bound = new();
 
         // rccoff.py:27
         public Obj(Bytes b) {

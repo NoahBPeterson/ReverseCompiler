@@ -489,6 +489,7 @@ public static partial class rclow {
         /// <summary>copies into rax that only the exits read, beside ways that hold another value (option rcopy)</summary>
         /// <summary>variables whose only definition an extension of them had widened (option sext)</summary>
         public long sexts;
+        public long sx4s;
         public long bytes1;  // rclow.py:3608
         public long mixs;  // rclow.py:3608
         public Dict<long, (long, long)> kind = null!;  // rclow.py:3665
@@ -540,6 +541,8 @@ public static partial class rclow {
         public Dict<long, Dict<string, long>> fr = null!;  // rclow.py:961
         public Dict<long, Lst<(Val, (long, long))>> args = null!;  // rclow.py:1055
         public Set<long> loose = null!;  // rclow.py:1055
+        /// <summary>calls of a function whose whole body was read for its parameters: it can still have one it never reads, which shows only in a register the caller fills for nobody else (option ign: "0" off)</summary>
+        public Set<long> scanned = [];
         public Dict<long, rcdec.Sig?> sigs = null!;  // rclow.py:1055
         public long outs;  // rclow.py:1280
         public long under;  // rclow.py:1401
@@ -603,7 +606,7 @@ public static partial class rclow {
             va = int64(addr, 16);
             this.addr = addr;
             if (dec is not null && dec.fn.unrolls != 0 && (dec.opt.Get("unr") == "0") != (this.opts.Get("unr") == "0")) dec = null;
-            this.dec = dec ?? new rcdec.Dec(addr, new Obj { ["join"] = 1, ["xleft"] = this.opts.Get("xleft", ""), ["unr"] = this.opts.Get("unr", "") });
+            this.dec = dec ?? new rcdec.Dec(addr, new Obj { ["join"] = 1, ["xleft"] = this.opts.Get("xleft", ""), ["unr"] = this.opts.Get("unr", ""), ["xkeep"] = this.opts.Get("xkeep", env("RC_XKEEP") ?? "1"), ["slotv"] = this.opts.Get("slotv", env("RC_SLOTV") ?? "1") });
             fn = this.dec.fn;
             if (fn.eh is not null && !this.opts.Has("esc")) {                         // an object the cleanup code destroys has an address
                 var A = set(rceh.cells(va).Item2.Where(o => o < 0));
@@ -626,6 +629,7 @@ public static partial class rclow {
             stack();
             build();
             edges((string)this.opts.Get("edge", ""));
+            uncopy();
             webs();
             if (need > @params.Count) {                       // a later argument is set: the one before it is handed on
                 init(addr, new Obj(this.opts.Items) { ["np"] = need }, this.dec);
@@ -691,6 +695,7 @@ public static partial class rclow {
                 plain();
             }
             indexes();
+            counts();
             stepped2();
             byvalue();
             hcopy();
@@ -1211,9 +1216,13 @@ public static partial class rclow {
                         var e = soff(o, k);
                         if (e is not null) seen.SetDefault(e.Value, () => []).Add(k);
                     }
+            Set<string> zero = [];                            // registers that hold 0
             foreach (var (k, x) in enumerate(ins)) {
                 if (x.mn == "call" || x.mn[0] == 'j') break;
-                if (x.mn == "mov" && x.ops[0].k == "m" && x.ops[0].w == 32 && x.ops[1].k == "i" && x.ops[1].val == 0) {
+                bool z = x.mn == "xor" && x.ops[0].k == "r" && x.ops[1].k == "r" && x.ops[0].reg == x.ops[1].reg && x.ops[0].w >= 32;
+                if (Py.on(x.ops) && x.ops[0].k == "r" && !z) foreach (var q in written(x)) zero.Discard(q);
+                if (z) zero.Add(x.ops[0].reg!);
+                if (x.mn == "mov" && x.ops[0].k == "m" && x.ops[0].w == 32 && (x.ops[1].k == "i" && x.ops[1].val == 0 || x.ops[1].k == "r" && opts.Get("area16") != "0" && zero.Contains(x.ops[1].reg!))) {
                     var e = soff(x.ops[0], k);
                     if (e is not null && e < 0 && seen[e.Value] == new Lst<long> { k }) @out.Add(k);
                 }
@@ -1345,13 +1354,14 @@ public static partial class rclow {
             var np = opts.Get("np");
             added = list(range(@params.Count, min(np.IsStr ? Py.on(np) ? int64((string)np) : 0 : Py.on(np) ? (long)np : 0, 4)));
             @params.Extend(list(added.Select(i => ((Val)rcfn.ARG_G[i], ((long, long)?)(1, 8)))));
-            (args, loose, sigs) = (new(), [], new());
+            (args, loose, sigs, scanned) = (new(), [], new(), []);
             foreach (var c in dec.calls) {
                 Lst<(Val, (long, long))> L = [];
                 var (x, k) = (c.call, c.ins!.Value);
                 if (cutoff.Has(k)) continue;
                 sigs[k] = x.sig;
                 if (x.sig is null || x.sig.src == "live-") loose.Add(k);
+                else if (x.sig.src == "live" && opts.Get("ign") != "0") scanned.Add(k);
                 var rsp = x.rsp;
                 var G = list(x.args!);
                 while (top is not null && G.Count > top && G.Count <= 4 && G[-1][0].As<rcsem.V>()!.op == "init" &&
@@ -1495,6 +1505,11 @@ public static partial class rclow {
                                          EPI.Has(ins[k].ops[0].reg!) && ins[k].ops[1].k == "m" && ins[k].ops[1].@base is "rsp" or "r11")) k += 1;
             return k;
         }
+        /// <summary>the lowest place of the frame that is read, whose address is taken, or that holds the state word (outgoing)</summary>
+        public long lowest;
+        /// <summary>may the place off be an argument of a call whose stack pointer is r: the area for arguments is a multiple of 16 bytes (MdmEstimateFrameInfo 1006b900), so a place
+        /// between its end and the lowest local is none of them</summary>
+        public bool inarea(long off, long r) => off + 8 <= (opts.Get("area16") == "0" ? lowest : r + fdiv(lowest - r, 16) * 16);
         /// <summary>fifth and later arguments a callee's own code does not show: the area for them lies below every other object of
         /// the frame, and optimized code stores nothing in vain.  So a store below all places that are read or whose address is
         /// taken, made on every way to a call behind the last call before it, is an argument of that call; the registers in
@@ -1502,6 +1517,7 @@ public static partial class rclow {
         /// arguments are set right in front of the call, and a store with another store behind it is the flag of a built result</summary>
         // rclow.py:1206
         public void outgoing() {
+            lowest = 0;
             long top = 0; var W = new Dict<long, (long, (long, long))>();             // lowest place read or pointed to; instruction -> (place, type)
             foreach (var b in fn.blocks)
                 foreach (var k in range(b.start, b.end)) {
@@ -1515,6 +1531,8 @@ public static partial class rclow {
                     }
                 }
 
+            if (fn.eh is not null && fn.eh.frame_reg == 0) top = min(top, fn.eh.help - rceh.depth(fn.va));         // the state word is a local too
+            lowest = top;
             // what the last instructions `hit` accepts are on the ways to k, back to the call before; None: a way without one
             Lst<H>? last<H>(long k, Func<long, H?> hit) where H : struct {
                 Lst<H> @out = []; Lst<(long, long)> todo = [(blk[k], k - 1)]; Set<long> seen = [];
@@ -1550,7 +1568,7 @@ public static partial class rclow {
                 Lst<(Val, (long, long))> C_ = [];
                 while (true) {
                     long off = r.Value + 0x20 + 8 * C_.Count;
-                    var h = off + 8 <= top ? last<(long, long)>(k, j => W.Has(j) && W[j].Item1 == off ? W[j].Item2 : null) : null;
+                    var h = inarea(off, r.Value) ? last<(long, long)>(k, j => W.Has(j) && W[j].Item1 == off ? W[j].Item2 : null) : null;
                     if (!Py.on(h)) break;
                     C_.Add((new Tup("s", off), max(h, t => t.Item2)));
                 }
@@ -2773,6 +2791,7 @@ public static partial class rclow {
                 case "imul": i_imul(x, k); break;
                 case "rdtsc": i_rdtsc(x, k); break;
                 case "rol": case "ror": i_rol(x, k); break;
+                case "bswap": i_bswap(x, k); break;
                 case "maxss": case "minss": i_maxss(x, k); break;
                 case "movmskps": case "movmskpd": i_movmskps(x, k); break;
                 case "mul": i_mul(x, k); break;

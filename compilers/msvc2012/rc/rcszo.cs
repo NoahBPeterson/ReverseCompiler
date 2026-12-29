@@ -103,6 +103,39 @@ public static partial class rclow {
             }
         }
 
+        // ---- the order in which arguments are set up
+        /// <summary>the instructions that set the arguments of the call at kc, and for each whether it belongs to the first or the second part of the set-up.  A function with exception states is never scheduled
+        /// (dop2_PreEncode 10092050), so its bytes stand in the order of the list: first the arguments that had to be calculated, then LoProcessArgs (reading notes 13.51) moves them to their places from the last one to the
+        /// first, and what is a plain variable, a constant, the address of a variable or a plain place in memory is read only there.  'B' = certainly the second part, 'A' = certainly the first, '?' = cannot be told</summary>
+        Dictionary<int, (long k, char part)> setup(long kc) {
+            var R = new Dictionary<int, (long, char)>(); if (fn.eh is null || kc < 0 || kc >= ins.Count || ins[kc].mn is not ("call" or "jmp")) return R;
+            string[] regs = ["rcx", "rdx", "r8", "r9"]; var b = B0[blk[kc]];
+            for (long k = kc - 1; k >= b.start; k--) {
+                var x = ins[k]; if (x.mn is "call" or "nop" || x.mn!.StartsWith("j", StringComparison.Ordinal)) break;
+                if (x.ops.Count == 0) continue; var o = x.ops[0];
+                if (o.k == "m" && x.mn == "mov" && o.@base == "rsp" && o.index is null && o.disp >= 0x20 && (o.disp & 7) == 0) { R.TryAdd(4 + (int)((o.disp - 0x20) >> 3), (k, 'B')); continue; }
+                if (o.k != "r" || Array.IndexOf(regs, o.reg) is not (>= 0 and var j) || R.ContainsKey(j)) continue;
+                var y = x.ops.Count > 1 ? x.ops[1] : null;
+                char part = x.mn == "mov" && y!.k == "i" || x.mn == "xor" && y!.k == "r" && y.reg == o.reg || x.mn == "or" && y!.k == "i" && y.val == -1 || x.mn == "lea" && y!.@base is "rsp" or "rip" && y.index is null ? 'B'
+                    : x.mn == "mov" && y!.k == "r" ? y.reg == "rax" ? '?' : 'B' : x.mn == "lea" || x.mn is "add" or "sub" or "and" or "imul" or "shl" or "sar" or "shr" ? 'A' : '?';
+                R[j] = (k, part);
+            }
+            return R;
+        }
+        /// <summary>is argument j, set by instruction k, certainly read in the second part of the set-up?  A move of a later argument or a calculation for an earlier one stands in front of it</summary>
+        bool second(Dictionary<int, (long k, char part)> R, long j, long k) => R.Any(q => q.Value.k < k && (q.Key > j && q.Value.part == 'B' || q.Key < j && q.Value.part == 'A'));
+        /// <summary>how many call results stand in a variable because of their place in the set-up</summary>
+        public long latecalls;
+        /// <summary>the result of the call s handed to the call of statement q as its operand n: moved to its place behind the constant of a later argument.  A call written in the argument is calculated in the first part and
+        /// goes to the argument's register at once; a variable is read in the second part.  Option lateb: "0" off</summary>
+        bool latecall(St s, St q, N n) {
+            if (fn.eh is null || s.e!.op != "call" || !on("lateb") || q.e is null) return false;
+            var c = q.nodes().FirstOrDefault(t => t.op == "call" && t.a.Any(z => ReferenceEquals(z, n))); if (c is null) return false;
+            long j = c.a.Select((z, i) => (z, i)).First(z => ReferenceEquals(z.z, n)).i - (c.call.t is not null ? 0 : 1); if (j is < 0 or > 3) return false;
+            var R = setup(q.k); if (!R.TryGetValue((int)j, out var w) || w.k <= s.k || ins[w.k].mn != "mov" || ins[w.k].ops[1].k != "r" || ins[w.k].ops[1].reg != "rax") return false;
+            if (!second(R, j, w.k)) return false; latecalls++; return true;
+        }
+
         // ---- arguments of 1 and 2 bytes
         /// <summary>`movzx edx, bl` in front of a call, ebx being a clean copy of a byte: the parameter has 1 byte.  An int parameter
         /// gets the 4-byte register itself (`mov edx, ebx`: the extension of a value whose upper part is known to be zero is a
@@ -143,6 +176,11 @@ public static partial class rclow {
                             var a = n.a[off + j]!;
                             if (a.op == "r" && Py.on(a.d) && any(a.d, d => d.st is not null && at.Get(new Id(d.st), 1 << 30) < place[j])) continue;
                             if (a.op != "r" || !Py.on(a.d) || c.tags is not null && c.tags.Has(j) || ty.c == 5 || !a.x.IsStr || a.s.Cut(null, 3) == "xmm") continue;
+                            // read from memory as it is, in the second part of the set-up: the parameter itself has 1 or 2 bytes, a widening would be a calculation of the first part
+                            if (fn.eh is not null && a.d.Count == 1 && a.d.First() is { st: { } ls } ld && ReferenceEquals(ls.d.Obj, ld) && ls.e is { op: "cv" } le && le.T.c is 1 or 2 && le.a[0]!.op == "m" && le.a[0]!.T.n is 1 or 2 && le.a[0]!.T.c != 5 &&
+                                    ls.k >= 0 && ls.k < s.k && second(setup(s.k), j, ls.k)) {
+                                a.T = (a.T.c, le.a[0]!.T.n); c.ts[j] = (le.T.c, le.a[0]!.T.n); argn += 1; continue;
+                            }
                             Set<long> w = []; bool broke = false;
                             foreach (var d in a.d) {
                                 var e = d.st is not null && ReferenceEquals(d.st.d.Obj, d) ? d.st.e : null;

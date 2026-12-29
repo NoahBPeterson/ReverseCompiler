@@ -27,6 +27,7 @@ public static partial class rcil2c {
     public const string Z = "template<int N> struct Z { char p[N]; char f; }; template<> struct Z<0> { char f; };";
     /// <summary>helpers a text can need, in the order they are printed</summary>
     public static readonly Dict<string, string> HELP = new([("TG", "struct TG0 {}; struct TG1 { char b; TG1(bool x) : b(x) {} TG1(char x) : b(x) {} }; struct TG4 { s4 p; }; struct TG8 { s8 p; };"),
+        ("tgu", "static __forceinline TG0 tgu() { TG0 t; return t; }"),
         ("Z", Z),
         ("np4", "static __forceinline f4 np4(f4 x) { return x; }"),
         ("np8", "static __forceinline f8 np8(f8 x) { return x; }"),
@@ -867,6 +868,9 @@ public static partial class rcil2c {
             return cls(T) is 1 or 2 ? ($"({tn(T)}){s}", T, 2) : (s, T, 1);
         }
 
+        /// <summary>is the imported function (FUN_ and the address of its slot, or its name) one of those the library's headers declare noalias? (switch RC_CRTVOW=0)</summary>
+        static bool vowed(string f) => env("RC_CRTVOW") == "1" && rcpe.NOALIAS.Has(re.match(@"^FUN_([0-9a-f]+)$", f) is { } m ? rcpe.slotname(int64(m.g(1), 16)) ?? "" : f);
+
         /// <summary>identifier of a function, declared from its first call; a call with other types goes through a cast</summary>
         // rcil2c.py:585
         public string func(string dec, string? ret, Lst<string>? args, long? va = null) {
@@ -879,7 +883,7 @@ public static partial class rcil2c {
             string plain = imp ? dec.Cut(6) : dec;
             if (va is not null) args = args!.Cut(0, va) + ["..."];
             bool var = va is null && (dec.EndsWith("ZZ") || VARARG.Has(plain));
-            string proto = $"extern \"C\" {(imp ? "__declspec(dllimport) " : "")}{ret} {n}({(var ? args!.Count > 0 ? args[0] + ", ..." : "..." : ", ".Join(args!))});";
+            string proto = $"extern \"C\" {(imp ? "__declspec(dllimport) " : "")}{(imp && vowed(plain) ? "__declspec(noalias) " : "")}{(ret == "void" && env("RC_VANISH") != "0" && rcfn.vanishes(plain) ? "__declspec(noreturn) " : "")}{ret} {n}({(var ? args!.Count > 0 ? args[0] + ", ..." : "..." : ", ".Join(args!))});";
             var old = fdecl.Get(n);
             if (old is null || old.EndsWith("/*addr*/")) fdecl[n] = proto;
             else if (old != proto) return $"(({ret}(*)({", ".Join(args!)})){n})";
@@ -944,8 +948,9 @@ public static partial class rcil2c {
             var args = new Lst<string>(a.Select(x => x.t));
             foreach (var (i, v) in r.tags?.Items ?? [])                               // objects of one byte, handed over by value (rcvar.tagged)
                 if (i < args.Count) {
-                    (ts[i], args[i]) = v < 0 ? ("TG" + -v, $"TG{-v}()") : v != 0 ? ("TG1", $"TG1({(v == 1 ? "true" : "(char)" + v)})") : ("TG0", "TG0()");
+                    (ts[i], args[i]) = v == 256 ? ("TG0", "tgu()") : v < 0 ? ("TG" + -v, $"TG{-v}()") : v != 0 ? ("TG1", $"TG1({(v == 1 ? "true" : "(char)" + v)})") : ("TG0", "TG0()");
                     need.Add("TG");
+                    if (v == 256) need.Add("tgu");
                 }
             var g = src[0];
             long gs = on(g.sym) ? g.sym!.Value : g.msym ?? 0;
@@ -2390,7 +2395,7 @@ public (Lst<string>, Set<long>) scoped(Lst<string> L, Lst<long> at) {
             (L, var inner) = scoped(L, at);
             (L, inner) = outlined(L, inner);
             foreach (string n in quiet) fdecl[n] = fdecl[n].Replace("extern \"C\" ", "extern \"C\" __declspec(noalias) ");
-            foreach (string n in noret) fdecl[n] = fdecl[n].Replace("extern \"C\" ", "extern \"C\" __declspec(noreturn) ");
+            foreach (string n in noret) if (!fdecl[n].Contains("noreturn")) fdecl[n] = fdecl[n].Replace("extern \"C\" ", "extern \"C\" __declspec(noreturn) ");
             var @out = new Lst<string>();
             if (vec || intr) @out.Add("#include <intrin.h>");
             @out.Add(TYPES);

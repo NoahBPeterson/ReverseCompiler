@@ -160,6 +160,12 @@ public static partial class rcbatch {
     static readonly Rx FN = re.compile(@"\?(?:\?[01])?rt_fn@(?:[TQ]_@)?N(\d+)_@@");
     static readonly Rx MEMBER = re.compile(@"\?FUN_[0-9a-f]+@rt_fn@N(\d+)_@@[GOW]");
 
+    /// <summary>the names without C linkage: under /EHsc a function that has it does not throw</summary>
+    public static string linked(string b) => _EXT.sub(m => {
+        long z = b.Find("\n", m.end());
+        return b.Cut(m.end(), z < 0 ? null : z).Contains(';') ? "extern " : "";
+    }, b);
+
     static readonly Rx QUOTED = re.compile("\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)'");
     static bool closed(string t) { t = t.Contains('"') || t.Contains('\'') ? QUOTED.sub("", t) : t; return t.CountOf("{") == t.CountOf("}"); }
 
@@ -181,10 +187,7 @@ public static partial class rcbatch {
                         seen.Add(ln);
                         head.Add(ln);
                     }
-                P.Add(_EXT.sub(m => {
-                    long z = b.Find("\n", m.end());
-                    return b.Cut(m.end(), z < 0 ? null : z).Contains(';') ? "extern " : "";
-                }, b));
+                P.Add(linked(b));
             }
             buf.Add(string.Join("\n", head));
             long line = buf[0].CountOf("\n") + 2;

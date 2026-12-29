@@ -123,6 +123,9 @@ public static partial class rceh {
 
     static readonly Rx IMPORTED = re.compile(@"^(?:call|jmp) qword ptr \[rip ([+-]) (0x[0-9a-f]+)\]$");
 
+    /// <summary>address of the function a call or jump goes to; for an imported one that of its place in the import table</summary>
+    static string callee(string t, rccmp.GI r) => IMPORTED.match(t) is { } m ? hex(r.addr + r.raw.Count + int64(m.g(2), 16) * (m[1] == "+" ? 1 : -1)) : t.Words()[-1];
+
     // rceh.py:117
     public static (string, long?, Val) classify(Lst<(string, string, rccmp.GI)> core, Lst<(string, string, rccmp.GI)> calls) {
         Lst<(string, string, rccmp.GI)> P = [];
@@ -135,16 +138,13 @@ public static partial class rceh {
             string x = P[0].Item2;
             string o = x.Cut(x.Index("[") + 1, x.Index("]")).Replace(" ", "");
             long off = on(o.Cut(3)) ? int64(o.Cut(3), 16) : 0;
-            string cal = P[1].Item2.Words()[-1];
-            var m = IMPORTED.match(P[1].Item2);
-            if (m is not null) cal = hex(P[1].Item3.addr + P[1].Item3.raw.Count + int64(m.g(2), 16) * (m[1] == "+" ? 1 : -1));      // an imported destructor
-            return (P[0].Item1 == "lea" ? "obj" : "ptr", off, cal);
+            return (P[0].Item1 == "lea" ? "obj" : "ptr", off, callee(P[1].Item2, P[1].Item3));
         }
         if (P.Count == 3 && P[2].Item1 is "call" or "jmp" && P[0].Item2.StartsWith("mov rcx, qword ptr [r") && P[1].Item2.StartsWith("add rcx")) {
             string x = P[0].Item2;
             string o = x.Cut(x.Index("[") + 4, x.Index("]")).Replace(" ", "");
             long off = int64(on(o) ? o : "0", 16);
-            return ("member", off, P[2].Item2.Words()[-1]);
+            return ("member", off, callee(P[2].Item2, P[2].Item3));
         }
         if (!on(P)) return ("empty", null, default);
         return ("body", null, P.Count);
@@ -245,6 +245,17 @@ public static partial class rceh {
             foreach (var t in x.tries)
                 foreach (var h in t.Item4) @out.Update(used(funclet(h.Item4).Item4, depth(va)).Item1);
         return sorted(@out);
+    }
+
+    /// <summary>the frame cells (entry offsets) of 8 bytes the cleanup code of `new` hands to `operator delete`: the place, and the copy of it</summary>
+    public static Set<long> newcells(long va) {
+        Set<long> @out = new(); var x = info(va);
+        if (x is not null)
+            foreach (var (_, act) in x.states) {
+                if (act == 0 || funclet(act) is not { Item1: "body" } f || flagcells(va).Count > 0) continue;
+                @out.Update(used(f.Item4, depth(va)).Item1.Where(o => o % 8 == 0));
+            }
+        return @out;
     }
 
     /// <summary>the frame cells (entry offsets) the catch pieces read</summary>

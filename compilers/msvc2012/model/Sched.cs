@@ -168,13 +168,14 @@ sealed class Stretch(Mem m, Dag g, List<Tu> saves) {
     }
     /// <summary>the tuples of the stretch in their new order behind `last`; gives the last one</summary>
     public Tu order(Tu last) {
+        int idle = 0;
         priorities(); DagNode start = N[0], exit = N[^1]; start.issued = true; foreach (var e in start.outs) { e.to.need--; if (e.to.need == e.to.loose) add(e.to); }
         while (ready.Count > 0 && ready[0] != exit) {
             weigh(); if (ready.Count > 1) { var L = ready.ToList(); ready.Clear(); foreach (var n in L) add(n); }
             var P = new List<DagNode>(); while (P.Count < 3 && pick(P.Count, exit) is { } n) P.Add(n);
             if (P.Count is 2 or 3) foreach (var n in P) n.at.bd &= ~4L;
             foreach (var n in P) { Schedule.tie(last, n.at); last = n.at; issued++; if (n.at.op is > 0 and < 0x4f5) busy[n.unit] = Math.Max(busy[n.unit], 0) + n.late; }
-            cycle++; for (int i = 0; i < 5; i++) busy[i]--; if (cycle > 100000) throw new NotImplementedException("SchSchedGraph does not end");
+            cycle++; for (int i = 0; i < 5; i++) busy[i]--; idle = P.Count > 0 ? 0 : idle + 1; if (idle > 2000 || cycle > 100000) throw new NotImplementedException("SchSchedGraph does not end");
         }
         return last;
     }
