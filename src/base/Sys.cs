@@ -115,8 +115,11 @@ public static class Pool {
         var R = new Val[X.Length]; var ok = new ManualResetEventSlim[X.Length]; for (int i = 0; i < ok.Length; i++) ok[i] = new(false);
         var bad = new string?[X.Length]; int next = -1; bool stop = false; var P = new List<Process>();
         for (int w = 0; w < n; w++) {
-            var si = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, StandardOutputEncoding = new UTF8Encoding(false), StandardInputEncoding = new UTF8Encoding(false) };
-            si.ArgumentList.Add("worker"); var p = Process.Start(si)!; P.Add(p);
+            var cl = Environment.GetCommandLineArgs();
+            bool viaDotnet = Path.GetFileName(Environment.ProcessPath!) is "dotnet" or "dotnet.exe" && cl.Length > 0 && cl[0].EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
+            string[] cmd = viaDotnet ? [Environment.ProcessPath!, cl[0], "worker"] : [Environment.ProcessPath!, "worker"];
+            var si = new ProcessStartInfo(cmd[0]) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, StandardOutputEncoding = new UTF8Encoding(false), StandardInputEncoding = new UTF8Encoding(false) };
+            for (int k = 1; k < cmd.Length; k++) si.ArgumentList.Add(cmd[k]); var p = Process.Start(si)!; P.Add(p);
             void again() { try { p.Kill(true); } catch (InvalidOperationException) { } p = Process.Start(si)!; lock (P) P.Add(p); }
             new Thread(() => {
                 int i;
