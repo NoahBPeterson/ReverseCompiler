@@ -40,18 +40,22 @@ public static partial class rcsig {
         if (_LIVE.TryGet((va, depth), out var known)) return known;                                                    // the depth cuts the way into further calls, so it is part of the question
         var im = rcpe.image();
         Set<string> reads = new(); long nstack = 0; bool complete = true;
-        Set<long> seen = new();
+        Dict<long, Set<string>> seen = new();                  // address: the argument registers written on every way that led there so far
         Lst<(long, Set<string>, long, Dict<string, long>)> work = [(va, new(), 0, new())];
-        long budget = 500;
+        long budget = 500, again = env("RC_WAYS") == "0" ? 0 : 1500;
         while (on(work) && budget > 0) {
             var (addr, written, rsp, alias) = work.Pop();
             alias = alias.Copy();
             written = written.Copy();
             long probe = 0;
             while (budget > 0) {
-                if (seen.Has(addr)) break;
-                seen.Add(addr);
-                budget -= 1;
+                if (seen.TryGet(addr, out var before)) {       // a way on which fewer of them were written: what is read from here on may be a parameter all the same
+                    if (again <= 0 || (before - written).Count == 0) break;
+                    seen[addr] = before & written; again -= 1;
+                } else {
+                    seen[addr] = written.Copy();
+                    budget -= 1;
+                }
                 Bytes code;
                 try {
                     code = im.read(addr, 16);
@@ -269,6 +273,7 @@ public static partial class rcsig {
     }
 
     public static void main(Lst<string> argv) {
+        if (argv.Cut(0, 1) == new Lst<string> { "live" }) foreach (string x in argv.Cut(1)) { var (R, n, all) = live_in(int64(x, 16)); print(x, " ".Join(sorted(R)), n, all); }
         if (argv.Cut(0, 1) == new Lst<string> { "variadic" }) {
             var V = variadic();
             string p = path(rcpath.ROOT, "data", "variadic.json");

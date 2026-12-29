@@ -1,6 +1,7 @@
 namespace scripts;
 
-/// <summary>whichopt ADDR..: which option of the lifter (value 0) changes the first text, and the rows with it</summary>
+/// <summary>whichopt ADDR..: which option of the lifter (value 0) changes the first text, and the rows with it; RC_base=name=value,.. = choices of the reader (rcread.lifted)
+/// that stay set, the text is then the finished one (rcread.made)</summary>
 public static class whichopt {
     static readonly Rx GET = re.compile(@"\bopts?(?:\.(?:Get|Has|TryGet)\(|\[)""(\w+)"""), ON = re.compile(@"(?<![\w.])(?:this\.)?on\(""(\w+)""");
     /// <summary>the names of the options, read from the source of the lifter and the modules that write its text</summary>
@@ -18,10 +19,13 @@ public static class whichopt {
         var O = options();
         foreach (var a in argv) {
             var L = new rclow.Lift(a, new()); long va = int64(a, 16), z = rctruth.size_of(a)!.Value; var fl = game.flags(a);
-            string b = rclow.text(a, new(), L); var T = new Dict<string, Lst<string>>();
+            string env = Environment.GetEnvironmentVariable("RC_base") ?? "";
+            var Q = new Dict<string, string>(); foreach (string kv in env.Split(',', StringSplitOptions.RemoveEmptyEntries)) Q[kv.Split('=')[0]] = kv.Split('=')[1];
+            string of(Obj o, rclow.Lift l) => env == "" ? rclow.text(a, o, l) : rcread.made(a, Q.Copy(), new(), l, o);
+            string b = of(new(), L); var T = new Dict<string, Lst<string>>();
             foreach (var k in O) {
                 string t;
-                try { t = rclow.text(a, new() { [k] = "0" }, new rclow.Lift(a, new() { [k] = "0" })); } catch (Exception) { continue; }
+                try { t = of(new() { [k] = "0" }, new rclow.Lift(a, new() { [k] = "0" })); } catch (Exception) { continue; }
                 if (t != b) T.SetDefault(t, []).Add(k);
             }
             var R = rcbatch.run([((Val)b, b, va, z), .. T.Keys.Select(t => ((Val)t, t, va, z))], fl);

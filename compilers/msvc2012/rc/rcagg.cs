@@ -283,6 +283,14 @@ public static partial class rcagg {
         return @out + x.Cut(i);
     }
 
+    /// <summary>the only run of n neighbouring 8-byte zero stores of the text becomes a local object, set member by member and copied (option bz, proof in Lift.ranked).  With two such runs the text stays</summary>
+    public static string zeros(string t, long n) {
+        var s = new rcread.Src(t); var G = new Dict<string, List<(long off, string x)>>();
+        foreach (string x in s.body) if (STORE.match(x) is M m && m.g(1) == "s8" && m.g(3) == "0i64" && @base(m.g(2)) is { } q) G.SetDefault(q.Item1, () => []).Add((q.Item2, x));
+        var R = G.Values.Where(q => q.Count == n && Enumerable.Range(1, q.Count - 1).All(i => q.OrderBy(z => z.off).ElementAt(i).off == q.Min(z => z.off) + 8 * i)).ToList();
+        return R.Count == 1 && built(list(R[0].Select(z => z.x)))(s) is { } o ? o.text() : t;
+    }
+
     /// <summary>stores of values that continue one another become one local object, set member by member and copied whole behind the
     /// last one (a temporary T(a, b), a result kept in an object first).  Other statements may stand between them.  early: the
     /// members are set further up, 1 = in front of the call before, 2 = as far up as their values allow</summary>

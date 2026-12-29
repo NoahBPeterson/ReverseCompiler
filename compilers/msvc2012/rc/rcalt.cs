@@ -820,6 +820,7 @@ public static partial class rcalt {
         }
         return o;
     }
+    static readonly Rx RETN = re.compile(@"^return \((\w+)\)(v\d+);$");
     static readonly Rx RETV = re.compile(@"^return (v\d+(?:\.o)?);$");
     /// <summary>the variable the last return gives back</summary>
     // rcalt.py:844
@@ -1736,7 +1737,7 @@ public static partial class rcalt {
             if (Q.Count > 1) M.Add(("free", "quiet callees", vowed(null)));
         }
         var t = tree(s);
-        long n = 0;
+        long n = 0, g = 0;
         foreach (var (k, (L, i, up)) in places_of(t).ToLst()) {
             var x = L[i];
             string nm = k.Item1.Cut(null, 44) + (k.Item2 != 0 ? $" #{k.Item2}" : "");
@@ -1746,6 +1747,12 @@ public static partial class rcalt {
             }
             if (canpart(L, i, up)) M.Add(("exit", "part return " + nm, part(k)));
             if (!isif(x)) continue;
+            if (canguard(L, i, up)) {
+                g++;
+                M.Add(("guard", "guard " + nm, guard(k, false)));
+                if (tops(cond(x), "&&").Count > 1) M.Add(("guard", "guards " + nm, guard(k, true)));
+            }
+            if (cantwice(L, i, up)) M.Add(("twice", "an arm for each test " + nm, twice(k)));
             if (cantail(L, i, up)) {
                 M.Add(("tail", "tail " + nm, tail(k)));
                 M.Add(("tail", $"tail {nm}, put", tail(k, true)));
@@ -1780,6 +1787,7 @@ public static partial class rcalt {
             if (canhead(L, i, up)) M.Add(("head", "head " + nm, head(k)));
         }
         if (n > 1) M.Add(("exit", "share returns", shares));
+        if (g > 1) M.Add(("guard", "guards everywhere", guards));
         M.Extend(rcways.alternatives(s, t));
         foreach (string x in rcloop.places(s)) {
             M.Add(("count", "count " + x.Cut(null, 50), rcloop.counted(x)));
@@ -1789,6 +1797,8 @@ public static partial class rcalt {
         if (n > 1) {
             M.Add(("result", "result", result()));
             if (on(lastvar(s))) M.Add(("result", "result in " + lastvar(s), result(own: true)));
+            else if (s.body.Count > 0 && RETN.match(s.body[-1L]) is { } rn && rcread.narrower(s, rn.g(2)) == rn.g(1))         // `return (s4)v1;`, v1 loaded with movsxd for its wide readers: the variable of the text is the small one
+                M.Add(("result", $"result in {rn.g(1)} {rn.g(2)}", s => rcread.narrow(rn.g(2))(s) is { } n ? result(own: true)(n) : null));
             foreach (string d in V.Cut(null, 3)) {
                 M.Add(("result", "result = " + d, result(d)));
                 M.Add(("result", $"result = {d} late", result(d, true)));

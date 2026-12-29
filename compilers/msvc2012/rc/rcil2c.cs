@@ -486,6 +486,7 @@ public static partial class rcil2c {
 
         // rcil2c.py:336
         public X leaf(rcil.Leaf o, Dict<long, rcil.Leaf> by_p, bool vol = false, bool lhs = false, bool cast_ = false) {
+            System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();                 // a value that reads itself (a list undone wrongly) ends as an error, not with the process
             long k = o.k;
             Ty T = (o.cls, o.size);
             if (k == 1) {
@@ -712,7 +713,7 @@ public static partial class rcil2c {
         /// * `(x + c1) + c2` with one type for both sums (EquivType 100cce90: class, sign and size): the reader adds the constants.  Differences and products are not joined.
         /// The last two not inside the index of a subscript at any depth (stream operator 0x28, second operand) and not for the offset a member access adds itself (0x27).  `x * 0`, `x &amp; 0`, `x % 1` stay.
         /// Such a constant was none to the reader: it was put in later for a parameter of an expanded function (SubstituteActualAddresses 1008ba80) or was its value.  Written kk&lt;T, c>()</summary>
-        (bool a, bool b) putin(rcil.Row r, bool index) {
+        (bool a, bool b) putin(rcil.Row r, bool index, int deep = 0) {
             var src = S.tops(r).Item1; Ty T = rty(r); long op = r.op;
             if (!FROMCALL || on(F.low) || src.Count != 2 || op != 0x53d && !BIN.Has(op) || cls(op == 0x53d ? (src[0].cls, src[0].size) : T) is not (1 or 2)) return (false, false);
             Int? a = constval(src[0]), b = constval(src[1]);
@@ -721,7 +722,7 @@ public static partial class rcil2c {
             if (b is not Int c || index) return (first, false);
             Int ones = Py.mask(8 * src[1].size);
             bool gone = op switch { 0x52c or 0x52d or 0x530 or 0x533 or 0x537 => c == 0, 0x52e or 0x534 => c == 1, 0x531 => (c & ones) == ones, 0x532 => c == 0 || (c & ones) == ones, _ => false };
-            return (first, gone || op == 0x52c && a is null && inner(src[0]) is { op: 0x52c } q && S.tops(q).Item1 is { Count: 2 } t && constval(t[1]) is not null && !putin(q, false).b &&
+            return (first, gone || op == 0x52c && a is null && inner(src[0]) is { op: 0x52c } q && S.tops(q).Item1 is { Count: 2 } t && constval(t[1]) is not null && deep < 64 && !putin(q, false, deep + 1).b &&
                 (cls((t[0].cls, t[0].size)), t[0].size) == (cls(T), T.n));
         }
         /// <summary>the operation whose text stands for this operand, copies left out</summary>
@@ -759,6 +760,7 @@ public static partial class rcil2c {
 
         // rcil2c.py:492
         public X expr(rcil.Row r) {
+            System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();                 // a value that reads itself (a list undone wrongly) ends as an error, not with the process
             var (src, _, by_p) = S.tops(r);
             long op = r.op; var T = rty(r); long c = r.ty >> 12 & 0x1f;
             if (on_("rdrref") && op == 0x525 && src[0].k == 2 && r.dst!.Count > 0 && (r.dst[0].k == 1 || moved!.Has(r.i!.Value))) {
@@ -845,6 +847,11 @@ public static partial class rcil2c {
                 need.Add("s1r");
                 string e = leaf(src[0], by_p).t;
                 return ($"s1r({ELEMENT.Replace(e, m => m.Groups[1].Success ? m.Groups[1].Value + ".m128_f32[0]" : $"{m.Groups[2].Value}.m128_f32[{int.Parse(m.Groups[3].Value) / 85}]")})", (5, 4), 1);
+            }
+            if (r.intr == 0xbb8) {                                                        // the value of an update of a volatile place (rclow.Lift.volup)
+                string m = $"*(volatile {tn(T)}*){wrap(leaf(src[0], by_p), 2)}"; long o = (long)argconst(src[2])!.Value;
+                if (argconst(src[1]) == 1 && o is 0x52c or 0x52d) return ((o == 0x52c ? "++" : "--") + m, T, 2);
+                return ($"({m} {BIN[o]}= {leaf(src[1], by_p).t})", T, 1);
             }
             var d = intrin(r.intr) ?? throw new Unsupported($"intrinsic {r.intr ?? 0:x}");
             string fn = (string)d["name"], ret = (string)d["ret"];
@@ -2349,7 +2356,7 @@ public (Lst<string>, Set<long>) scoped(Lst<string> L, Lst<long> at) {
             (nobind, noearly, taken, nogroup) = ([], [], [], []);
             while (true)
                 try {
-                    return text1();
+                    string t = text1(); return rcname.ON && !on(F.low) ? rcname.marked(t, [.. locals.Where(nameless).Select(b => nm[b])]) : t;
                 } catch (Again e) {
                     if (e.rows is not null) noearly.Update(e.rows);                   // tests that are no early exits after all
                     else if (e.group is long g) nogroup.Add(g);                       // the copies are written one by one

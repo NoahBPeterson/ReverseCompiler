@@ -32,9 +32,17 @@ public sealed class Mem {
         var old = moved.Keys.ToDictionary(p => p, p => Enumerable.Range(0, 100).Select(i => u8(p + i)).ToArray()); foreach (var (p, q) in moved) for (int i = 0; i < 100; i++) if (i is < 0x20 or > 0x23) w8(q + i, old[p][i]);
         foreach (long k in where) if (k << 12 < 0xE0000000 && page.TryGetValue(k, out var b)) for (int i = 0; i < 4096; i += 4) { long v = b[i] | (long)b[i + 1] << 8 | (long)b[i + 2] << 16 | (long)b[i + 3] << 24; if (moved.TryGetValue(v, out long to)) { unchecked { b[i] = (byte)to; b[i + 1] = (byte)(to >> 8); b[i + 2] = (byte)(to >> 16); b[i + 3] = (byte)(to >> 24); } } }
     }
-    public long u8(long a) => pg(a)[a & 0xfff];
+    /// <summary>every value that is read, one after the other (null: not written down); at the numbers in `tell` the place in the model is kept as well</summary>
+    public List<long>? log; public Dictionary<int, (long at, string who)>? tell;
+    long note(long a, long v) {
+        if (tell is not null && tell.ContainsKey(log!.Count)) tell[log.Count] = (a, string.Join(" < ", new System.Diagnostics.StackTrace(2, true).GetFrames().Where(f => f.GetMethod()?.DeclaringType?.Namespace == "model" && f.GetMethod()!.DeclaringType != typeof(Mem)).Take(6).Select(f => $"{f.GetMethod()!.DeclaringType!.Name}.{f.GetMethod()!.Name}:{f.GetFileLineNumber()}")));
+        log!.Add(v); return v;
+    }
+    /// <summary>is there a page of memory at this address that was looked at?</summary>
+    public bool known(long a) => a >= 0x10000 && page.ContainsKey(a >> 12);
+    public long u8(long a) { long v = pg(a)[a & 0xfff]; return log is null ? v : note(a, v); }
     public long u16(long a) => u8(a) | u8(a + 1) << 8;
-    public long u32(long a) { int o = (int)(a & 0xfff); if (o > 4092) return u16(a) | u16(a + 2) << 16; return BitConverter.ToUInt32(pg(a), o); }
+    public long u32(long a) { int o = (int)(a & 0xfff); if (o > 4092) return u16(a) | u16(a + 2) << 16; long v = BitConverter.ToUInt32(pg(a), o); return log is null ? v : note(a, v); }
     public long i32(long a) => unchecked((int)(uint)u32(a));
     public long i64(long a) => unchecked((long)((ulong)u32(a) | (ulong)u32(a + 4) << 32));
     public void w8(long a, long v) => pg(a)[a & 0xfff] = unchecked((byte)v);
@@ -64,7 +72,10 @@ public sealed class Mem {
     public long T(long off) => u32(tls + off);
     /// <summary>which branches of a model were taken: `hit("name")` returns true, `prove .. cover=1` prints the counts</summary>
     public static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> hits = new();
-    public bool hit(string name) { hits.AddOrUpdate(name, 1, (_, n) => n + 1); return true; }
+    public bool hit(string name, [System.Runtime.CompilerServices.CallerFilePath] string file = "", [System.Runtime.CompilerServices.CallerMemberName] string member = "") {
+        if (placed) name = file[(file.LastIndexOfAny(['/', '\\']) + 1)..].Replace(".cs", "") + "." + member + ": " + name; hits.AddOrUpdate(name, 1, (_, n) => n + 1); return true; }
+    /// <summary>`decisions`: the marks carry the file and the method they stand in</summary>
+    public static bool placed;
     /// <summary>instructions that went away with a block nobody reaches any more (GoptDeleteTuples 10157000 takes them off the work list TLS+0xde74 as well)</summary>
     public readonly HashSet<long> swept = new();
     public Tu tu(long p) => new(this, p);

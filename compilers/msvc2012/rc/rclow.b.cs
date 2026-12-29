@@ -18,6 +18,8 @@ public static partial class rclow {
         public void i_ud2(rcfn.Ins x, long k) => i_nop(x, k);
 
         // rclow.py:2049
+        /// <summary>does instruction k load the 8-byte constant 0xffffffff (see i_mov)?</summary>
+        bool umax(long k) => ins[k] is { mn: "mov" } x && x.ops[0] is { k: "r", w: 32 } && x.ops[1] is { k: "i" } c && (c.val & 0xffffffff) == 0xffffffff && opts.Get("umax") != "0" && readers(k).Count == 0;
         public rclow.St? i_mov(rcfn.Ins x, long k) {
             var (d, s) = x.Two();
             if (d.k == "r" && d.reg == "rsp") return null;
@@ -26,6 +28,8 @@ public static partial class rclow {
                 return wr(d.reg, n, new N("sa", null, (1, 8), s.reg == "rsp" ? fn.rsp[k] : fr[k][s.reg!]), k);
             if (d.k == "m" && n == 2 && inreg(s, k)) u2c.Add(k);
             if (d.k == "m" && n == 4 && s.k == "i" && s.val == 0 && floatzero(k)) { put(d, n, new N("f", null, (5, 4), 0.0), k, (5, 4)); return null; }
+            // `mov r32,0FFFFFFFFh` with no reader of the flags behind it: PpSsaMovMinusOne 100762b0 writes a 4-byte constant with these bits, and an 8-byte -1, as `or r,-1`; only the 8-byte 0xffffffff stays a mov (option umax)
+            if (umax(k)) return wr(d.reg, 8, C(0xffffffff, 8), k);
             put(d, n, val(s, k, (0, n)), k);
             return null;
         }
@@ -1185,7 +1189,8 @@ public static partial class rclow {
                             }
                             n.d = new(L);
                         }
-            foreach (var (x, y) in updated(UND)) up[find(x)] = find(y);
+            foreach (var (x, y) in updated(UND).ToList()) up[find(x)] = find(y);
+            foreach (var (x, y) in summed(UND, find)) up[find(x)] = find(y);
             foreach (var (x, y) in reloaded(find)) up[find(x)] = find(y);
             W = new();
             foreach (long i in D) W.SetDefault(find(i), () => []).Add(D[i]);
@@ -1896,6 +1901,7 @@ public static partial class rclow {
         public void unread() {
             scan();
             (vols, vtest, msks, armed, masked) = ([], 0, 0, 0, []);
+            volup();
             framevol();
             static ((long, long, Val, long?), long) key(N m) => ((m.mem.s, m.mem.d, m.mem.va, m.mem.so), m.T.n);
             Lst<(St, N)> L = [];

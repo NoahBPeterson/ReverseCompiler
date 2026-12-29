@@ -4429,3 +4429,86 @@ argument all the same: `GdfRemoveDeadStores` 1009ea20 leaves no such write. The 
 
 **79.11 Tools.** `rc onestep NAME OUT` applies every single step of the search alone to the first texts of a sample and counts which kind makes how many functions exact: a ranking of the decisions the first text gets wrong.
 `rc asm list=FILE` prints the instructions of many functions.
+
+## 80. Exception states the text left out, and forms the search does not reach (29 December 2026)
+
+First texts of 24,449 functions of six programs: 9,114 misses fall into 6,657 different forms of difference. 506 of the misses are functions whose exception table has states the reader's text did not write (`rcobj.raised` gave up and printed the
+function without them). Every switch below is an option of the environment `RCOBJ_name=0` unless another one is named.
+
+**80.1 A state without a call in its region** (`rcobj.haunt`, `still`). `EhSyncWalk` 10097d20 marks every state that is open at a call that may throw, `EhSyncCleanDtor` 10098b90 takes the unmarked ones out of the tables. Both belong to
+`EhSynchronousCleanup` 100996c0, which `dop2_InitialOptsAndSetup` 100961b0 runs behind the inliner and in front of every folding of constants. So a state in the tables whose statements hold no call did hold one, in a branch that was folded away later
+(`if (alloc != other.alloc) clear(); else swap(..);`). The text gets such a branch at the start of the region: a condition that only the inliner makes constant. An empty inline function does not keep the state.
+
+**80.2 A call that never returns** (`rcfn.stops`, `undone`, switches `RC_STOPS`, `RC_UNDONE`). `RdrFunction` 1014a5a0 puts the jump 0x54e behind a call to a function known not to return, and nothing flows from there. Two traces in the caller: a register
+every call destroys is read behind the join as if the call were not there; or a state with an object ends right behind the call although its destructor is missing. `rcsig.live_in` joins the ways (`RC_WAYS`).
+
+**80.3 Which statements belong to the object**
+- `fifth`: a parameter from the fifth on is stored by the caller, so no store at the entry shows it (cells from 40 on).
+- `based`: the call of the base's constructor in front of the store of the class's own table is a part of the constructor.
+- `past`: blocks that do not use the object may stand between its construction and its first use.
+- `placed`: `new (place) C(..)` whose class has an operator delete with the place. The cleanup code works the place out again from the variables of the source, which stay in memory for it; the text writes the place inside the new expression.
+- `inner`: an object declared at the head of a block gets a block of its own.
+- `newz`: `v = 0; .. if (p) v = C(p, ..);` is `v = new C(..)`: value numbering made one value of the two zeros.
+
+**80.4 The destructor in the main path** (`asis`, `qualified`). The cleanup code calls the destructor as a function of its own; the main path has it expanded, and `InlineCandidate` (ch. 04) decides at each place anew which calls inside are expanded as well.
+So the two copies need not look alike. When the function's body does not fit the main path, the destructor is written as it stands there. `p->~T()` goes through the scalar deleting destructor with the flag 0, which is not `__forceinline` and is only
+expanded while it is small; `p->T::~T()` calls the destructor itself (front end, not verified in the code; probes d0, d1: 38 rows and 0).
+
+**80.5 Values that cross the end of an expanded body** (`reread`, `wanted`). `VNF_AvailableMemory` takes a stored value for the load of the member. So a value the constructor worked out and the code behind it uses is read from the member again, or set again when it is a constant.
+
+**80.6 Alignment of a nameless object** (`rclow.frames`, `RC_EHAL`). A declared variable has the alignment of the size table (`getsym` 10123ee0, `MdmSizeBasedAlignment` 10197f60, see 68.1), a temporary (`do_allotemp` 10116630) the one of its type.
+
+**80.7 A volatile place that is updated** (`rclow.volup`, option `vup`). `v += x` on a volatile place and the read of its value behind it: `opeq_tuple` 1004de80 keeps the operation in memory, `RdrOpEq` 1008c590 writes the address twice, and the value is
+loaded again. For a place that is not volatile the operation stays in the register. Probe fC_vol1.
+
+**80.8 `x = x + y` of two variables** (`rclow.summed`, option `sumv`). `Opeq` 1004dde0 makes a two-operand sum when the target stands among the operands; a sum of two variables into a third has three operands up to the allocator and comes out as `lea`.
+So `add x, y` where x is one of several values of its variable says that the variable is x itself.
+
+**80.9 Order of two copies** (`rclow.loadfirst`, `placefirst`, option `ldf`). With `load A; load B; store B; store A`, `SchSelectInstrs` 100e5600 takes of two instructions with one weight the one that stands first in the list; a store is ready only behind
+its load (`SchAddToReadyList` 100e5ea0). So the loads show the order of the statements. For an address (`lea`) the register shows it (`NColDeterminePhysregAvail` 10069570 takes the first free one).
+
+**80.10 A returned pointer that is no hidden result** (`rclow.waited`, option `slw`). `WpaIsRestrictByDesignParam` 101976c0 makes the hidden place of a returned object unaliased (and `this` of a constructor, behind a flag of the command line). A store
+through it depends on no other access (`DagBuildGraph` 100e29e0). A store that was ready and still waited for one goes through a plain pointer.
+
+**80.11 A variable that is a class with one member** (`rclow.ranked`, option `rko`). `NColPrioritizeCandidates` 10184d70 puts lives of a type class outside 1..4 (floats, aggregates) into a list of its own, served before the whole numbers, and each life takes the The rule is an inference, not a proof: `rcread.lifted` offers the text without it as a choice of its own (`rko` = 0).
+first register of `NColMdGetPrefRegOrder` 1009e500 that is free over all of it. Whole numbers follow, lives inside one block first, then those over several blocks; in functions with loops `NColMdAdjustPriority` 10185150 puts the best of the second
+group in front when its priority is more than 16 times the best of the first. So a life that holds an earlier register than another one, although as a whole number it would have been served later, belongs to an aggregate. The priorities are worked out from the bytes (blocks, loops, pressure), so they are estimates: the rule asks for a factor of 2 between two lives of several
+blocks. That factor was found by trying, it is not a condition of the compiler.
+
+**80.12 Conditional moves and shared zeros** (`rclow.oftwo`, option `cond`; `sharedzero`, option `zshare`). A `cmov` between two addresses of the frame was a `?:` with two objects as results: of two cells with the same size and number of references,
+`ColorStackElements` 100e1b40 places the one it met first in front. A conditional move with a constant arm and its own test behind it was one expression; with a branch, `GoptConstantFoldCompareBlk` 101119f0 would have sent the constant arm past the test.
+A zero in `ecx` where `eax` was free is one value with a zero of another block (`NColDeterminePhysregAvail`); the operand of a memset (`CgiMemset` 10153e30) is a value of its own.
+
+**80.13 `x & K | C`** (`rcread.masked`, option `pmask`). `OptPushCstMask` 1016fa40 hands the inverse of C down to the constant under the `&`: the bits C covers are cleared in K, or all set when that gives the smaller number (a negative K). A negative K in the
+bytes without the bits of C was therefore no operand of the `|` when the step ran: the masked value stood in a variable of its own. A positive K without them says nothing.
+
+**80.14 Code the source wrote several times** (`rc/rcalt.guard.cs`, search steps `guard`, `guards`, `an arm for each test`). `FgDoCommonTailMerge` 100b4e10 and `FgTryTailMerge` 100b6d60 join equal blocks behind the register allocator. The allocator still
+counted every copy: `NColAddRegPrefRange` 101850c0 keeps the register of a parameter or call result free for 15 tuples behind the copy out of it.
+
+**80.15 Copies whose source still holds the value** (`rc/rclow.copy.cs`). `nullcopy` (option `nulc`): a second `mov rbx, rax` behind `test rax, rax; je` was the constant 0 (`CleanSsaMdSubstConst` 1013f7e0 reads a constant from a register known to hold it).
+`copylate` (`cpyo`): a store that uses the copy as its base while the source still holds the value stood behind the next write of the source, else `PpSsaRegCopy` 10074ed0 had put the source there (`PpSsaMdRegCopySubstWorthIt` 100755c0 compares the lengths).
+
+**80.16 Class parameters the bytes show** (`rc/rcread.iter.cs`, option `tagi`; `rclow.cells`, option `cells`). A home place that holds an unset tag's byte (79.5) and the parameter itself: `MdmFlagUnsafeForStackPackParams` 10072750 allows the shared place only when
+the parameter is read plainly, so it was copied, and its store stays only for an aggregate. Several stores of a register into its parameter's home place without a read are assignments to a parameter of a class type (which routine keeps them: not verified in the code).
+
+**80.17 Loops that are never entered** (`rclow.pads`, `rcread.deadloop`, option `pads`). Only a label with the mark "head of a loop" is padded to 16 (`EncLengthenBranches` 1011b560); `LgFindLoops` 10072360 gives it to the target of a way back, and
+`FgCoalesceLabelGroup` 100b2b10 keeps it. A padded label without a way back had one (which pass takes the loop away: not verified in the code).
+
+**80.18 Small ones.** `mov r32, 0FFFFFFFFh` with no reader of the flags behind it is the 8-byte constant 0xffffffff, a 4-byte one would be `or r, -1` (`PpSsaMovMinusOne` 100762b0; option `umax`). `add eax, imm32` in its short form lost its sign in the
+disassembler, which hid range tests from `rclow.ranges` (`GoptRangeCmpFold` 10155b40; option `rgax`). A two-address operation on an argument register is worked out in the variable's own register (`NColSubsumption` 1009ab40), so it says nothing about a further
+argument (option `inpa`). `strcmp` against 0, expanded in place, is one loop over the distance of the two pointers (`CgiStringCompare` 1014ff60; switch `RC_strcmp`). The scope of an object reaches over the last use of a value loaded from it (option
+`ends1`; `ComputeReachesAndAliases` 101ca080; which routine puts the cell in the place of the register: not verified in the code).
+
+**80.19 Tools.** `rc places NAME OUT ..` tells which step of the search makes which place of a first text right. `rc first @FILE SEED OUT` takes the functions of a list.
+
+**80.20 Later the same day.** Arrays of objects built and destroyed through `__ehvec_ctor` / `__ehvec_dtor` are written as one object whose destructor has fixed arguments (`rcobj.array.cs`, option `RCOBJ_array`; 8 of the first 11 exact). A cleanup piece that adds a constant to the address of a frame object destroys the object at that place (`inobj`). `reread` (80.5) also holds for the copy of a parameter. A start value handed to the constructor by address belongs to the call (`starts`). `still` (80.1) leaves the region of a `try` alone. A class handed over by value, destroyed by the callee (`rcobj.value.cs`, `RCOBJ_byval=1`), is written but **not measured** and off.
+
+## 81. Variables without a name: the way back of the inliner (29 December 2026)
+
+**81.1 Where the compiler asks.** The front-end record of a local variable says whether it has a name (+4). Asked by `GoptCanCopyValue` 1010f280 and `GoptCopyPropagation` 1005aca0 (a value is put in the place of a copy without a name, a named one can stay), by the numbering of places for the alias test (all nameless ones share one number), and when stores are removed. Read; checked with the model: copying only this fact from the true first list into the list of the printed text gives the bytes in 5 of 11 functions, together with others in 8.
+
+**81.2 Who makes them.** `ActualsToFormals` 10060930 with `newname` 100a5c30: a parameter of an expanded function that is not replaced by its argument. `ExamineInlinee` 100bb180 and `BuildArgMap` 100b9e10 decide that: a calculated value or a value from memory that is read a second time becomes a variable, a plain variable, a constant or the address of a variable goes into its places. `do_allotemp` 10116630: temporaries of the front end.
+
+**81.3 The writer** (`rc/rcname.cs`, switch `RC_name=1`, off). `marked`: the printer of a true list marks the nameless variables it could not make a helper function for (`register`, a word this compiler ignores). `expand`, at the moment a text is compiled: the statements from behind the setting to the last reading become a `__forceinline` function with the variable as parameter; what the statements write goes in by reference. Refused: jumps out of the stretch, a `return` inside, `case` marks. Measured on 94 known functions from 300 bytes on: exact from the true first list 60 instead of 56, none lost.
+
+**81.4 Not decidable from the bytes so far.** In lists the reader makes, most of these variables are gone. Marking every address that is set once and read twice loses 3 of 800 larger functions and gains none (`mark`); as a step of the search (`RC_nameless=1`) it repairs one more place of 310. Both off.

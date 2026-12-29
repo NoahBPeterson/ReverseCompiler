@@ -231,7 +231,7 @@ public static partial class rcread {
             long i = next(range(L.Count).Where(k => (L[k].Contains(" rt_fn(") || L[k].Contains("::rt_fn(") || L[k].Contains("::~rt_fn(")) && !L[k].EndsWith(';')));
             head = L.Cut(null, i + 1);
             long j = i + 2;
-            while (j < L.Count && LOCAL.Is(L[j]) && !L[j].Strip().StartsWith("return")) {
+            while (j < L.Count && LOCAL.Is(L[j]) && !L[j].Strip().StartsWith("return") && L[j].Strip()[0] != '{') {      // (`{ P v18;` opens a block, it is no declaration)
                 decl.Add(L[j].Strip());
                 j++;
             }
@@ -254,7 +254,7 @@ public static partial class rcread {
             var rx = re.compile($@"^(.*?)\s*\b({v})(\[[^\]]*\])?;$");
             foreach (string d in decl) {
                 var m = rx.match(d);
-                if (m is not null) return (m.g(1).Strip() is var t && t is "PR" or "PCR" ? "P" : t, on(m[3]));
+                if (m is not null) return (m.g(1).Strip().Replace("register ", "") is var t && t is "PR" or "PCR" ? "P" : t, on(m[3]));     // (`register`: rcname)
             }
             return (null, false);
         }
@@ -563,7 +563,8 @@ public static partial class rcread {
         var rx = re.compile($@"\(\(s8\){v} \+ (\d+)i64\)");
         bool inside(long x) => c <= x && x < c + n;
         var hit = range(s.body.Count).Where(k => rx.finditer(s.body[k]).Any(m => inside(int64(m.g(1))))).ToLst();
-        if (hit.Count < 2 || v.StartsWith('v') && count(s.body, ln => ln.StartsWith(v + " = ")) != 1 || v.StartsWith('a') && any(s.body, ln => ln.StartsWith(v + " = "))) return null;
+        if (hit.Count < 2) return null;
+        var at = range(s.body.Count).Where(k => s.body[k].StartsWith(v + " = ")).ToLst(); bool more = at.Count > (v[0] == 'v' ? 1 : 0);
         long i = hit[0];
         long b = block(s, new(hit));
         if (b >= 0 && b > i) return null;
@@ -574,6 +575,8 @@ public static partial class rcread {
             if (st < 0) (i, st) = (j, 0);
         }
         while (i > 0 && !(simple(s.body[i - 1]) || opens(s.body[i - 1]))) i--;
+        // v is set more than once: not between the new variable and its last reader, and no loop leads from there back to a reader
+        if (more && (at.Any(k => i <= k && k <= hit[-1L]) || range(0, i).Any(k => (s.body[k].StartsWith("do ") || s.body[k].StartsWith("while ") || s.body[k].StartsWith("for ")) && opens(s.body[k])))) return null;
         var o = s.copy();
         string w = o.@new();
         string rep(M m) {
@@ -748,10 +751,15 @@ public static partial class rcread {
     public static Alt copiedarg(string v) => s => {
         if (!s.formals().TryGet(v, out var T) || !(T.StartsWith("U_") || T.StartsWith("W_")) || any(s.body, x => x.EndsWith($" = {v};"))) return null;
         var o = s.copy(); var rx = word(v); string w = s.@new();
-        o.decl.Add($"{T} {w};");
-        o.body = [$"{w} = {v};", .. o.body.Select(x => rx.sub(w, x))];
+        // a type with a constructor of its own (`U_a1();`, declared only) is copied where it is declared: a plain declaration would call it
+        if (any(s.head, x => x.Contains($" {T}(); }}"))) { o.decl.Add($"{T} {w} = {v};"); o.body = new(o.body.Select(x => rx.sub(w, x))); }
+        else { o.decl.Add($"{T} {w};"); o.body = [$"{w} = {v};", .. o.body.Select(x => rx.sub(w, x))]; }
         return o;
     };
+    /// <summary>two iterators of a class type handed on to an expanded function: the first one's address is taken there (`_Ptr_cat(_First, _Dest)` of the library, a function of references), so it lies in memory in the home place of its
+    /// parameter, which has to be read plainly for that (MdmFlagUnsafeForStackPackParams 10072750: an argument of a call does not count); the other one is an aggregate of one member, which the allocator serves
+    /// before the integers (NColPrioritizeCandidates 10184d70, class 0 and 1)</summary>
+    public static Alt iterators(string v, string w) => s => wrappedarg(w)(s) is { } o ? copiedarg(v)(wrappedarg(v)(o) ?? o) : null;
 
     static readonly Rx FIELD = re.compile(@"^m(\d+)_(\d+)_(\d+)\.f$"), PLAIN = re.compile(@"^o\d+$");
     /// <summary>(offset, type) of the member f of the own object v</summary>
@@ -979,6 +987,26 @@ public static partial class rcread {
         return o;
     };
 
+    static readonly Rx MASKED = re.compile(@" & (-\d+(?:i64)?|\d+u(?:i64)?)$"), ORED = re.compile(@"^\)? \| \(?(\d+)(?:u|i64|ui64)?\b");
+    /// <summary>`x &amp; K | C` with a negative K that lacks a bit of C: OptPushCstMask 1016fa40 hands the inverse of C down to the constant under the `&amp;` and, when that is a negative number,
+    /// sets the bits C covers.  In the bytes K has them not, so the `&amp;` was no operand of the `|` when it ran: its value stood in a variable of its own.  (A positive K would lose the bits of C: not
+    /// used, no probe.)  Option pmask: "0" off</summary>
+    // hand texts: runs/low/claude/fCh/m1.cpp to m3.cpp (two statements and a bit field are joined as well)
+    static string masked(string t) {
+        for (int round = 0; round < 8; round++) {
+            var s = new Src(t); string? w = null;
+            foreach (var (i, a, b, k) in parts_of(s, true)) {
+                string ln = s.body[i], x = ln.Cut(a, b);
+                if (k != "bin" || MASKED.search(x) is not M m || ORED.search(ln.Cut(b)) is not M o) continue;
+                string g = m.g(1); bool wide = g.EndsWith("i64"); var K = System.Numerics.BigInteger.Parse(g.Replace("ui64", "").Replace("i64", "").Replace("u", "")); var C = System.Numerics.BigInteger.Parse(o.g(1));
+                if (K.Sign > 0) K -= System.Numerics.BigInteger.One << (wide ? 64 : 32); if (K.Sign >= 0 || K < -(System.Numerics.BigInteger.One << (wide ? 63 : 31)) || (K & C) == C) continue;
+                if (keepart(ln, places(s.body, ln).Index(i), x)(s) is { } r) { w = r.text(); break; }
+            }
+            if (w is null) break; t = w;
+        }
+        return t;
+    }
+
     static readonly Rx OBJECT = re.compile(@"\b([av]\d+)(\[[^\]]*\])?;$"), OWNED = re.compile(@"(?<![\w.&])(v\d+(?:\.mv\d+)?)\.(?:m\d+_\d+_\d+\.f|o\d+)\b"), OFFSET = re.compile(@"\(\(s8\)([av]\d+) \+ (\d+)i64\)");
     /// <summary>[(kind, name, function)]</summary>
     // rcread.py:958
@@ -1018,6 +1046,7 @@ public static partial class rcread {
             foreach (var (v, _) in s.formals().Items) {
                 M.Add(("object", "class parameter " + v, wrappedarg(v)));
                 M.Add(("object", "copy of parameter " + v, copiedarg(v)));
+                foreach (var (w, _) in s.formals().Items) if (w != v) M.Add(("object", $"copy of parameter {v}, class parameter {w}", iterators(v, w)));
             }
         var many = new Dict<string, Set<long>>();
         foreach (var (i, a, b, k) in parts_of(s)) if (k != "call") many.SetDefault(B[i].Cut(a, b), () => []).Add(i);
@@ -1058,7 +1087,7 @@ public static partial class rcread {
         foreach (var (v, U) in off.Items) {
             var K = sorted(U);
             foreach (var (i, c) in enumerate(K))
-                foreach (long n in new long[] { 8 * 2, 1 << 20, 64 })
+                foreach (long n in new long[] { 8 * 2, 1 << 20, 64, 24, 32 })
                     if (K.Cut(i).Where(k => k < c + n).Sum(k => U[k]) > 1 && c >= 8) M.Add(("base", $"address {v}+{c} {n}", based(v, c, n)));
         }
         var seen2 = new Set<(long, string)>();
@@ -1148,7 +1177,7 @@ public static partial class rcread {
     public static readonly Cost FAIL = (1 << 20, 1 << 20, 1 << 20);
     /// <summary>kinds whose effect may show only together with another one</summary>
     public static readonly Set<string> LATENT = ["inline", "reload", "loop", "scope", "exit", "split", "else", "known", "home", "unshare", "result", "volatile", "swap",
-        "head", "own", "count", "keep", "tail", "object", "whole", "apart", "flag", "via", "type", "behind", "dup", "fork", "hole", "built", "thru"];
+        "head", "own", "count", "keep", "tail", "object", "whole", "apart", "flag", "via", "type", "behind", "dup", "fork", "hole", "built", "thru", "guard", "twice"];
 
     /// <summary>exchanges called for by the scheduler's order</summary>
     public static bool SCHED = env("RC_SCHED", "0") != "0";
@@ -1310,7 +1339,7 @@ public static partial class rcread {
                     var r9 = LAST.Pop(stt, null!);
                     Lst<(string, string, Alt)> X = [];
                     if (r9 is not null && SCHED && !early) X = rcsched.alternatives(st, r9);
-                    foreach (var (kind, nam, f) in X + rcbatch.timed("alternatives", () => alternatives(st)) + (rcvars.ON ? rcvars.alternatives(st) : []) + (!early && (top.c.rows <= MUT || rcoracle.on) ? rcmut.alternatives(st) : [])) {
+                    foreach (var (kind, nam, f) in X + rcbatch.timed("alternatives", () => alternatives(st)) + (rcvars.ON ? rcvars.alternatives(st) : []) + (rcname.STEPS ? rcname.alternatives(st, alternatives(st) + rcvars.alternatives(st)) : []) + (!early && (top.c.rows <= MUT || rcoracle.on) ? rcmut.alternatives(st) : [])) {
                         if (early && kind == "order") continue;
                         var o = rcbatch.timed("apply", () => f(st));
                         if (o is not null && (!cost.Has(o.text()) || !early && phases.Length > 1))
@@ -1500,7 +1529,10 @@ public static partial class rcread {
     /// <summary>a call in front of a return becomes a jump only when no own object whose address went away is still in scope (the callee
     /// could use it).  The bytes hold such a jump: the scope of these objects was over, they get a block of their own</summary>
     // rcread.py:1437
-    public static Src ended(Src s, bool inner = true) {
+    /// <param name="held">what is loaded from such an object as the last thing and then read behind a call or an interlocked operation out of its register: those statements lie in the scope as well, up to the return (a
+    /// destructor at the end of it).  Behind the end of the scope no call and no `lock` writes the cell (ComputeReachesAndAliases 101ca080), and the compiler reads the value from the cell again.  Which routine puts the cell in
+    /// the place of the register: not verified in the code.  Option ends1: "0" off</param>
+    public static Src ended(Src s, bool inner = true, bool held = false) {
         var V = s.decl.Select(d => OBJECT.search(d)).Where(m => m is not null).Select(m => m!.g(1)).Where(v => { var rx = re.compile($@"&{v}\b"); return any(s.body, ln => rx.Has(ln)); }).ToLst();
         var W = V.Select(v => re.compile($@"(?<![\w.]){v}\b")).ToLst();
         var U = new Set<long>(range(s.body.Count).Where(i => any(W, rx => rx.Has(s.body[i]))));
@@ -1508,6 +1540,12 @@ public static partial class rcread {
         long k = block(s, U);
         var S = statements(s, k);
         long? place(long u) => next(enumerate(S).Where(q => q.x.a <= u && u <= q.x.b).Select(q => (long?)q.i), null);
+        if (held) for (long g = 0; g < 4 && place(max(U)) is long at; g++) {
+            var m = PUTIN.match(s.body[S[at].a]); if (S[at].a != S[at].b || m is null || !V.Contains(m.g(2))) break;
+            var rx = re.compile($@"(?<![\w.]){m.g(1)}\b"); var R = range(S.Count).Where(q => q > at && range(S[q].a, S[q].b + 1).Any(i => rx.Has(s.body[i]))).ToLst();
+            if (R.Count == 0 || range(S[R[-1L]].a, S[R[-1L]].b + 1).Any(i => s.body[i].StartsWith("return ")) || !range(S[at].b, S[R[-1L]].b).Any(i => s.body[i].Contains("_Interlocked") || CALLED.Has(s.body[i]))) break;
+            U.Add(S[R[-1L]].a);
+        }
         if (place(min(U)) is not long lo || place(max(U)) is not long hi || lo == 0 && hi == S.Count - 1 && (k < 0 || !inner)) return s;
         var o = s.copy();
         var DX = V.Select(declared).ToLst();
@@ -1521,6 +1559,7 @@ public static partial class rcread {
         return o;
     }
 
+    static readonly Rx PUTIN = re.compile(@"^(v\d+) = (?:\(\w+\))*\(?(v\d+)\)?;$"), CALLED = re.compile(@"FUN_|->v\(|\)\(");
     public static string AXIS = "1";
     /// <summary>"0": without the forms of rccall</summary>
     public static string CALLS = env("RC_CALLS", "1");
@@ -1585,6 +1624,9 @@ public static partial class rcread {
             if (o is not null) t = o.text();
         }
         if (O.Get("conv") != "0") t = rcalt.conversions(t);
+        if (O.Get("tagi") != "0" && t.Contains("tgu()")) t = iterated(t, L);
+        if (t.Contains("FUN_eb0")) t = celled(t);
+        if (t.Contains("FUN_ec00")) t = deadloop(t);
         if (on(kn)) t = rcalt.knowns(new Src(t)).text();
         if ((O.StrOr("ends") is { Length: > 0 } en0 ? en0 : env("RC_ends") ?? "1") is var en && en != "0" && t.Contains("goto L")) t = rcalt.unmerged(new Src(t), en).text();
         if (rcloop.WHY) rcloop.FOR.Value = L.addr;
@@ -1597,12 +1639,15 @@ public static partial class rcread {
         if (van != "0" && on(rckeep.empty(L.fn))) t = rckeep.objects(new Src(t), DEF, CALL, block, opens, simple, int64(van)).text();
         if (L.wides != 0) t = rckeep.truth(t, L.opts.Get("ret4") != "0");
         if (O.Get("iv") != "0" && t.Contains(" * ")) t = rckeep.product(new Src(t)).text();
-        if (p.Get("ended") != "0" && any(L.fn.blocks, b => b.term == "tail") && TAKEN.Has(t)) t = ended(new Src(t), p.Get("inner") != "0").text();
+        if (p.Get("ended") != "0" && any(L.fn.blocks, b => b.term == "tail") && TAKEN.Has(t)) t = ended(new Src(t), p.Get("inner") != "0", O.Get("ends1") != "0").text();
         if (p.Get("fork") != "0" && env("RCOBJ_fork") != "0") {
             long n = rcjoin.diamonds(L.fn);
             if (n != 0) t = rcjoin.both(t, n);
         }
-        return t;
+        if (O.Get("pmask") != "0" && t.Contains(" & ") && t.Contains(" | ")) t = masked(t);
+        if (!t.Contains("_FUN_ea00(")) foreach (var (_, n) in L.selfzeros) t = rcagg.zeros(t, n);       // members of a local object with a zero each (Lift.ranked, option bz)
+        if (!t.Contains("_FUN_ea00(")) foreach (string v in L.firstnames) if (VNAME.Is(v) && !t.Contains("&" + v) && wrapped(v)(new Src(t)) is { } w1) t = w1.text();       // registers given out of turn (Lift.ranked)
+        return rcname.ON ? rcname.mark(t) : t;
     }
 
     /// <summary>the text the reader begins with, before anything is compiled: every open point at its first value</summary>
@@ -1677,6 +1722,7 @@ public static partial class rcread {
                 if (A["ends"].Count > 1) cur["ends"] = ""; else A.Del("ends");
             }
             else if (make(with(cur, "ends", "0")) != best.t) (A["ends"], cur["ends"]) = (["", "0"], "");
+            if (L0.opts.Get("rko") != "0" && make(with(cur, "rko", "0")) != best.t) (A["rko"], cur["rko"]) = (["", "0"], "");     // a register given out of turn (Lift.ranked, NColPrioritizeCandidates 10184d70): inferred from the order of the lives, the search may take it back
             if (AXIS != "0" && !ReferenceEquals(rcwhole.every(s), s)) {              // no byte shows it but the window it shortens: both are tried
                 A["whole"] = ["", "1"];
                 cur["whole"] = "";
@@ -1771,6 +1817,8 @@ public static partial class rcread {
     static double number(Val v) => v.IsStr ? float64((string)v) : (double)v;
     static long whole(Val v) => v.IsStr ? int64((string)v) : v.IsFloat ? int64((double)v) : (long)v;
 
+    /// <summary>RC_START: "0" the search starts from the lifted texts with the fewest differing rows, "1" also from the one with every choice as proven, "only" from that one alone</summary>
+    static readonly string START = env("RC_START", "0");
     // rcread.py:1652
     public static Obj one((string, Obj) x) {
         var (addr, opts) = x;
@@ -1803,6 +1851,9 @@ public static partial class rcread {
                 if (S.Count > 1) S.Pop();
                 S.Add((other, null, new Lst<(long, long, Lst<string>)>()));
             }
+            // the text with every open point as the bytes prove it: another choice can have fewer differing rows and still drop something the original has (an argument the callee ignores), and then no step leads to the end
+            bool proven(Low v) => v.q.Items.All(q => !dflt.Has(q.k) || q.v == dflt[q.k]);
+            if (START != "0" && L[0].r != 0 && L.FirstOrDefault(v => proven(v)) is { f: not null, r: < 1 << 20 } own) { if (START == "only") { S.Clear(); F.Clear(); } if (!S.Any(x => x.v.t == own.t)) S.Add((own, null, new Lst<(long, long, Lst<string>)>())); }
             if (F.Count > 1 && L[0].r != 0) {                 // a short look from each, then on from the two best
                 var P = new Lst<(long b, Low v, Src? s, Lst<(long, long, Lst<string>)> lg)>();
                 foreach (var v in sorted(F.Values, v => v.r)) {

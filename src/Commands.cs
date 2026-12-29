@@ -13,7 +13,7 @@ public static class Commands {
     public static string Doc(string name) {
         var asm = typeof(Commands).Assembly;
         if ((asm.GetType(name) ?? asm.GetType("scripts." + name))?.GetField("DOC", S | BindingFlags.NonPublic)?.GetRawConstantValue() is string d) return d.Trim('\r', '\n');
-        foreach (var root in new[] { AppContext.BaseDirectory + "../src", AppContext.BaseDirectory + "../../..", rcpath.ROOT + "/src" })
+        foreach (var root in new[] { AppContext.BaseDirectory + "../src", AppContext.BaseDirectory + "../../..", rcpath.ROOT + "/src", rcpath.in_compiler("").TrimEnd('/', '\\') })
             foreach (var sub in new[] { "scripts", "rc", "test" }) {
                 string p = $"{root}/{sub}/{name}.cs";
                 if (!File.Exists(p)) continue;

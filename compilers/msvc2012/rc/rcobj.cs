@@ -77,7 +77,37 @@ public static partial class rcobj {
         /// <summary>the frame cell: a number, "g" for a global object, None</summary>
         public Val cell;
         public long? place; public long n, glob;
+        /// <summary>delete: the place the cleanup code works out again from the variables of the source: C12 = the 8 bytes of cell 12, I12 = its 4 bytes widened, G = an address, L() = a load</summary>
+        public string? where;
 
+        static readonly Rx MOV = re.compile(@"^(mov|movsxd) (r\w+), (?:qword|dword) ptr \[(\w+)(?: ([+-]) (0x[0-9a-f]+|\d+))?\]$"), MUL = re.compile(@"^imul (r\w+), (\w+), (0x[0-9a-f]+|\d+)$"),
+            ADD = re.compile(@"^add (r\w+), (\w+)$"), LEA = re.compile(@"^lea (r\w+), \[rip ([+-]) (0x[0-9a-f]+)\]$");
+        /// <summary>`new (place) C(..)` whose class has an operator delete with the place: the cleanup code calls it with the pointer and the place, and the place is the expression of the source, worked out
+        /// again from the variables it names (they stay in memory for that): (cell of the pointer, the expression), null for any other code</summary>
+        // probe: runs/low/claude/hE/n1.txt, n5.txt
+        static (long, string)? placed(Lst<rccmp.GI> rows, long depth) {
+            Dict<string, string> R = new();
+            foreach (var row in rows) {
+                string t = str(row).Words(1)[1];
+                if (t.StartsWith("push ", "sub rsp", "mov rbp, rdx", "nop", "mov qword ptr [rsp + 0x10], rdx")) continue;
+                if (t.StartsWith("call 0x") || t.StartsWith("jmp 0x")) return R.Get("rcx") is { } c && c[0] == 'C' && R.Get("rdx") is { } e && e[0] != 'C' ? (int64(c.Cut(1)), e) : null;
+                if (MOV.match(t) is { } m) {
+                    long d = on(m[5]) ? int64(m.g(5), 0) * (m[4] == "-" ? -1 : 1) : 0;
+                    if (m[3] == "rbp") R[m.g(2)] = (m[1] == "mov" ? "C" : "I") + str(d - depth);
+                    else if (R.Get(m.g(3)) is { } b) R[m.g(2)] = (m[1] == "mov" ? "L" : "W") + "(" + (d != 0 ? $"({b}+{d})" : b) + ")";
+                    else return null;
+                }
+                else if (MUL.match(t) is { } u && R.Get(u.g(2)) is { } f) R[u.g(1)] = $"({f}*{int64(u.g(3), 0)})";
+                else if (ADD.match(t) is { } a && R.Get(a.g(1)) is { } g) {
+                    if (R.Get(a.g(2)) is { } h) R[a.g(1)] = $"({g}+{h})";
+                    else if (char.IsDigit(a.g(2)[0])) R[a.g(1)] = $"({g}+{int64(a.g(2), 0)})";
+                    else return null;
+                }
+                else if (LEA.match(t) is { } l) R[l.g(1)] = F("G%x", row.addr + row.raw.Count + int64(l.g(3), 16) * (l[2] == "+" ? 1 : -1));
+                else return null;
+            }
+            return null;
+        }
         static readonly Rx GUARD = re.compile(@"^(and|btr) eax, (0x[0-9a-f]+|\d+)$");
         static readonly Rx FIXED = re.compile(@"^lea rcx, \[rip [+-] 0x[0-9a-f]+\]$"), RIP = re.compile(@"\[rip ([+-]) (0x[0-9a-f]+)\]");
         // rcobj.py:89
@@ -97,8 +127,15 @@ public static partial class rcobj {
             }
             var C = T.Select(t => rceh.CELL.search(t)).Where(m => m is not null).Select(m => int64(on(m![2]) ? m.g(2) : "0", 0) * (m[1] == "-" ? -1 : 1) - depth).ToLst();
             string? g = T.Count > 0 && T[-1].StartsWith("call 0x", "jmp 0x") ? T[-1].Words()[-1] : null;
+            if (Py.env("RCOBJ_SAY") == "2") print("funclet " + hex(act) + " | " + " | ".Join(T));
             if (T.Count == 3 && T[0].StartsWith("mov rdx, qword") && T[1].StartsWith("mov rcx, qword") && on(g) && C.Count == 2)
                 (kind, place, cell, call) = ("delete", C[0], C[1], g);
+            else if (vector(T, rows) is { } ve)
+                (kind, cell, call, add) = (ve.Item1, ve.Item2 - depth, "0x" + ve.Item3, ve.Item4);
+            else if (T.Count == 3 && rcdtor.on("inobj") && FRAMED.match(T[0]) is { } fr && fr.g(1).StartsWith("lea") && T[1].StartsWith("add rcx, ") && (T[2].StartsWith("jmp ") || T[2].StartsWith("call ")) && on(g))
+                (kind, cell, call) = ("obj", (on(fr[2]) ? int64(fr.g(2), 0) : 0) + int64(T[1].Cut(9), 0) - depth, g);        // the only member with a destructor of an object in the frame, whose own destructor is expanded in the cleanup code: for the text the member is the object
+            else if (on(g) && T.Count >= 3 && rcdtor.on("where") && placed(rows, depth) is { } w)
+                (kind, cell, call, where) = ("delete", w.Item1, g, w.Item2);
             else if (T.Count > 0 && T[0].StartsWith("mov eax, dword") && T.Contains("test eax, eax") && on(g) && C.Count >= 3 && T[-2].StartsWith("mov rcx, qword"))
                 (kind, cell, call) = ("returned", C[-1], g);
             else if (T.Count > 4 && T[0].StartsWith("mov eax, dword") && T.Contains("test eax, eax") && on(g) && C.Count >= 3 && T[-2].StartsWith("add rcx, ") && T[-3].StartsWith("mov rcx, qword"))
@@ -130,6 +167,10 @@ public static partial class rcobj {
         /// <summary>{variable: (cell, bytes)} of the variables that lie in the frame</summary>
         public Dict<string, (long, long)> frame;
         public Dict<string, string> type;
+        /// <summary>{variable: the alignment its declaration has written, as text}</summary>
+        public readonly Dict<string, string> algn = new();
+        public string al(string v) => algn.Get(v, "")!;
+        static readonly Rx ALIGNED = re.compile(@"^(__declspec\(align\(\d+\)\)) +");
         /// <summary>{cell the cleanup code reads: the value last stored there}; the cells; all values stored there</summary>
         public Dict<long, string> pins; public Lst<long> cells; public Dict<long, Lst<string>> held;
         public Dict<string, string>? env;
@@ -158,21 +199,37 @@ public static partial class rcobj {
                 if (ln.StartsWith("// frame "))
                     foreach (var m in FRAME.finditer(ln)) frame[m.g(1)] = (int64(m.g(2)), int64(m.g(3)));
             type = new();
-            foreach (string q in par + decl.Select(z => z.Cut(null, -1)).ToLst()) {
+            Lst<string> inner = [];                           // declared at the head of a block: the object gets a block of its own, its variable is taken out of the lifter's
+            if (rcdtor.on("inner") && B.Any(q => MARK.Is(q))) {
+                bool state(string v) => frame.TryGet(v, out var f) && S.Any(s => s.kind == "obj" && f.Item1 <= s.cell && s.cell < f.Item1 + f.Item2);
+                foreach (string q in B.Where(q => DECL.Is(q)).ToLst()) {
+                    var m = TYPED.match(q.Cut(null, -1));
+                    if (m is null || decl.Contains(q)) continue;
+                    if (state(m.g(2)) && B.Count(y => y == q) == 1) { B = bare(B, B.Index(q)); decl = decl + new Lst<string> { q }; }
+                    else inner.Add(q.Cut(null, -1));
+                }
+            }
+            foreach (string q in inner + par + decl.Select(z => z.Cut(null, -1)).ToLst()) {
                 var m = TYPED.match(q);
-                if (m is not null && !q.Contains('{')) type[m.g(2)] = m.g(1).Strip();
+                if (m is null || q.Contains('{')) continue;
+                string ty = m.g(1).Strip();
+                if (ALIGNED.match(ty) is { } al) { algn[m.g(2)] = al.g(1) + " "; ty = ty.Cut(al.end()); }
+                type[m.g(2)] = ty;
             }
             pins = new();
             cells = x is not null ? rceh.pins(va) : [];
             env = null;
             held = new();
             tries = x is not null ? x.tries.ToDict(t => t.Item1, t => t) : new();
+            foreach (var s in S) if (s.where is not null) (decl, B) = named(s, decl, B);
             B = virtuals(B);
             tree = regions(rcscope.settle(rcalt.parse(older(B))), -1).Item1;
             if (rcdtor.on("split")) tree = split(tree);
             if (rcdtor.on("home")) tree = homed(tree);
             tree = parted(tree);
+            if (env("RCOBJ_byval") == "1") tree = valued(tree);                      // off: written on 29 December, not measured yet
             unused();
+            if (rcdtor.on("still") && !STILL_OFF) { ghosts = false; haunt(tree); }
             sig = null;
             used = new();
             (@void, quiet) = (false, false);
@@ -182,6 +239,34 @@ public static partial class rcobj {
                 foreach (var (v, (o, _)) in frame.Items)
                     if (s.kind == "obj" && s.cell == o && type.Get(v, "").StartsWith("volatile ")) type[v] = type[v].Cut(9);
             flag = head.Contains("// result");
+        }
+
+        /// <summary>the variables the place of a new expression names stay in memory because the cleanup code reads them (State.placed): their stores into the frame are the compiler's, not the source's,
+        /// and a parameter among them is used itself, not a copy of it</summary>
+        (Lst<string>, Lst<string>) named(State s, Lst<string> decl, Lst<string> B) {
+            foreach (var g in re.finditer(@"[CI](-?\d+)", s.where!)) {
+                long c = int64(g.g(1));
+                foreach (var (v, (o, _)) in frame.Items.ToList()) {
+                    if (o != c || type.Get(v) is not string t || !t.StartsWith("volatile ") || re.findall($@"\b{v}\b", "\n".Join(B)).Count != B.Count(y => y.StartsWith($"{v} = "))) continue;
+                    B = B.Where(y => !y.StartsWith($"{v} = ")).ToLst(); decl = decl.Where(d => !d.EndsWith($" {v};")).ToLst();
+                }
+                if (c < 8 || c % 8 != 0 || c / 8 > par.Count) continue;
+                string a = $"a{c / 8 - 1}", tx = "\n".Join(B);
+                if (re.search($@"(?m)(?:^|&){a}\b(?: = |\b(?<=&{a}))", tx) is not null || re.search($@"(?m)^(v\d+) = {a};$", tx) is not { } m) continue;
+                string w = m.g(1);
+                if (re.findall($@"(?m)^{w} = ", tx).Count != 1 || re.search($@"&{w}\b", tx) is not null || type.Get(w) != type.Get(a)) continue;
+                B = B.Where(y => y != $"{w} = {a};").Select(y => re.sub($@"\b{w}\b", a, y)).ToLst(); decl = decl.Where(d => !d.EndsWith($" {w};")).ToLst();
+            }
+            return (decl, B);
+        }
+        /// <summary>the lines without the declaration at i, and without the braces of its block when that was the last declaration in it</summary>
+        static Lst<string> bare(Lst<string> B, long i) {
+            long b = i; while (b > 0 && DECL.Is(B[b - 1])) b--;
+            B = B.Cut(null, i) + B.Cut(i + 1);
+            if (b == 0 || B[b - 1] != "{" || DECL.Is(B[b])) return B;
+            long d = 1, e = b;
+            while (e < B.Count && (d += (B[e].EndsWith("{") ? 1 : 0) - (B[e].StartsWith("}") ? 1 : 0)) > 0) e++;
+            return e < B.Count && B[e] == "}" ? B.Cut(null, b - 1) + B.Cut(b, e) + B.Cut(e + 1) : B;
         }
 
         // ---- marks -> regions
@@ -195,6 +280,32 @@ public static partial class rcobj {
                 s = S[s].to;
             }
             return @out;
+        }
+
+        /// <summary>the call that kept a state without calls in the tables: it stood behind a condition that is a constant only after the inliner</summary>
+        public const string GHOST = "if (g0_()) g1_();";
+        bool ghosts;
+        /// <summary>the second try, without the rule</summary>
+        [ThreadStatic] internal static bool STILL_OFF;
+
+        /// <summary>EhSyncWalk 10097d20 marks every state that is open at a call that may throw, and EhSyncCleanDtor 10098b90 takes the unmarked ones out of the tables; both run behind the inliner
+        /// and in front of every folding of constants (EhSynchronousCleanup 100996c0, called by dop2_InitialOptsAndSetup 100961b0).  So a state of the tables whose statements hold no call in the
+        /// final code held one in a branch that was folded away later, like `if (allocator != other.allocator) clear(); else swap(..);` of the library.  The branch is written again at the start of
+        /// the region (option RCOBJ_still); is there a call in the list?</summary>
+        bool haunt(Lst<Nd> L) {
+            bool any = false;
+            foreach (var n in L) {
+                if (n is Region r) {
+                    if (!haunt(r.L) && S[r.k].kind != "returned" && !(tries.Has(r.k) && S[r.k].kind == "none") && !nothing(r.L)) {        // a try stays without a call
+                        r.L.Insert(0, new Nd(GHOST));
+                        ghosts = true;
+                    }
+                    any = true;                               // its destructor behind it, or the call inside
+                }
+                else if (n.line) any |= rcdtor.calls(n.h, new()).Count > 0;
+                else if (n.block) any = haunt(n.b!) | (n.e is not null && haunt(n.e)) | rcdtor.calls(n.h, new()).Count > 0 | any;
+            }
+            return any;
         }
 
         /// <summary>(the list with Region / Out nodes, the state behind it)</summary>
@@ -326,7 +437,7 @@ public static partial class rcobj {
                 }
                 if (t is null) throw new Fail("type of " + v);
                 bool obj = t.Contains("U_") || re.search($@"&{v}\b", tx) is not null;
-                if (wr && !obj && !here) throw new Fail("value set in an expanded body");
+                if (wr && !obj && !here) throw new Fail("value set in an expanded body", v);
                 par.Add($"{t}{(obj ? "&" : "")} {v}");
                 args.Add(v);
             }
@@ -561,6 +672,7 @@ public static partial class rcobj {
                             r = (Region)L[i];
                         }
                         var made = @new(r, L.Cut(i + 1), later);
+                        if (s.where is not null && put(L, i, r, s, made, later) is { } M2) { i = M2.Item1; L = M2.Item2; continue; }
                         if (s.kind == "ptr" && i > 0 && ordinary(L[i - 1], made, s, r, flat(L.Cut(null, i - 1)) + "\n" + later) is { } plainnew) { L.SetCut(i - 1, null, plainnew); i -= 1; continue; }
                         L.SetCut(i, null, made);
                         continue;
@@ -597,6 +709,32 @@ public static partial class rcobj {
                 i += 1;
             }
             return L;
+        }
+
+        static readonly Rx SCALED = re.compile(@"\(s8\)([av]\d+) \* (\d+)(?:i64)?");
+        /// <summary>the list from `p = place;` on, with the place written in the new expression itself: the front end keeps the expression for operator delete, and only so its variables are kept in memory
+        /// (State.placed).  made: the statements the region became.  Null: the place is not one expression in front of the region (option RCOBJ_where)</summary>
+        (long, Lst<Nd>)? put(Lst<Nd> L, long i, Region r, State s, Lst<Nd> made, string later) {
+            long k = next(range(made.Count).Where(j => made[j].line && made[j].h.Contains("new ((void*)")), -1);
+            if (k < 0) return null;
+            string v = re.search(@"new \(\(void\*\)(\w+)\) ", made[k].h)!.g(1), rest = flat(made.Cut(null, k)) + "\n" + made[k].h.Replace($"new ((void*){v}) ", "") + "\n" + flat(made.Cut(k + 1));
+            if (s.where![0] == 'G') {                         // a global object
+                string g = $"DAT_{s.where.Cut(1)}";
+                if (k != 1 || v != "v91" || made[0].h != $"s8 v91 = (s8){g};" && made[0].h != $"s8 v91 = (s8)&{g};") return null;
+                string at = made[0].h.Cut(9, -1);
+                return (i + made.Count - 1, L.Cut(null, i) + made.Cut(1).Select(y => y.line ? new Nd(y.h.Replace("(void*)v91", $"(void*){at}").Replace("(s8)v91", at)) : y).ToLst());
+            }
+            if (i == 0 || !L[i - 1].line || re.match($@"^{v} = (.*);$", L[i - 1].h) is not { } d || k + 1 == made.Count && rcscope.word(v, rest)) return null;
+            long uses(string y) => re.findall($@"\b{v}\b", y).Count;
+            if (uses(flat(tree)) != uses(flat([L[i - 1], r]))) return null;      // the pointer is used further on
+            string x = CASTS.sub("", d.g(1));
+            if (s.where.Contains('*') && SCALED.search(x) is null) // the product stands in a variable of its own: the source has it in the expression
+                foreach (string w in NAME.findall(x)) {
+                    var D = flat(tree).SplitBy("\n").Where(y => re.match($@"^{w} = ", y.Strip()) is not null).ToLst();
+                    if (D.Count == 1 && re.match($@"^{w} = (?:\(P\))?\(?({SCALED.pattern})\)?;$", D[0].Strip()) is { } m) { x = re.sub($@"(?:\(s8\))?\b{w}\b", m.g(1), x); break; }
+                }
+            var Z = L.Cut(null, i - 1) + made; Z = Z.Cut(null, i - 1 + k) + new Lst<Nd> { new Nd(made[k].h.Replace($"new ((void*){v}) ", $"new ((void*)({x})) ")) } + made.Cut(k + 1);
+            return (i - 1 + made.Count, Z);
         }
 
         public static readonly Rx COND = re.compile(@"^if \((?:\(s8\))?([av]\d+) != 0i64\) \{$");
@@ -727,6 +865,12 @@ public static partial class rcobj {
                     T = T.Cut(null, -1) + new Lst<Nd> { new Nd(own1.g(1) + ";") };
                     res = p;
                 }
+                else if (t >= 0 && rcdtor.on("newz") && T.Count > 0 && T[-1].line && re.match(@"^(v\d+) = (.*);$", T[-1].h) is { } own2 && own2.g(1) != p && CALLED.Is(own2.g(2)) &&
+                         CALL.match(own2.g(2) + ";") is { } mz && on(mz[4]) && CAST1.sub("", arguments(mz.g(4))[0]) == p && nought(own2.g(1), T[-1].h)) {
+                    // the arm of 0 is empty because the variable is 0 already: value numbering made one value of the two zeros
+                    T = T.Cut(null, -1) + new Lst<Nd> { new Nd(own2.g(2) + ";") };
+                    res = own2.g(1);
+                }
             }
             if (val is not null) {
                 string v = CAST1.sub("", val);
@@ -769,6 +913,13 @@ public static partial class rcobj {
             return pre + [new Nd(F("%s(%s)%s;", res == "return" ? "return " : res + " = ", ty, e))] + tail;
         }
 
+        /// <summary>is the variable v 0 where the line h sets it?  Its only other assignment is a zero in front of h, and nothing reads it between the two (option RCOBJ_newz)</summary>
+        bool nought(string v, string h) {
+            var B = flat(tree).SplitBy("\n").ToLst();
+            var A = range(B.Count).Where(i => re.match($@"^{v} = ", B[i]) is not null).ToLst();
+            return A.Count == 2 && B[A[1]] == h && NULLED.match(B[A[0]]) is not null && !range(A[0] + 1, A[1]).Any(i => rcscope.word(v, B[i]));
+        }
+
         // rcobj.py:613
         public string delete(State s) {
             string f = "FUN_" + s.call!.Cut(2);
@@ -788,7 +939,10 @@ public static partial class rcobj {
             var s = S[r.k];
             if (!_named.Has(new Id(s)) && rcdtor.on("nofield") && !frame.Values.Any(x => x.Item1 <= s.cell && s.cell < x.Item1 + x.Item2)) this.var(s);
             string? v = _named.TryGet(new Id(s), out string own) ? own : frame.Items.Where(x => x.v.Item1 <= s.cell && s.cell < x.v.Item1 + x.v.Item2).Select(x => x.k).FirstOrDefault();
-            if (v is null || frame[v].Item1 != s.cell || (on(type.Get(v)) ? type[v] : "{").Contains('{')) throw new Fail("object without a name");
+            if (v is null || frame[v].Item1 != s.cell || (on(type.Get(v)) ? type[v] : "{").Contains('{')) {
+                if (env("RCOBJ_SAY") == "1") print(F("noname: state %d cell %s call %s v %s type %s | %s", r.k, s.cell, s.call, v ?? "-", v is null ? "-" : type.Get(v), "; ".Join(frame.Items.Select(x => F("%s:%s+%s", x.k, x.v.Item1, x.v.Item2)))));
+                throw new Fail("object without a name");
+            }
             string D = "FUN_" + s.call!.Cut(2);
             var dt = re.compile($@"^(?:\w+_)?{D}\(\(s8\)&{v}\);$");
             var body = leave(r.L, r.k, dt);
@@ -824,7 +978,7 @@ public static partial class rcobj {
             if (fld != "") body = each(body, h => field(h, v));
             if (any(L.Cut(null, b) + after, x => re.search($@"\b{v}\b", flat([x])) is not null)) throw new Fail("object used outside of its scope");
             used.Update(decl.Where(z => re.search($@"\b{v}(?:\[\d+\])?;$", z) is not null));
-            var made = new Nd(F("%s %s%s;", c, v, args.Count > 0 ? "(" + ", ".Join(args) + ")" : ""));
+            var made = new Nd(F("%s%s %s%s;", al(v), c, v, args.Count > 0 ? "(" + ", ".Join(args) + ")" : ""));
             return (b, new Lst<Nd> { new("{", new Lst<Nd> { made } + write(body), null, "}") } + after);
         }
 
@@ -920,6 +1074,7 @@ public static partial class rcobj {
                 try { return attempt(() => unthrown(L)); }
                 catch (Fail e) { if (env("RCOBJ_SAY") == "1") print("result without a state: " + e.Message); }
             if (old || flag) return returned(L);
+            if (env("RCOBJ_SAY") == "1" && R.Count > 0) print($"method? regions {R.Count} kind {S[R[0].k].kind} cell {S[R[0].k].cell} at {R[0].at} states {string.Join(" ", S.Select(z => z.to + ":" + z.kind + ":" + z.cell + "+" + z.add + ":" + z.call))}");
             if (R.Count == 1 && S[R[0].k].kind == "ptr" && S[R[0].k].cell == 8 && par.Count > 0 && CASTS.sub("", on(R[0].at) ? R[0].at! : "a0") == "a0") return method(L);
             return write(L);
         }
@@ -1208,8 +1363,14 @@ public static partial class rcobj {
             foreach (string v in _shared) (D, B) = inblock(D, B, v);
             var head = this.head.Where(h => !MARKS.Is(h)).ToLst();
             string s = on(sig) ? sig! : F("extern \"C\" %s rt_fn(%s)", ret, ", ".Join(par));
-            return "\n".Join(head + structs + [s, "{"] + (D + B).Select(x => "    " + x).ToLst() + ["}"]) + "\n";
+            if (ghosts) head.Add("void g1_(); static __forceinline bool g0_() { return false; }");
+            string all = "\n".Join(head + structs + [s, "{"] + (D + B).Select(x => "    " + x).ToLst() + ["}"]) + "\n";
+            return rcdtor.on("qualified") ? DIRECT.sub(m => $"{m.g(1)}{m.g(2)}::~{m.g(2)}()", all) : all;
         }
+        /// <summary>`p->~T()` goes through the scalar deleting destructor of T with the flag 0 (`xor edx, edx`), a function of the compiler's own that is not __forceinline: it is expanded only while it is small,
+        /// and with several bases and members it is not (InlineCandidate, ch. 04).  `p->T::~T()` calls the destructor itself (probe: runs/low/claude/hE/d0.txt, d1.txt: 38 rows and 0; front end, not verified in
+        /// the code).  Option RCOBJ_qualified</summary>
+        static readonly Rx DIRECT = re.compile(@"(->|\.)~(\w+)\(\)");
     }
 
     static readonly Rx INSIDE = re.compile(@"\((?:x\d+_)?FUN_e[0-9a-f]{3}\((?:[^()]|\([^()]*\))*\), ");
@@ -1244,6 +1405,14 @@ public static partial class rcobj {
         if (on(t)) return t!;
         var x = rceh.info(va);
         if (x is null && !text.Contains("\n// result\n")) return text;
+        if (x is not null && !FOLDED && rcdtor.on("array")) {
+            Dict<string, (string, string)> back = new();
+            if (folded(text, x, va, back) is { } f0) {
+                FOLDED = true;
+                try { return unfolded(raised(f0, va), back); }
+                finally { FOLDED = false; }
+            }
+        }
         if (split(text) is not { } w) return text;
         try {
             string r = rcscope.classes(new Raise(va, x, w).text(), va);
@@ -1251,7 +1420,17 @@ public static partial class rcobj {
             return r;
         }
         catch (Fail e) {
-            WHY[va] = e.Message;
+            WHY[va] = e.Message; var f1 = e; var w1 = w;
+            for (int go = 0; go < 6 && f1.name is not null && rcdtor.on("reread") && reread(w1, f1.name) is { } w3; go++) {
+                w1 = w3;
+                try {
+                    string r = rcscope.classes(new Raise(va, x, w1).text(), va);
+                    WHY[va] = null;
+                    return r;
+                }
+                catch (Fail g) { f1 = g; WHY[va] = e.Message + "; read again: " + g.Message; }
+                catch (Exception g) when (g is not SystemExit) { break; }
+            }
             if (rcdtor.on("param") && x is not null && any(x.states.Select(s => new State(s.to, s.act, rceh.depth(va))), q => q.kind == "ptr" && q.cell == 8 && q.to == -1)) {
                 try {
                     string r = rcscope.classes(new Raise(va, x, w, true).text(), va);
@@ -1266,7 +1445,7 @@ public static partial class rcobj {
             WHY[va] = F("error: %s %s", errname(e), e.Message.Cut(null, 60));
         }
         string? why = WHY[va];
-        if (why is "value set in an expanded body" && rcdtor.on("placeagain") && places(w) is { } w2) {
+        if (why!.StartsWith("value set in an expanded body", StringComparison.Ordinal) && rcdtor.on("placeagain") && places(w) is { } w2) {
             try {
                 string r = rcscope.classes(new Raise(va, x, w2).text(), va);
                 WHY[va] = null;
@@ -1282,6 +1461,11 @@ public static partial class rcobj {
                 return r;
             }
             catch (Exception e) when (e is not SystemExit) { }
+        }
+        if (rcdtor.on("still") && !Raise.STILL_OFF && x is not null) {      // the same without the calls that were folded away
+            Raise.STILL_OFF = true;
+            try { return raised(text, va); }
+            finally { Raise.STILL_OFF = false; }
         }
         return flat(text);
     }
@@ -1320,6 +1504,39 @@ public static partial class rcobj {
         if (k == 3) body = re.sub($@"(?m)^\s*s8 {list};\n", "", body);
         body = re.sub($@"\(s8\)&{list}\b", $"(s8)((PC)&a{k} + 8)", body);
         return $"{head}{g[1]}{", ".Join(par.Cut(null, k + 1))}, ...){body}";
+    }
+
+    static readonly Rx OFPAR = re.compile(@"^(?:\(\w+\))*\(?(?:\(\w+\))*(a\d+)(?: \+ \d+i64)?\)?$");
+    static readonly Rx KONST = re.compile(@"^(?:\(\w+\))*-?(?:\d+(?:u?i64)?|\d+\.\d*f?)$");
+    /// <summary>a value the body of an expanded constructor (or a member's) worked out and the code behind it uses as well, although nothing hands it over: the code behind read the member the value was
+    /// stored in (VNF_AvailableMemory takes the stored value for the load), or it has the same constant (one value number for both).  So behind the mark where the body ends the variable is
+    /// read from the member again, or set again.  Null: neither (option RCOBJ_reread)</summary>
+    static Parts? reread(Parts w, string v) {
+        var (h, r, par, decl, B) = w; var word = re.compile($@"\b{v}\b"); var set = re.compile($@"^{v} = (.*);$");
+        string? d0 = decl.FirstOrDefault(y => re.search($@"\b{v};$", y) is not null); if (d0 is null) return null;
+        long at(long i) { long d = 0; for (int k = 0; k < i; k++) d += (B[k].EndsWith("{") ? 1 : 0) - (B[k].StartsWith("}") ? 1 : 0); return d; }
+        bool under(long a, long b, long d) { long e = at(a); for (int k = (int)a; k < b; k++) { if (B[k].StartsWith("}")) e--; if (e < d) return false; if (B[k].EndsWith("{")) e++; } return true; }
+        long def = next(range(B.Count).Where(i => set.Is(B[i])), -1); if (def < 0) return null;
+        long first = next(range(def + 1, B.Count).Where(i => MARK.Is(B[i])), -1); if (first < 0) return null;
+        long use = next(range(first + 1, B.Count).Where(i => word.search(B[i]) is not null), -1); if (use < 0) return null;
+        long m = use - 1; while (m > first && !MARK.Is(B[m])) m--;
+        long last = max(range(B.Count).Where(i => word.search(B[i]) is not null));
+        if (B.Any(y => re.search($@"&{v}\b", y) is not null) || !under(def, m, at(def)) || !under(m, last, at(m))) return null;
+        long now = max(range(m).Where(i => set.Is(B[i])));
+        string x = set.match(B[now])!.g(1); string? again = KONST.Is(x) && at(now) == at(def) ? x : null;
+        // a copy of a parameter nobody sets (the conversion of an argument in front of the first base's constructor): the parameter itself is still there
+        if (again is null && at(now) == at(def) && OFPAR.match(x) is { } pa && !B.Any(y => re.search($@"&{pa.g(1)}\b|^{pa.g(1)}(?:\.\w+)* = ", y) is not null)) again = x;
+        if (again is null && now == def)
+            foreach (long i in range(def + 1, m)) {
+                if (re.match($@"^(\*\((\w+)\*\)(.*)) = ((?:\(\w+\))*){v};$", B[i]) is not { } g || at(i) != at(def)) continue;
+                string a = g.g(1);
+                if (range(i + 1, m).Any(k => B[k].StartsWith(a + " = ")) || NAME.findall(g.g(3)).Any(q => range(def, m).Any(k => re.match($@"^{q} = ", B[k]) is not null))) continue;
+                again = decl.Contains($"P {v};") ? $"(P){a}" : a;
+            }
+        if (again is null) return null;
+        long top = max((h + decl + B + par).SelectMany(y => re.findall(@"\bv(\d+)\b", y)).Select(q => int64(q)).Append(0)); string n = $"v{top + 1}";
+        B = B.Cut(null, m + 1) + new Lst<string> { $"{n} = {again};" } + B.Cut(m + 1).Select(y => word.sub(n, y)).ToLst();
+        return new Parts(h, r, par, decl + new Lst<string> { re.sub($@"\b{v};$", n + ";", d0) }, B);
     }
 
     static readonly Rx PLACE = re.compile(@"^\s*(v\d+) = (?:\(P\))?\(?(\(s8\)a\d+ \+ \d+i64)\)?;$");

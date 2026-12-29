@@ -11,7 +11,7 @@ public static partial class rcread {
     const int MEMBERS = 12, MARGIN = 2, SUSPECTS = 60;
 
     /// <summary>a comparison as (first row, last row, rows that differ without registers, frame places and order, rows that differ) in rows of the original code; at: the place there for every row of ours</summary>
-    static (List<(int lo, int hi, long skel, long rows)> parts, int[] at) spread(rccmp.Res r) {
+    internal static (List<(int lo, int hi, long skel, long rows)> parts, int[] at) spread(rccmp.Res r) {
         var (G, O) = (r.G!, r.O!); var g0 = new Dictionary<long, int>(); var o0 = new Dictionary<long, int>();
         for (int i = 0; i < G.Count; i++) g0[G[i].addr] = i; for (int i = 0; i < O.Count; i++) o0[O[i].addr] = i;
         var parts = new List<(int, int, long, long)>(); var at = new int[O.Count]; int x = 0, y = 0, last = Math.Max((int)G.Count - 1, 0);

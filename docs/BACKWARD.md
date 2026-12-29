@@ -46,6 +46,9 @@ Measured on `t42c..f` (417 functions: `t42c` = 147, `t42d` = 137, `t42e` = 109, 
 | Recovered IR → C++ compiled byte-exact (`BackToC` + `cl`) | **227 / 423 (53.7%)** compiled byte-exact (control from true first list: 351 / 423; 408 / 417 print text) | In `BackToC.cs`: converts `GlobalOptimizeBack` `Mem` state into `rcil.Fun` and emits C++ via `rcil2c.Printer`, verified by compiling with real `cl` and comparing bytes (`rc backproof`) |
 | Post-Encode → C++ compiled byte-exact (`FullBackToC` + `cl`) | **6 / 423 (1.4%)** compiled byte-exact (403 / 417 print text) | In `BackToC.cs`: chains `BackChain.undoAll` (steps 8..0) → `ChainToLowerBack` → `GlobalOptimizeBack` → `normalizeForC` → `BackToC.emit`; most printed functions do not yet compile to matching bytes |
 | Raw x86-64 bytes → C++ compiled byte-exact (`BytesToCBack` + `cl`) | **0 / 423 (0.0%)** compiled byte-exact (396 / 417 print text) | In `BackToC.cs`: wipes the tuple list and rebuilds from raw bytes via `DecodeBack.fromBytes` → backward passes → `normalizeForC` → `BackToC.emit`; prints C++ text without exception but does not yet compile to matching bytes |
+| Inliner, variables without a name (`ActualsToFormals` `10060930`) | known functions of 300 B and more, exact from the true first list: 56 → **60 of 94** | `rc/rcname.cs`, only with the compiler's own names; from the raw bytes not decided yet (`rc_passes.md` 81) |
+
+**How much a row proves (review of 29 December 2026).** These tests ask whether the pass, run forwards on what the backward step returned, gives the same list again. A step that changes nothing passes wherever the pass finds nothing to do. Measured for a step that does nothing, on `t42c` (147 functions): `Peeps` 140, `MscClean` 147; on all 417 `GlobalOptimize` 163. The gain of a step is its number minus that one. For the other rows the number of a step that does nothing is not measured.
 
 ## Order of work
 

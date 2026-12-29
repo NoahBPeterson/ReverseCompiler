@@ -56,8 +56,8 @@ Current performance of the C# reverse compiler (`compilers/msvc2012/rc/`):
 
 | Measure | Result |
 |---|---|
-| Whole reader with search (12 s/function, `g41a–e` 360 functions, `g41f–j` 84 functions above 900 B, 29 December) | **90.2%** of functions (±2.0%), **55.2%** of code bytes (±4.1%); 320 of 360 and 3 of 84 exact (the 84 were not run again since 28 December) |
-| Whole reader by size (< 32, 32–60, 60–120, 120–300, 300–900 B) | 79/80, 80/80, 79/80, 52/60, 30/60 (29 December) |
+| Whole reader with search (12 s/function, `g41a–e` 360 functions, `g41f–j` 84 functions above 900 B, 29 December) | **90.2%** of functions (±2.0%), **55.2%** of code bytes (±4.1%); 319 of 360 and 3 of 84 exact (320 was a counting error; of the 84 the 30 below 2,000 B were run again on 29 December: 1 exact, as before). The game's results use its debug file, see review 1 |
+| Whole reader by size (< 32, 32–60, 60–120, 120–300, 300–900 B) | 79/80, 80/80, 78/80, 52/60, 30/60 (29 December) |
 | First text, no search (8,000 random 24–900 B functions, seed 31) | **72.3%** exact |
 | Validation samples (`v42c`, `v42d`, `v42e`; counts only) | 59/60, 48/60, 19/60 |
 | Functions with exception tables (first text, seed 7) | 262 / 400 functions; 224 / 300 cleanup/catch pieces |
@@ -80,15 +80,78 @@ By powers-of-two byte band (`g41a–j`; `rc rcbench table --pow2`; above 4 KB (�
 | `16K–32K` ¹ | 8 (0.0%) | 0.4% | 0 / 8 (0.0%, 0–32%) | 78.1% / 77.9% (2 functions) | 6 / 0 / 2 |
 | `> 32K` ¹ | 2 (0.0%) | 0.2% | 0 / 2 (0.0%, 0–66%) | — | 2 / 0 / 0 |
 
+## Leading order of 29 December 2026: big functions, the whole way back, no targeted fixes
+
+**Fixed step before every milestone commit (user, 29 December):** "let an agent make an adversarial review of the state so far at every milestone, so you don't miss stuff like that". One fresh agent, given the goal and the files but not the conclusions; its findings and what was done about them stand here.
+
+The owner: "The goal is to get better solving rates on the big functions, focus on that, and prioritize gaps in the reverse compiler path. That will improve those numbers. Do not make any targeted fixes. Concentrate on finishing and completing the entire backwards path of the compiler."
+
+Where big functions stand (random game functions, 29 December, build c193, not committed): first texts 400 to 2,000 bytes 94 of 788 exact (85 with the last push); full reader 900 to 2,000 bytes 1 of 30 (the same as on 28 December, 8 closer, 7 further).
+
+`bin/rc levels` measures each stage of the way back on functions with known source: the compiler's own first list printed (A), its optimized list undone and printed (B), the bytes (C), and compares the compiler's lists of every text with the true ones. First results: the printer gives back the
+first list itself in most big functions (12 of 19 the same list), but only few get the same bytes from it: variable numbers, alignment and what is known about callees are not in the list. Undoing the optimizer from the true list: 0 of 20 exact on `bullet`. Parked by this order: objects by value, more forms of exception states.
+
+### Review 1 (29 December, 12:00 to 12:20; `runs/low/review1/report.md`)
+
+One fresh agent, told to refute. Its findings, each checked before it was taken over:
+
+| Finding | Checked | Done about it |
+|---|---|---|
+| 39 of the 94 exact functions of 400 to 2,000 B are copies of two templates; without copies 57 of 707 (8 %) instead of 12 %. Above 900 B nothing has moved | numbers repeated | one fixed set: the 177 different functions of 900 to 2,000 B, reported apart |
+| The game's results use the game's debug file (own record, prototypes of callees). README and STATUS did not say so | right, `rcdec.cs`, `devcalls.cs` | switch `RC_NOPDB=1`. 800 functions of 400 to 2,000 B: 98 exact with the file, 98 without. 1,500 random functions of 24 to 900 bytes: 1,086 exact with it, 1,083 without. The compiler's flags per source file still come from it, not tested |
+| The search refuses local repairs it knows: of 84 places a known step makes right, the whole function gets better in 19 and worse in 53 | numbers repeated | test `joint` |
+| `decisions` cannot name a cause | right | ranking withdrawn |
+| `needed` counts "does not compile alone" as needed (48 % of the pieces) | not repeated | no ranking from it until the groups are apart |
+| "A is a ceiling" is wrong | right | corrected below |
+| The second path (`Back*.cs`) adds nothing to a result yet; a step that does nothing passes its test in many functions | not repeated | baseline of "do nothing" to stand beside every row of BACKWARD.md |
+| "More time does not help" rested on a wrong count of accepted steps; three functions tested with four times the time: no gain | not repeated | the count is withdrawn |
+
+### Where big functions are lost (29 December, 12:00; `levels`, known game functions, copies of a template counted once)
+
+Exact bytes when the way back starts at the compiler's own lists instead of the bytes:
+
+| Size | From the true first list (A) | From the true optimized list (B) | From the bytes (C) |
+|---|---:|---:|---:|
+| 300 to 400 B | 14 of 16 | 8 of 15 | 6 of 16 |
+| 400 to 700 B | 22 of 32 | 12 of 29 | 9 of 32 |
+| 700 to 1,000 B | 7 of 17 | 4 of 12 | 0 of 18 |
+| 1,000 B and more | 2 of 14 | 1 of 9 | 0 of 14 |
+
+- Column A is ONE printing of the list without any search. It is not a ceiling (this was first written here and is wrong, review 1): the full reader solves 3 functions whose A text is wrong, and 15 with an exact A text stay open, so there the lifter or the search is at fault.
+- 21 of the 34 misses of A have the same first list: something the list does not show decides. **Found: whether a variable has a name.** The compiler asks for it when it puts a known value in the place of a copy (`GoptCanCopyValue` 1010f280, `GoptCopyPropagation` 1005aca0), when it numbers places of memory for the alias test, and when it removes stores. A variable the source declares has a name. A parameter of an inlined function that is not replaced by its argument has none (`ActualsToFormals` 10060930, `ExamineInlinee` 100bb180), nor has a temporary of the front end (`do_allotemp` 10116630). Proof with the forward model: all 11 misses whose first lists are really equal become exact when every fact of the true list is copied; 8 of them need the name, 5 need only the name.
+- The way back for it is `rc/rcname.cs` (rc_passes 81): the statements from the setting of such a variable to its last reading are written as an inline function with the variable as parameter. With the compiler's own names (switch `RC_name=1`) column A goes from 42 to **46 of 76** different functions, from 700 B on from 9 to **12 of 31**; none lost. From the true optimized list (column B) it changes nothing (33 of 94 before and after): these variables are gone there. **As a step of the reader's search it repairs 1 of the 226 wrong places no other step repairs, so it is no lever for the reader** and stays off.
+- What the bytes depend on and the reader's text has wrong (`needed`, 52 different known functions, only the 581 corrections judged one by one; `ndpass.py`): **structs and their members 162 (36 functions)**, another expression 80 (30), lines only the source has 44 (23), the body of an inlined function 43 (23), an expression written again 36 (21), memory read again 40 (19) or only once 32 (15), loop form 22 (18), a variable of its own 31 (15), order of blocks 19 (14), `&&`, `||`, `?:` against branches 17 (11). No function lacks only one of them.
+- Dropped as levers, one line each: numbers of the variables (89 exact texts stay exact with up to 21 unused variables and with other orders of declaration; the count matters in 7 of 66 open ones); all local repairs applied together (`joint`: 0 of 43 exact).
+- The ranking of single optimizer decisions that stood here (joined code, redirected jumps) is **withdrawn**: over 190 branches the differences between wrong and exact texts are no larger than chance (review 1, `a21.py`).
+
+### State of the reader (29 December, 14:00)
+
+Big functions first. First texts of 800 random Fallout 4 functions of 400 to 2,000 bytes: 98 exact, 88 with the version pushed on 29 December, 07:10 (`fo4L`, `fo4M`; without repeated rows 94 and 85 of 788, without copies of templates about 57 of 707). Whole reader, 30 functions of 900 to 2,000 bytes: 1 exact, unchanged since 28 December.
+
+First texts of 24 to 900 bytes, three samples per program, against the pushed version: 700 functions newly exact, 3 lost (bullet 0x1400c6cb0, mesa 0x14089bb60, game 0x142690f50).
+
+| Program | Functions | Pushed | Now |
+|---|---:|---:|---:|
+| Fallout 4 | 4,500 | 72.9 % | 73.7 % |
+| Ogre | 4,070 | 66.1 % | 71.6 % |
+| Boost | 4,121 | 65.7 % | 69.0 % |
+| Bullet | 4,308 | 58.5 % | 59.6 % |
+| libfbxsdk | 4,442 | 53.5 % | 55.8 % |
+| opengl32sw | 4,465 | 47.5 % | 50.9 % |
+
+Whole reader on the benchmark (`g41a` to `g41e`): 319 of 360, the same functions as with the pushed version. One was missing at first: `Lift.ranked` (option `rko`) infers from the order of the lives that a register was given out of turn, and it was wrong there; the search can now take that inference back.
+
+**Search depth is not what big functions lack.** At the texts the full search ended with (43 functions of 400 to 2,000 bytes, 310 wrong places) one known step repairs 84 places. For 77 of the others all pairs from the best 4 first steps were tried, only the rows of the place counting (`placedeep`): 6 become right, 14 nearer, 57 stay as they are. So the source has forms there the reader cannot write, and each function lacks several different ones.
+
 ## Plan: which gaps first (28 December 2026, evening)
 
 Every number below was measured on 28 December. "Known functions" are the 414 with source, "programs" are 1,500 random functions each (Ogre and Bullet 1,000) of 24 to 900 bytes, first text without search.
 
 First texts exact: Fallout 4 70.8 %, Boost 50.2 %, Ogre 48.6 %, libfbxsdk 46.7 %, Bullet 45.0 %, opengl32sw 40.6 %. The programs have fewer tiny functions; with the game's mix of sizes libfbxsdk is at 59.4 %, opengl32sw 48.2 %, Bullet 47.5 %, Ogre 42.9 %.
 
-Open functions of 900 to 2,048 bytes still have about 13 separate wrong places after the search (10 per KB). If places were independent, a function of 1.4 KB is exact half the time only at about 0.5 per KB. No single gap makes large functions exact; each step lowers the number of places. Progress is therefore counted in **wrong places per KB** beside the exact functions, always on the game and on the programs.
+**Corrected on 29 December:** the 13 places per function first written here were a limit in the result file (`first` kept 14 pieces per function), not a measurement. Without the limit, open first texts have a median of 19 differing places at 400 to 700 bytes, 38 at 700 to 1,000 and 49 at 1,000 to 2,000, that is 40 to 44 per KB at every size. Some follow from an earlier one; how many is not measured. If places were independent, a function of 1.4 KB is exact half the time only at about 0.5 per KB. No single gap makes large functions exact; each step lowers the number of places. Progress is therefore counted in **wrong places per KB** beside the exact functions, always on the game and on the programs.
 
-**Corrected at 21:00, after the full test.** The first ranking put the last passes first for all sizes. That holds only up to 500 bytes. In 38 known functions of 500 to 1,200 bytes, switching off PreEncode takes away 2 % of the wrong rows, FinalFlowOpts 4 % more, LateGlobalOptimize 2 % more (2,991 → 2,926; 2,802 → 2,680; 1,612 → 1,580; each pair on the same functions), and no text becomes exact. More time does not help either: open functions of 500 bytes and more accept a median of 1 step out of about 6,900 tried texts, and 60 seconds instead of 12 take the rows from 652 to 635. What is missing there are forms of the source.
+**Corrected at 21:00, after the full test.** The first ranking put the last passes first for all sizes. That holds only up to 500 bytes. In 38 known functions of 500 to 1,200 bytes, switching off PreEncode takes away 2 % of the wrong rows, FinalFlowOpts 4 % more, LateGlobalOptimize 2 % more (2,991 → 2,926; 2,802 → 2,680; 1,612 → 1,580; each pair on the same functions), and no text becomes exact. What is missing there are forms of the source. (The sentence that more time does not help stood here and is withdrawn: six functions of 968 to 1,612 bytes went from 724 to 609 differing rows with 48 instead of 12 seconds per start, none exact.)
 
 | Order | Gap | What was measured | Routines |
 |---|---|---|---|

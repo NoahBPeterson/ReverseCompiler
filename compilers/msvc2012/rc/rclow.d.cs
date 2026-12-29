@@ -1716,7 +1716,7 @@ public static partial class rclow {
         // ---- the list
 
         // rclow.py:7280
-        public rcil.Fun F() => new Rows(this).F;
+        public rcil.Fun F() { var q = new Rows(this); symof = q.wsym; return q.F; }
 
         // rclow.py:7283
         public string dump() {
@@ -2134,7 +2134,7 @@ public static partial class rclow {
                 return d.Count > 0 ? d[0] with { p = fresh() } : null;
             }
             if (n.op == "in") {
-                long d = n.x == "sat" ? 0xbb6 : n.x == "s1r" ? 0xbb7 : intrinsics().TryGet(n.s == "mulhi" && T.n == 8 ? T.c == 2 ? "__umulh" : "__mulh" : n.s, out long k) ? k : throw new rcfn.Unsupported("operation " + n.s);
+                long d = n.x == "sat" ? 0xbb6 : n.x == "s1r" ? 0xbb7 : n.x == "vupd" ? 0xbb8 : intrinsics().TryGet(n.s == "mulhi" && T.n == 8 ? T.c == 2 ? "__umulh" : "__mulh" : n.s, out long k) ? k : throw new rcfn.Unsupported("operation " + n.s);
                 src = leaves(n.a);
                 Lst<rcil.Leaf> r = T.c != 8 ? [temp(T)] : [];
                 row(0x553, kind: 0x12, src: src, dst: r, ty: ty).intr = d;
@@ -2269,6 +2269,7 @@ public static partial class rclow {
         if (KEEP is { Count: > 0 }) F = F with { keep = KEEP };
         var P = new rcil2c.Printer(F, form: (string)o.Get("form", "")) { opts = o, ques = (string)o.Get("ques", "0") is var q0 && q0 != "" ? int64(q0) : 0 };
         string t = byvalue(predicate(bits(P.text())), L.stays());
+        L.firstnames = [.. L.firsts.Where(w => L.symof!.Has(w) && P.nm.Has(L.symof[w])).Select(w => P.nm[L.symof[w]])];
         if (o.Get("str") != "0") t = strings(t);
         var how = o.Get("lock", "");
         t = how == "0" || !on(how) && L.lone() == false ? nameless(t) : t;
@@ -2373,6 +2374,45 @@ public static partial class rclow {
     static readonly Rx ENDS = re.compile(@"\} while \(\*\(s([12])\*\)\((.+) \+ (?:\(s8\))?(\w+)(?: \* 2i64)?\) != \(s[12]\)0\);$");
     static readonly Rx LOADS = re.compile(@"(\w+) = \*\([us]1\*\)(?:\(s8\))?(\w+);$"), OWNV = re.compile(@"^    [\w ]+?\b(v\d+);$", re.M);
 
+    const string GONE = "\u0001";                               // a line that was taken out
+    static readonly Rx BYTE1 = re.compile(@"(v\d+) = \(u4\)\*\(u([12])\*\)\(\(s8\)(\w+) \+ (v\d+)\);$");
+    /// <summary>strcmp and wcscmp, expanded in place.  CgiStringCompare 1014ff60: when every reader of the result compares it with 0 (CgiAllUsesCompareWithZero), the loop loads one character of each string, the second one
+    /// through the distance of the two pointers, subtracts, leaves when the difference is not 0, moves the first pointer on and goes round while the second character is not 0.  Nobody writes the distance in a loop of
+    /// his own.  Option of the environment RC_strcmp: "0" off</summary>
+    static bool compared(Lst<string> B, long i, long h, string z, string t) {
+        if (h + 3 >= B.Count || env("RC_strcmp") == "0" || BYTE1.match(B[h + 1].Strip()) is not { } m) return false;
+        var (c, w, x, d) = (m.g(1), m.g(2), m.g(3), m.g(4)); string step = w == "1" ? "1" : "2";
+        var q = re.match($@"(v\d+) = \(u4\)\*\(u{w}\*\)(?:\(s8\))?{x} - {c};$", B[h + 2].Strip()); if (q is null) return false;
+        string r = q.g(1);
+        if (re.match($@"\}} while \(\({r} == (?:\(u4\))?0u?\) && \({x} = (?:\(P\)\(\(s8\)|\(){x} \+ {step}u?i64\), \({c} != (?:\(u4\))?0u?\)\)\);$", B[h + 3].Strip()) is null &&
+            re.match($@"\}} while \(\({r} == (?:\(u4\))?0u?\) && \({x} = {x} \+ {step}u?i64, \({c} != (?:\(u4\))?0u?\)\)\);$", B[h + 3].Strip()) is null) return false;
+        if (re.findall($@"\b{d}\b", t).Count != 3 || re.findall($@"\b{c}\b", t).Count != 4) return false;
+        long j = i - 1; M? e = null; string y = x;                      // y: what the pointer was set from in front of the loop, in front of the distance or behind it
+        for (long n = i - 1; n >= 0 && n >= i - 5 && LINE.match(B[n]) is not null; n--)
+            if (re.match($@"\s*{x} = (?:\(P\))?(?:\(s8\))?([av]\d+);$", B[n]) is { } sy) { y = sy.g(1); break; }
+            else if (re.search($@"\b{x}\b = ", B[n]) is not null) break;
+        for (; j >= 0 && j >= i - 5 && LINE.match(B[j]) is not null; j--) {
+            e = re.match($@"\s*{d} = (.+) - (?:\(s8\))?(?:{x}|{y});$", B[j]);
+            if (e is not null || re.search($@"\b(?:{y}|{d})\b = ", B[j]) is not null) break;
+        }
+        if (e is null) return false;
+        foreach (string v in re.findall(@"\b[av]\d+\b", e.g(1))) if (range(j + 1, i).Any(k => re.search($@"\b{v} = ", B[k]) is not null)) return false;
+        var rest = re.search($@"^.*\b{x}\b.*$", "\n".Join(B.Cut(h + 4)), re.M);                      // the pointer that went on is not read behind the loop
+        if (rest is not null && re.match($@"\s*{x} = (?!.*\b{x}\b)", rest.g(0)) is null) return false;
+        var (f, ty) = w == "1" ? ("strcmp", "char") : ("wcscmp", "wchar_t");
+        B.SetCut(i, h + 4, [F("%s%s = (u4)%s((const %s*)(%s), (const %s*)(%s));", z, r, f, ty, x, ty, e.g(1))]);
+        B[j] = GONE;
+        // `v = x;` in front of the loop kept the start of the string while x went on: now x stays, and v is x
+        long sets(string v) => B.Count(l => re.search($@"(?<![\w.]){v} = ", l) is not null);
+        for (long n = i - 1; n >= 0 && n >= i - 5; n--)
+            if (B[n] != GONE && re.match($@"\s*(v\d+) = (?:\(P\))?(?:\(s8\))?{x};$", B[n]) is { } o && sets(o.g(1)) == 1 && sets(x) == (x[0] == 'a' ? 0 : 1) && !t.Contains("&" + o.g(1)) && !t.Contains("&" + x)) {
+                var vx = re.compile($@"\b{o.g(1)}\b"); B[n] = GONE;
+                for (int l = 0; l < B.Count; l++) if (OWNV.match(B[l]) is null) B[l] = vx.sub(x, B[l]);
+                break;
+            }
+        return true;
+    }
+
     /// <summary>the loops the compiler writes for strlen, wcslen and strcpy.  The counter of strlen starts at -1 and is the SECOND part
     /// of the address (a loop somebody wrote has it first); strcpy keeps the distance of the two strings in one register</summary>
     // rclow.py:7853
@@ -2401,6 +2441,7 @@ public static partial class rclow {
                     continue;
                 }
             }
+            if (compared(B, i, h, z, t)) { used = true; i += 1; continue; }
             var k = B.Cut(h + 1, h + 5);
             m = k.Count == 4 ? LOADS.match(k[0].Strip()) : null;
             if (m is not null && i != 0) {
@@ -2422,7 +2463,7 @@ public static partial class rclow {
             i += 1;
         }
         if (!used) return t;
-        t = "\n".Join(B);
+        t = "\n".Join(B.Where(x => x != GONE));
         foreach (string v in set(OWNV.findall(t)))            // variables of the loops
             if (re.findall($@"\b{v}\b", t).Count == 1) t = re.sub($@"^    [\w ]+?\b{v};\n", "", t, flags: re.M);
         return "#include <string.h>\n" + t;

@@ -34,7 +34,7 @@ public static partial class rclow {
     public static readonly Dict<string, long> _TLS = new();
     public static (long, long)? _IAT;
     public static Dict<long, Lst<Val>>? _FVARS;
-    public static readonly Lst<string> SIDE = ["_Inter", "_mm_mfence", "_mm_pref", "_m_pref", "_mm_pause", "__rdtsc"];
+    public static readonly Lst<string> SIDE = ["_Inter", "_mm_mfence", "_mm_pref", "_m_pref", "_mm_pause", "__rdtsc", "vupd"];
     public static readonly Dict<string, Lst<Obj>> _VEC = new();
     public static readonly Dict<string, long> _INTR = new();
     /// <summary>a statement of this number marks a loop that was not rotated</summary>
@@ -630,6 +630,7 @@ public static partial class rclow {
             build();
             edges((string)this.opts.Get("edge", ""));
             uncopy();
+            nullcopy();
             webs();
             if (need > @params.Count) {                       // a later argument is set: the one before it is handed on
                 init(addr, new Obj(this.opts.Items) { ["np"] = need }, this.dec);
@@ -643,6 +644,7 @@ public static partial class rclow {
             homelocal();
             hidden();
             promos = promoted((string)this.opts.Get("rep", ""));
+            placefirst();
             settle();
             if (this.opts.Get("sw") != "0") chains();
             parts = sets = plains = priors = volst = 0;
@@ -731,7 +733,9 @@ public static partial class rclow {
             lateaddress();
             joinstore();
             swapped();
+            copylate();
             apart();
+            ranked();
         }
 
         /// <summary>is the function built with /fp:fast?  The command line of its object file (rcbench.fpmode)</summary>
@@ -844,7 +848,8 @@ public static partial class rclow {
                     long j = k - 1;
                     while (j >= b.start && !written(ins[j]).Contains(x.ops[0].reg!)) j -= 1;
                     if (j < b.start || ins[j].mn != "add" || ins[j].ops[1].k != "i" || ins[j].ops[0].w != x.ops[0].w) continue;
-                    if (ins[j].ops[1].val < -1 && ins[j].ops[1].val != -128 && x.ops[1].val > 0) P.Add((-(Int)ins[j].ops[1].val, x.ops[1].val, fdiv(x.ops[0].w, 8)));
+                    long im = ins[j].ops[1].val; if (x.ops[0].w == 32 && opts.Get("rgax") != "0") im = unchecked((int)im);          // the short form `add eax, imm32` comes out of the disassembler without its sign
+                    if (im < -1 && im != -128 && x.ops[1].val > 0) P.Add((-(Int)im, x.ops[1].val, fdiv(x.ops[0].w, 8)));
                 }
             if (P.Count == 0) return;
             foreach (var i in order)
@@ -1375,7 +1380,7 @@ public static partial class rclow {
                         L.Add((new Tup("s", rsp + 0x20 + 8 * (i - 4)), Py.on(w) ? (t.Item1, fdiv(w.Value, 8)) : t));
                     } else {
                         if (kind == "x" && t.Item1 != 5) t = (5, 4);      // vectors are handed over by address: a register holds a float
-                        if (kind != "x" && T(pt) is null && t != (0, 8) && opts.Get("arg8") != "0" && moved8(k, rcfn.ARG_G[i])) t = (0, 8);                    // the value went through memory in a narrower type (a union)
+                        if (kind != "x" && T(pt) is null && t != (0, 8) && (opts.Get("arg8") != "0" && moved8(k, rcfn.ARG_G[i]) || lastwrite(rcfn.ARG_G[i], k, B0[blk[k]].start) is long mx && umax(mx))) t = (0, 8);                    // the value went through memory in a narrower type (a union)
                         L.Add((kind == "x" ? rcfn.ARG_X[i] : rcfn.ARG_G[i], t));
                     }
                 }
@@ -1715,6 +1720,7 @@ public static partial class rclow {
                 }
             }
             bycell(esc, hwid, kept, wide);
+            deadcells(esc, acc, saves);
             foreach (var i in range(@params.Count)) {         // a parameter on the stack only float instructions read
                 var (loc, t) = @params[i];
                 if (loc.IsTup && t is null && stacked[(long)loc[1]].Count == 1 && !stacked[(long)loc[1]].Has(null)) @params[i] = (loc, next(stacked[(long)loc[1]]));
@@ -1785,6 +1791,14 @@ public static partial class rclow {
             this.saves = saves;
             (fits, under) = (0, 0); algn.Clear(); byv.Clear(); split.Clear();
             if (fn.eh is not null || opts.Get("fit") == "old" || !partition(Py.on(opts.Get("fit")) ? (string)opts["fit"] : "0")) members(@params.Count);
+            // with exception states the objects come from the cleanup code; one that lies off the alignment of the size table (getsym 10123ee0 asks MdmSizeBasedAlignment 10197f60) was a nameless object
+            // (`throw X(..)`, do_allotemp 10116630: the type's own alignment): the declaration says so
+            if (fn.eh is not null && opts.Get("decal") != "0" && env("RC_EHAL") != "0")
+                foreach (var (e, z) in objs.Items) {
+                    long by = rcil2c.Printer.bysize(z), al = by; while (al > 1 && mod(e + 8, al) != 0) al /= 2;
+                    if (e < 0 && al < by) algn[e] = al;
+                }
+            laid(acc);
             // a local gets the home cell of a parameter only when that one is read as a plain operand on every way
             // (MdmFlagUnsafeForStackPackParams 10072750), else the first cell behind the homes of all parameters: a local
             // further up shows parameters nobody reads
@@ -2192,6 +2206,8 @@ public static partial class rclow {
             foreach (var (K, a, t) in sunk.Values) (front[a], front[t]) = (K, K);
             sinks = sum(sunk.Values, q => q.Item1.Count);
             var early = infront(); fronts = early.Count;
+            var cells = this.cells();
+            var pads = this.pads();
             foreach (var b in fn.blocks) {
                 var q = new Blk(b.idx);
                 (q.succ, q.pred, q.term) = (list(b.succ), list(b.pred), b.term);
@@ -2222,6 +2238,7 @@ public static partial class rclow {
                 foreach (var k in fn.eh is null ? moved(K) : K) {
                     if (folded.Contains(k)) continue;
                     if (marks.Has(k)) S.Add(new St("eff", default, new N("call", null, (0, 8), new Call(0xe001 + marks[k], -1, [], 0)), k));
+                    if (cells.TryGet(k, out long cp)) S.Add(new St("eff", default, new N("call", [rd(ins[k].ops[1].reg!, 8)], (0, 8), new Call(0xeb00 + cp, -1, [(1, 8)], 0)), k));      // FUN_eb0i(v): parameter i := v (rcread.celled)
                     if (fn.eh?.pin is not null && fn.eh.pin.Has(k)) {                 // FUN_eaXX(p): the address of an object for the cleanup code
                         var (m, reg) = fn.eh.pin[k];
                         S.Add(new St("eff", default, new N("call", [rd(reg, 8)], (0, 8), new Call(0xea00 + m, -1, [(1, 8)], 0)), k));
@@ -2230,7 +2247,7 @@ public static partial class rclow {
                         S.Add(new St("eff", default, new N("call", null, (0, 8), new Call(0xe801, -1, [], 0)), k));
                     if (ins[k].mn.StartsWith("cmov") && ins[k].mn != "cmovo") {
                         arms += 1;
-                        if (opts.Get("cond") != "sel" && !nested(k) && !asked(k) && !bytearm(k)) {
+                        if (opts.Get("cond") != "sel" && !oftwo(k) && !nested(k) && !asked(k) && !bytearm(k)) {
                             q = arm(q, k);
                             S = q.S;
                             continue;
@@ -2242,6 +2259,7 @@ public static partial class rclow {
                     }
                     step(ins[k], k, b);
                 }
+                if (pads.Has(b.idx) && over is null) S.Add(new St("eff", default, new N("call", null, (0, 8), new Call(0xec00, -1, [], 0)), b.end - 1));      // FUN_ec00(): a loop that never runs (rcread.deadloop)
                 end[b.idx] = q.id;
                 if (over is not null) { }
                 else if (b.term is "fall" or "jcc" && Py.on(b.succ)) q.next = b.succ[-1];

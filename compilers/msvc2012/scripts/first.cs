@@ -75,7 +75,7 @@ public static class first {
             try { X = rcbatch.run(new(B.Select(b => ((Val)b.a, b.t, b.va, b.size))), fl); } catch (Exception e) { X = new(); warn($"first: a batch of {B.Count} functions has no result: {errname(e)}: {e.Message.Cut(0, 200)} {(e.StackTrace ?? "").Split('\n')[0].Trim()}"); }
             foreach (var (a, t, va, size) in B) {
                 if (!X.TryGet(a, out var r) || r is null) { o.Add(row(a, size, null, "no result", [])); continue; }
-                var d = new Lst<object?>(r.diff.Cut(0, 14).Select(x => (object?)new Lst<object?> { x.tag, new Lst<string>(x.G.Select(i => str(i))).Cut(0, 12), new Lst<string>(x.O.Select(i => str(i))).Cut(0, 12) }));
+                var d = new Lst<object?>(r.diff.Cut(0, 400).Select(x => (object?)new Lst<object?> { x.tag, new Lst<string>(x.G.Select(i => str(i))).Cut(0, 12), new Lst<string>(x.O.Select(i => str(i))).Cut(0, 12) }));
                 SK[a] = whole(r);
                 o.Add(row(a, size, rcread.dist(r), (r.err ?? "").Cut(0, 160), d));
             }
@@ -87,7 +87,7 @@ public static class first {
     public static void main(Lst<string> argv) {
         heavy.turn();                                                                // one heavy run at a time over all copies
         long lo = argv.Count > 4 ? int64(argv[3]) : 24, hi = argv.Count > 4 ? int64(argv[4]) : 900;
-        var A = game.pick(int64(argv[0]), int64(argv[1]), lo, hi);
+        var A = argv[0].StartsWith("@") ? File.ReadAllLines(argv[0][1..]).Select(l => l.Trim()).Where(l => l != "").Select(l => (va: int64(l, 16), size: rctruth.size_of(l) ?? 0)).ToLst() : game.pick(int64(argv[0]), int64(argv[1]), lo, hi);
         double t0 = time();
         var R = new Lst<Val>(); var K = new Dict<string, Val>();
         foreach (var z in Pool.map("scripts.first.f", game.chunks(A, 40), game.procs)) {

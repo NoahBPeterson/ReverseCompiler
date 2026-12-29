@@ -17,7 +17,10 @@ public static partial class rcdtor {
     public static readonly Rx NUM = re.compile(@"^(?:\(\w+\))*\(?(-?(?:0x[0-9a-f]+|\d+))(?:u?i64|u)?\)?$");
 
     // rcdtor.py:23
-    public class Fail(string m = "") : PyError(m);
+    public class Fail(string m = "", string? v = null) : PyError(m) {
+        /// <summary>the variable it is about</summary>
+        public readonly string? name = v;
+    }
     /// <summary>a text that is no expression (Python's eval)</summary>
     public class SyntaxError(string m = "invalid syntax (<string>, line 1)") : PyError(m);
 
@@ -97,8 +100,10 @@ public static partial class rcdtor {
             }
         }
         Lst<Call> @out = []; var st = new Lst<((string, string, string)?, long)>();
+        var U = tx.Contains("*(volatile ") ? updates(tx) : [];
         for (long p = 0; p < tx.Length; p++) {
             char ch = tx.At(p);
+            if (U.TryGetValue(p, out var u)) @out.Add(u);
             if (ch == '(') {
                 (string, string, string)? e = at.TryGet(p, out var known) ? known : null;
                 if (e is null) {
@@ -115,6 +120,18 @@ public static partial class rcdtor {
             }
         }
         return @out;
+    }
+    static readonly Rx UPDATE = re.compile(@"(\+\+|--|\()\*\(volatile (\w+)\*\)((?:\([suf][1248]\))*)(\(|[\w.]+)");
+    /// <summary>updates of volatile places inside an expression (rclow.Lift.volup), `--*(volatile s4*)(p)` and `(*(volatile s4*)(p) -= y)`: {last character: the event}; kind x, name: operation and type, arguments: address and value</summary>
+    static Dictionary<long, Call> updates(string tx) {
+        var R = new Dictionary<long, Call>();
+        foreach (var m in UPDATE.finditer(tx)) {
+            long e = m.g(4) == "(" ? close(tx, m.end() - 1) : m.end() - 1, a = m.end() - m.g(4).Length - m.g(3).Length; string at = tx.Cut(a, e + 1);
+            if (m.g(1) != "(") { R[e] = ("x", m.g(1) + m.g(2), [at], m.g(1)); continue; }
+            long z = close(tx, m.start()); int q = tx.IndexOf("= ", (int)e); if (q < 0 || q > z || q - e > 5) continue;
+            R[z] = ("x", tx.Cut(e + 1, q).Strip() + "=" + m.g(2), [at, tx.Cut(q + 2, z)], "=");
+        }
+        return R;
     }
     static readonly Dict<string, string> NONE = new();
     /// <summary>does the expression call something (calls(tx, {}))</summary>

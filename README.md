@@ -83,6 +83,8 @@ Pass-by-pass backward steps verified directly against the forward model on `t42c
 
 ### Reverse reader by byte band (Fallout 4, `g41a–j`)
 
+The results on Fallout 4 use the game's debug file: the record of the function and the prototypes of the functions it calls. Without it the first text is exact for 1,083 of 1,500 random functions of 24 to 900 bytes instead of 1,086, and for 98 of 800 of 400 to 2,000 bytes with and without it (29 December 2026). The compiler's flags per source file come from it in both cases.
+
 Powers-of-two size bands up to `> 32K` bytes (`rc rcbench table --pow2`), measured on 28 December 2026 on random functions: `g41a–e` up to 900 bytes, `g41f–j` above (84 functions, among them all 10 above 16 KB). Up to 4 KB the reader searches 12 seconds per starting text, at most 5 minutes per function (for six functions of 2–4 KB only the first text was finished). ¹ Above 4 KB only the first text is made, without search, at most 400 seconds; "no text" includes the functions that were not finished by then.
 
 | Size band | Game functions (share) | Share of code bytes | Exact / tried (95% Wilson CI) | Median / Q1 instr agreement | Stop: no text / no compile / differs |

@@ -94,6 +94,7 @@ public static partial class rclow {
                 if (!dfn.Has(w) && all(R, e => strip(e!) == w)) {
                     udtax = ["", k != 0 ? "0" : "01"];
                     if (!h.Contains(str(k))) return;
+                    if (!Py.on(opts.Get("slot")) && waited(w)) { udtax = ["", k != 0 ? "1" : "01"]; return; }
                     (udt, udtw) = (w, [w]);
                     Lst<St> D = [.. sts().Where(x => x.kind == "def" && x.e is not null)];
                     Set<long> @new;
@@ -186,7 +187,7 @@ public static partial class rclow {
                         continue;
                     }
                     if (latecall(s, q, n)) continue;
-                    if (twob.Has(s.dw) || unfolded(s, q, n) || aliased(s, q)) continue;
+                    if (twob.Has(s.dw) || unfolded(s, q, n) || aliased(s, q) || twicein(s.e!, q, n)) continue;
                     if (walled(i, p - 1, j.Value, n)) {
                         walls += 1;
                         continue;
@@ -203,12 +204,14 @@ public static partial class rclow {
                             Py.abs((Int)m.a[1]!.x) == 1 && (Int)s.e.a[1]!.x == (m.i == ADD ? (Int)m.a[1]!.x : -(Int)m.a[1]!.x));
                         if (!half && opts.Get("res") != "fold") continue;
                     }
+                    bool first = loadfirst(i, p - 1, j.Value, n);
                     long c = n.T.c;
                     n.set(s.e);
                     if (c is 1 or 2 && n.T.c == 0) n.T = (c, n.T.n);               // the reader shows the signedness
                     foreach (var t in q.trees()) tidy(t);
                     p -= 1;
                     S.Del(p);
+                    if (first) { S.Remove(q); S.Insert(p, q); copied1++; }
                     ch = true;
                     scan();
                 }
@@ -379,7 +382,7 @@ public static partial class rclow {
         public Dict<long, long> zerostores() {
             Dict<long, long> @out = new();
             bool wide = opts.Get("zfar") != "0", hands = any(sts(), s => s.kind == "ret" && s.e is not null);
-            joinz.Clear();
+            joinz.Clear(); var shared = sharedzero();
             foreach (var b in fn.blocks)
                 for (long k = b.start; k < b.end; k++) {
                     var x = ins[k];
@@ -411,6 +414,7 @@ public static partial class rclow {
                             y.mn == "xor" && R.Count == 2;
                         break;
                     }
+                    if (S.Count == 1 && S[0].Item2 == 8 && r == shared) continue;       // the zero of another block
                     if (ok && S.Count > 0 && (S.Count == 1 && S[0].Item2 != 2 || all(S, t => t.Item2 == 1))) @out.Update(S);
                     else if (wide && zerolife(k, r, hands) is { Count: > 0 } L) {
                         long big = L.Count(t => t.Item2 >= 4), w2 = L.Count(t => t.Item2 == 2);

@@ -886,8 +886,11 @@ public static partial class pdbfull {
     static readonly Dict<string, Obj> _CACHE = new();
 
     // pdbfull.py:781
+    /// <summary>RC_NOPDB=1: the game without its debug file, as a program nobody has records of: no prototype of the function, none of its callees (devcalls goes through `get`)</summary>
+    static readonly bool NONE = env("RC_NOPDB", "0") == "1";
     public static Obj? get(Val addr) {
         if (rcpe.EXT is rcext.Project P) return P.get(addr);
+        if (NONE) return null;
         string a;
         try { a = hex(addr.IsInt ? (Int)addr : int128(str(addr), 16)); }
         catch (ValueError) { return null; }

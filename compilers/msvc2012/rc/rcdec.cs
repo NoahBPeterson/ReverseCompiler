@@ -157,6 +157,8 @@ public static partial class rcdec {
         public static readonly Lst<string> _INPLACE = ["add", "sub", "and", "or", "xor", "btr", "bts", "btc", "shl", "shr", "sar", "inc", "dec", "neg", "not", "imul", "rol", "ror"];
         public static readonly Lst<string> _RMW_MN = ["inc", "dec", "add", "sub", "and", "or", "xor", "shl", "shr", "sar", "neg", "not"];
 
+        /// <summary>functions that do not come back, and the compiler of this function knew it (Fn.stops)</summary>
+        public Lst<long> stops = [];
         // rcdec.py:101
         public Dec(string addr, Obj? opts = null, Obj? sk = null) {
             va = int64(addr, 16);
@@ -174,6 +176,7 @@ public static partial class rcdec {
             flip = new((opt.Get("flip").Obj as IEnumerable<Val> ?? []).Select(f => ((string)f[0], f[1])));
             fn = new Fn(va, (long)size!);
             if (opt.Has("unr")) fn.unroll(opt.Get("unr") != "0");
+            if (env("RC_STOPS") != "0") stops = fn.stops();
             Dict<long, long> osz = new();
             Set<long> novol = [];
             Set<long> fglob = [];
@@ -1369,7 +1372,7 @@ public static partial class rcdec {
                     long keep = args.Count - 1;
                     foreach (var i in range(args.Count, last + 1))
                         foreach (var reg in (Lst<string>)[ARG_G[i], ARG_X[i]])
-                            if (wr.TryGet(reg, out long w) && !any(range(w + 1, (long)c.ins!), k => _mentions(fn.ins[k], reg) && !_arg_copy(fn.ins[k], reg))) keep = i;
+                            if (wr.TryGet(reg, out long w) && !any(range(w + 1, (long)c.ins!), k => _mentions(fn.ins[k], reg) && (!_arg_copy(fn.ins[k], reg) || inplace(fn.ins[w], reg)))) keep = i;
                     last = keep;
                 }
                 foreach (var i in range(args.Count, last + 1)) {
@@ -1387,6 +1390,10 @@ public static partial class rcdec {
                     }
                 }
             }
+            // `shl rdx,5; mov rcx,rdx`: a two-address operation on a variable that ends here is worked out in the variable's own register (NColSubsumption joins the operand and the result) and then copied into the
+            // argument register.  So the value has a reason to stand in rdx, and the copy is its reader: it says nothing about a second argument (option inpa)
+            bool inplace(Ins x, string reg) => opt.Get("inpa") != "0" && x.mn is "shl" or "sal" or "shr" or "sar" or "add" or "sub" or "and" or "or" or "xor" or "imul" or "inc" or "dec" or "neg" or "not"
+                && x.ops.Count > 0 && x.ops[0].k == "r" && x.ops[0].reg == reg && !(x.mn == "xor" && x.ops[1].k == "r" && x.ops[1].reg == reg) && !(x.mn == "imul" && x.ops.Count == 3);
             c.call.args = args;
             c.call.sig = sig;
             c.call.nsig = n_sig;

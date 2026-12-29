@@ -606,6 +606,64 @@ public static partial class rcfn {
             reach = seen;
         }
 
+        /// <summary>registers a call destroys and does not give a value back in</summary>
+        static readonly Lst<string> SPENT = ["rcx", "rdx", "r8", "r9", "r10", "r11", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"];
+        /// <summary>of these registers, the ones the code from block i on reads before anything writes them</summary>
+        Set<string> asked(long i, Set<string> of) {
+            Set<string> @out = []; var by = blocks.ToDict(b => b.idx, b => b); Lst<(long, Set<string>)> todo = [(i, of.Copy())]; Dict<long, Set<string>> met = new();
+            while (todo.Count > 0) {
+                var (at, L) = todo.Pop();
+                if (met.TryGet(at, out var old)) { L = L - old; if (L.Count == 0) continue; met[at] = old | L; } else met[at] = L.Copy();
+                var b = by[at]; bool end = false;
+                for (long k = b.start; k < b.end && L.Count > 0; k++) {
+                    var x = ins[k]; string mn = x.rep ? x.mn.Words()[-1] : x.mn;
+                    long goal = x.ops.Count > 0 ? x.ops[0].k == "i" ? x.ops[0].val : x.ops[0].target ?? 0 : 0;
+                    bool same = x.ops.Count == 2 && mn is "xor" or "xorps" or "pxor" or "xorpd" or "sub" && x.ops[0].k == "r" && x.ops[1].k == "r" && x.ops[0].reg == x.ops[1].reg;
+                    foreach (var (j, o) in enumerate(x.ops)) {
+                        if (o.k == "m") { if (o.@base is { } B && L.Has(B)) @out.Add(B); if (o.index is { } X && L.Has(X)) @out.Add(X); }
+                        else if (o.k == "r" && !same && L.Has(o.reg!) && (j != 0 || !(mn.StartsWith("mov") || mn.StartsWith("set") || mn.StartsWith("cvt") || mn.StartsWith("sqrt") || mn is "lea" or "pop"))) @out.Add(o.reg!);
+                    }
+                    if (x.rep && L.Has("rcx")) @out.Add("rcx");
+                    if (mn == "call" || mn == "jmp" && b.term == "tail") {
+                        if (goal != 0) @out.Update(rcsig.live_in(goal).Item1.Where(r => L.Has(r)));
+                        end = true; break;
+                    }
+                    if (x.ops.Count > 0 && x.ops[0].k == "r" && mn is not ("cmp" or "test" or "push" or "bt" or "comiss" or "ucomiss" or "comisd" or "ucomisd")) L.Discard(x.ops[0].reg!);
+                    if (mn is "cdq" or "cqo" or "div" or "idiv" or "mul" || mn == "imul" && x.ops.Count == 1) L.Discard("rdx");
+                }
+                if (!end && L.Count > 0) foreach (long t in b.succ) todo.Add((t, L.Copy()));
+            }
+            return @out;
+        }
+        /// <summary>is an object that is alive at the address a gone at the address b, the code behind it, without its destructor?  a is the last call in front of b: with a way back from it the destructor
+        /// would stand between them (the state's end, OPPOPSTATE, comes behind the destructor's call; in front of a jump 0x54e there is none)</summary>
+        bool undone(long a, long b) {
+            if (env("RC_UNDONE") == "0" || rceh.info(va) is not { } x) return false;
+            long st(long p) => x.ip.Where(q => q.va <= p).Select(q => q.st).LastOrDefault(-1);
+            long s = st(a), t = st(b); bool obj = false; var I = x.states;
+            for (int go = 0; s != t && s >= 0 && s < I.Count && go < 200; go++) { obj |= new rcobj.State(I[s].to, I[s].act, rceh.depth(va)).kind == "obj"; s = I[s].to; }
+            return s == t && obj;
+        }
+        /// <summary>calls that do not come back, seen in the function's own code: the compiler knew it (from the declaration, or from the body it had compiled before: get_ipIsNoReturn) and RdrFunction
+        /// 1014a5a0 put the jump 0x54e behind the call, so nothing flows from there into the code behind.  Its trace: a register that every call destroys is read behind the join as if the call were not
+        /// there.  Only for functions that never come back by their own code (never).  The addresses of these functions</summary>
+        public Lst<long> stops() {
+            Lst<long> @out = [];
+            foreach (var b in blocks) {
+                if (b.term is not ("fall" or "jmp") || b.succ.Count != 1 || blocks.First(q => q.idx == b.succ[0]).pred.Count < 2) continue;
+                long k = b.end - 1; while (k > b.start && ins[k].mn is "nop" or "jmp") k--;
+                if (ins[k].mn != "call" || ins[k].ops.Count == 0) continue;
+                long goal = ins[k].ops[0].k == "i" ? ins[k].ops[0].val : ins[k].ops[0].target ?? 0;
+                if (goal == 0 || !never(goal) || !undone(ins[k].addr, ins[blocks.First(q => q.idx == b.succ[0]).start].addr) && asked(b.succ[0], new Set<string>(SPENT)).Count == 0) continue;
+                blocks.First(q => q.idx == b.succ[0]).pred.Remove(b.idx);
+                (b.term, b.succ) = ("stop", []); @out.Add(goal);
+            }
+            return @out;
+        }
+
+        static readonly bool WHY = env("RC_UNRWHY") == "1";
+        /// <summary>RC_UNRWHY=1: why regions that could be a main loop were not taken</summary>
+        public Lst<string> refused = [];
         /// <summary>how many unrolled or vectorized loops unroll() finds</summary>
         public long unrolls;
         /// <summary>does a rest loop take its pointer over from the main loop?  Then the source steps a pointer, else it has `a[i]`</summary>
@@ -619,6 +677,7 @@ public static partial class rcfn {
         /// A main loop is a region without a call or a return that is entered at the first guard only and left to the rest only, with a compare against a constant from 2 to 64 among its guards and a loop inside;
         /// the rest must have a loop of its own (LurDetermineDoUnrollAmount 10086ac0: 4 copies when the number of rounds is unknown)</summary>
         public void unroll(bool act) {
+            bool counts(Block b, long T) => b.term == "jcc" && b.succ.Contains(T) && ins[(int)b.end - 1].mn is "jl" or "jb" or "jle" or "jbe" or "jge" or "jae" or "jg" or "ja" && range(max(b.start, b.end - 4), b.end - 1).Any(k => ins[(int)k] is { mn: "cmp" } x && x.ops[1] is { k: "i" } i && 2 <= i.val && i.val <= 64);
             unrolls = 0;
             for (bool again = true; again;) {
                 again = false;
@@ -627,6 +686,8 @@ public static partial class rcfn {
                 foreach (var g in L) {
                     if (g.term != "jcc" || g.succ[0] <= g.idx + 1) continue;
                     long T = g.succ[0]; var M = L.Where(b => g.idx < b.idx && b.idx < T).ToLst();
+                    if (WHY && M.Count > 0 && loops(g.idx + 1, T - 1) && (counts(g, T) || M.Any(b => counts(b, T)))) refused.Add($"{hex(ins[(int)g.start].addr)} " + (M.Any(b => b.term is not ("jcc" or "jmp" or "fall")) ? "a return or switch inside" : M.Any(b => b.succ.Any(t => t != T && t > T)) ? "a way out behind the rest"
+                        : M.Any(b => b.succ.Any(t => t <= g.idx)) ? "a way back in front of the guard" : M.Any(b => b.pred.Any(q => q < g.idx || q >= T)) ? "entered from elsewhere" : M.Any(b => range(b.start, b.end).Any(k => ins[(int)k].mn is "call")) ? "a call inside" : "passed so far"));
                     if (M.Count == 0 || !loops(g.idx + 1, T - 1) || M.Any(b => b.term is not ("jcc" or "jmp" or "fall") || b.succ.Any(t => t != T && (t <= g.idx || t > T)) || b.pred.Any(q => q < g.idx || q >= T))) continue;
                     if (M.Any(b => range(b.start, b.end).Any(k => ins[(int)k].mn is "call"))) continue;
                     bool guard(Block b) => b.term == "jcc" && b.succ.Contains(T) && ins[(int)b.end - 1].mn is "jl" or "jb" or "jle" or "jbe" or "jge" or "jae" or "jg" or "ja" && range(max(b.start, b.end - 4), b.end - 1).Any(k => ins[(int)k] is { mn: "cmp" } x && x.ops[1] is { k: "i" } i && 2 <= i.val && i.val <= 64);

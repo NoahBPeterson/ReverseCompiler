@@ -286,6 +286,7 @@ public static partial class rcprint {
 
     // rcprint.py:217
     public static (Code?, string) objcode(string text, Lst<string> flags, string name) {
+        text = rcname.expand(text);
         var r = rccl.compile_text(text, flags, want_obj: true);
         if (!on(r.obj)) return (null, (r.@out ?? "").Cut(-900));
         return (codebytes(new rccoff.Obj(r.obj!), name), "");
