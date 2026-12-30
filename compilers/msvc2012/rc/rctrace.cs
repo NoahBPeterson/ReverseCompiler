@@ -71,6 +71,7 @@ public static unsafe partial class rctrace {
     [DllImport("kernel32", SetLastError = true)] static extern int Wow64GetThreadContext(nint thread, WOW64_CONTEXT* c);
     [DllImport("kernel32", SetLastError = true)] static extern int Wow64SetThreadContext(nint thread, WOW64_CONTEXT* c);
     [DllImport("kernel32", SetLastError = true)] static extern int Wow64GetThreadSelectorEntry(nint thread, uint selector, void* entry);
+    [DllImport("kernel32", SetLastError = true)] static extern int GetThreadSelectorEntry(nint thread, uint selector, void* entry);
     [DllImport("kernel32", SetLastError = true)] static extern uint GetFinalPathNameByHandleW(nint file, char* buf, uint n, uint flags);
     [DllImport("kernel32", SetLastError = true)] static extern int CloseHandle(nint h);
     [DllImport("kernel32", SetLastError = true)] static extern int TerminateProcess(nint proc, uint code);
@@ -294,7 +295,8 @@ public static unsafe partial class rctrace {
             if (!_tls.Has(id)) {
                 var c = _getctx(id);
                 byte* ldt = stackalloc byte[8];
-                if (Wow64GetThreadSelectorEntry(threads[id], (uint)c.fs, ldt) == 0) throw new IOException("selector entry");
+                if (Wow64GetThreadSelectorEntry(threads[id], (uint)c.fs, ldt) == 0 && GetThreadSelectorEntry(threads[id], (uint)c.fs, ldt) == 0)
+                    throw new IOException($"selector entry (fs={c.fs:x}, err={Marshal.GetLastPInvokeError()})");
                 long blo = *(ushort*)(ldt + 2), bmid = ldt[4], bhi = ldt[7];
                 long teb = blo | bmid << 16 | bhi << 24;
                 _tls[id] = u32(u32(teb + 0x2c) + 4 * u32(va(_tlsidx)));
@@ -393,9 +395,9 @@ public static unsafe partial class rctrace {
                     }
                 } else if (code == EXCEPTION_DEBUG_EVENT) {
                     long xcode = ev.xcode, xaddr = (long)ev.xaddr;
-                    if (xcode == STATUS_WX86_BREAKPOINT && bps.Has(xaddr)) {
+                    if (xcode is STATUS_WX86_BREAKPOINT or STATUS_BREAKPOINT && bps.Has(xaddr)) {
                         _hit(tid, xaddr);
-                    } else if (xcode == STATUS_WX86_BREAKPOINT && ever.Has(xaddr)) {
+                    } else if (xcode is STATUS_WX86_BREAKPOINT or STATUS_BREAKPOINT && ever.Has(xaddr)) {
                         // our breakpoint was removed after this thread had already run into it: run the real byte
                         var c = _getctx(tid);
                         c.set("eip", xaddr);
@@ -403,7 +405,7 @@ public static unsafe partial class rctrace {
                         deferred += 1;
                     } else if (xcode is STATUS_WX86_BREAKPOINT or STATUS_BREAKPOINT) {
                         // the loader's own breakpoints
-                    } else if (xcode is STATUS_WX86_SINGLE_STEP or STATUS_SINGLE_STEP && pending.Has(tid)) {
+                    } else if (xcode is STATUS_WX86_SINGLE_STEP or STATUS_SINGLE_STEP or STATUS_BREAKPOINT && pending.Has(tid)) {
                         long a = pending.Pop(tid);
                         if (bps.Has(a)) _write(a, [0xcc]);
                         var st = step;

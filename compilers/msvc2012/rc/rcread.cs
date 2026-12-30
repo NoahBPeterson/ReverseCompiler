@@ -1411,6 +1411,7 @@ public static partial class rcread {
                     Lst<(string, string, Alt)> X = [];
                     if (r9 is not null && SCHED && !early) X = rcsched.alternatives(st, r9);
                     double q0 = time(); if (r9 is not null && k == 0) foreach (var (nq, tq) in rcbatch.timed("objects", () => rcobjs.texts(stt, flags, r9))) X.Add(("object", "objects " + nq, _ => new Src(tq)));      // the allocator asked backwards
+                    if (r9 is not null && k == 0 && !early && r9.rows > 0 && r9.rows < (1 << 20)) foreach (var (nq, tq) in rcbatch.timed("optwhy", () => model.OptWhy.texts(stt, flags, va, size, r9))) X.Add(("opt", nq, _ => new Src(tq)));      // the optimizer asked backwards
                     if (r9 is not null && k == 0 && !early) foreach (var (nq, tq) in rcbatch.timed("scheduler", () => rcback.steps(stt, flags, va, r9))) X.Add(("order", nq, _ => new Src(tq)));      // the scheduler asked backwards
                     if (r9 is not null && k == 0 && (rd == 0 || stale > 0)) X.AddRange(rcbatch.timed("inliner", () => rcinl2.steps(stt, flags, r9)));      // the inliner asked backwards
                     if (r9 is not null && k == 0) X.AddRange(rcbatch.timed("copies", () => rccopy2.steps(stt, flags, r9)));      // copies and repeated expressions asked backwards
