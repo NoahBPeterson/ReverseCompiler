@@ -10,6 +10,7 @@
 !/data/vecops.json
 # working rules and working log, not published
 /CLAUDE.md
+/.claude/
 /agents/BRIEF.md
 /docs/PUBLISHING.md
 /docs/REMINDERS.md
