@@ -120,9 +120,22 @@ public sealed class OptWhy {
         return A;
     }
 
+    /// <summary>Up to `budget` proposals, taking turns between the gates so one kind cannot crowd out the others.</summary>
+    static List<(string name, string gate, string text)> choose(List<(string name, string gate, string text)> A, long budget) {
+        if (A.Count <= budget) return A;
+        var by = A.GroupBy(x => x.name.Split(' ')[0]).Select(g => g.ToList()).ToList();
+        var pick = new List<(string, string, string)>();
+        for (int i = 0; pick.Count < budget; i++) {
+            bool any = false;
+            foreach (var g in by) if (i < g.Count) { pick.Add(g[i]); any = true; if (pick.Count >= budget) break; }
+            if (!any) break;
+        }
+        return pick;
+    }
+
     /// <summary>Compile up to `budget` proposals with the real compiler and return those that move closer, ranked.</summary>
     public static List<Proposal> ask(string text, Lst<string> flags, long va, long size, rccmp.Res r, long budget = 40) {
-        var A = alternatives(text, r).Take((int)Math.Max(0, budget)).ToList();
+        var A = choose(alternatives(text, r), Math.Max(0, budget));
         if (A.Count == 0) return [];
         var items = new Lst<(Val, string, long, long)>(A.Select((x, k) => ((Val)(long)k, x.text, va, size)));
         var done = rcbatch.run(items, flags);
