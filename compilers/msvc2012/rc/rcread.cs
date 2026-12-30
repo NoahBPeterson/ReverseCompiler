@@ -1649,6 +1649,11 @@ public static partial class rcread {
     public static string LOCKS = env("RC_LOCK", "1");
     /// <summary>weight of a row that differs in more than registers, order and frame places, in the second phase of the search (RC_SKEL)</summary>
     public static readonly long SKELETON = int64(env("RC_SKEL", "0"));
+    /// <summary>seconds the lifter's exhaustive axis sweep may take on functions of 600 instructions or more before the
+    /// compile-guided search takes over (0: no limit).
+    /// Each axis tries a new rclow.Lift (~all seventy passes over the instructions), so on a large function the sweep
+    /// otherwise spends minutes before the search even starts, and the whole function ends with no text.</summary>
+    public static readonly double LIFT_SECS = number(env("RC_LIFT_SECS", "30"));
     /// <summary>up to this many differing rows the search goes on, when its usual rounds find nothing more, from texts with different machine code (RC_NEAR, 0: off)</summary>
     public static readonly long NEAR = int64(env("RC_NEAR", "0"));
     /// <summary>up to this many differing rows every single type of a text is exchanged as well (rcmut.cs; RC_MUT=0: off)</summary>
@@ -1761,15 +1766,18 @@ public static partial class rcread {
     /// <summary>the lifter's own open points, tried all at a time -> [(rows, choices, flags, text)] best first</summary>
     // rcread.py:1535
     public static (Lst<Low>, long, Dict<string, string>) lifted(string addr, long tries = 2) {
+        double sweep = time();
         string own = rceh.owner(addr);                        // a piece: the text of the parent, the rows of the piece
         var L0 = new rclow.Lift(own, new Obj());
+        bool over() => LIFT_SECS > 0 && L0.ins.Count >= 600 && time() - sweep > LIFT_SECS;
         var A = rclow.axes(L0).Items.Select(x => (x.k, x.v.Copy())).ToDict(x => x.k, x => x.Item2);
         long size = rctruth.size_of(addr) ?? throw new TypeError("the size of " + addr + " is not known");
         long va = int64(addr, 16);
         var seen = new Dict<string, Low>(); var known = new Dict<string, (long r, Lst<string> f)>();
         var fl = L0_flags(addr);
 
-        string make(Dict<string, string> q) => made(own, q, A, L0);
+        string? baseline = null;
+        string make(Dict<string, string> q) => baseline is not null && over() ? baseline : made(own, q, A, L0);
         string name(Dict<string, string> q) => Json.dumps(q, sort: true);
         Dict<string, string> choices(string k) => dict(Json.loads(k).As<Obj>()!.Items.Select(x => (x.k, (string)x.v)));
 
@@ -1778,6 +1786,7 @@ public static partial class rcread {
             foreach (var q in Q) {
                 string k = name(q);
                 if (seen.Has(k)) continue;
+                if (seen.Count > 0 && over()) break;                       // the baseline is there: leave the rest to the search
                 try { todo[k] = make(q); }
                 catch (Exception e) { seen[k] = (1 << 20, q, null, $"{errname(e)}: {e.Message.Cut(0, 80)}"); }    // an alternative the lifter or printer cannot do
             }
@@ -1793,15 +1802,17 @@ public static partial class rcread {
                     foreach (string k in ks) if (!seen.Has(k) || r < seen[k].r) seen[k] = (r, choices(k), f, t);
                 }
             }
-            return new(Q.Select(q => seen[name(q)]));
+            var base_ = seen.Count > 0 ? sorted(seen.Values, v => v.r)[0] : (1 << 20, new Dict<string, string>(), (Lst<string>?)null, "");
+            return new(Q.Select(q => seen.TryGet(name(q), out var v) ? v : base_));
         }
         Dict<string, string> with(Dict<string, string> q, string k, string v) { var r = q.Copy(); r[k] = v; return r; }
 
         var cur = dict(A.Items.Select(x => (x.k, x.v[0])));
         var best = judge([cur])[0];
-        if (best.r != 0 && best.f is not null) {
+        baseline = best.t;
+        if (!over() && best.r != 0 && best.f is not null) {
             var s = new Src(best.t);
-            if (!ReferenceEquals(rcalt.knowns(s), s)) {
+            if (!over() && !ReferenceEquals(rcalt.knowns(s), s)) {
                 A["known"] = ["", "1"];
                 cur["known"] = "";
             }
@@ -1823,8 +1834,8 @@ public static partial class rcread {
             if (L0.opts.Get("rko") != "0" && make(with(cur, "rko", "0")) != best.t) (A["rko"], cur["rko"]) = (["", "0"], "");     // a register given out of turn (Lift.ranked, NColPrioritizeCandidates 10184d70): inferred from the order of the lives, the search may take it back
             if (L0.vstats != 0 && make(with(cur, "vst", "i")) != best.t) (A["vst"], cur["vst"]) = (["", "i", "im"], "");     // vector results as statements of their own (Lift.fold, GoptSingleUseCopyProp 1010c770)
             if (env("RC_unshaxis") != "0") { var u0 = make(with(cur, "unsh", "load")) != best.t; var u1 = make(with(cur, "unsh", "all")) != best.t; if (u0 || u1) (A["unsh"], cur["unsh"]) = (u0 && u1 ? ["", "load", "all"] : u0 ? ["", "load"] : ["", "all"], ""); }     // repeated expressions of the source against variables, all at once
-            if (env("RC_opsaxis") != "0" && rctriple.operators(s, "c") is not null) (A["ops"], cur["ops"]) = (["", .. rctriple.STYLES], "");
-            if (AXIS != "0" && !ReferenceEquals(rcwhole.every(s), s)) {              // no byte shows it but the window it shortens: both are tried
+            if (!over() && env("RC_opsaxis") != "0" && rctriple.operators(s, "c") is not null) (A["ops"], cur["ops"]) = (["", .. rctriple.STYLES], "");
+            if (!over() && AXIS != "0" && !ReferenceEquals(rcwhole.every(s), s)) {              // no byte shows it but the window it shortens: both are tried
                 A["whole"] = ["", "1"];
                 cur["whole"] = "";
             }
@@ -1838,6 +1849,7 @@ public static partial class rcread {
                 best = judge([cur])[0];
             }
             foreach (long _ in range(tries)) {
+                if (over()) break;
                 var Q = A.Items.SelectMany(x => x.v.Where(v => v != cur[x.k] && !(x.k == "loopix" && (form == "0" || v == "0"))).Select(v => with(cur, x.k, v))).ToLst();
                 if (best.r == 0 || Q.Count == 0) break;
                 var R = judge(Q);
@@ -1859,7 +1871,7 @@ public static partial class rcread {
             var W = @out.Where(v => !on(v.q.Get("whole"))).ToLst();
             if (W.Count > 0) @out = W;
         }
-        if (env("RC_BACK") != "0" && @out.Count > 0 && 0 < @out[0].r && @out[0].r < 1 << 20) {        // the scheduler asked backwards, stretch by stretch (rcback, Schedule 100bf7e0)
+        if (!over() && env("RC_BACK") != "0" && @out.Count > 0 && 0 < @out[0].r && @out[0].r < 1 << 20) {        // the scheduler asked backwards, stretch by stretch (rcback, Schedule 100bf7e0)
             var T = new Lst<Low>();
             foreach (var v in @out) if (!any(T, x => x.t == v.t) && v.r <= @out[0].r * 1.2 + 2) T.Add(v);
             foreach (var (_, q, f, t) in T.Cut(0, 2)) {
@@ -1869,7 +1881,7 @@ public static partial class rcread {
                 if (e == 0) break;
             }
         }
-        if (LOCKS != "0" && @out.Count > 0 && 0 < @out[0].r && @out[0].r < 1 << 20) {                 // an order the game kept and the scheduler changed (rc_passes 37)
+        if (!over() && LOCKS != "0" && @out.Count > 0 && 0 < @out[0].r && @out[0].r < 1 << 20) {                 // an order the game kept and the scheduler changed (rc_passes 37)
             var T = new Lst<Low>();
             foreach (var v in @out) if (!any(T, x => x.t == v.t) && v.r <= @out[0].r * 1.2 + 2) T.Add(v);
             foreach (var (_, q, f, t) in T.Cut(0, 2)) {
@@ -1878,7 +1890,7 @@ public static partial class rcread {
                 if (e == 0) break;
             }
         }
-        foreach (long _ in range(ROOTS != "0" && @out.Count > 0 ? 3 : 0)) {                             // what the register allocator's first other decision calls for
+        foreach (long _ in range(!over() && ROOTS != "0" && @out.Count > 0 ? 3 : 0)) {                             // what the register allocator's first other decision calls for
             var (d, q, f, t) = @out[0];
             if (!(0 < d && d < 1 << 20)) break;
             var C = directed(t, va, size, f!);

@@ -412,7 +412,8 @@ public static partial class rcfn {
 
             static bool flow(Ins y) => on(y.bad) || y.mn is "call" or "ret" or "jmp" or "int3" || y.mn[0] == 'j' && CC.Has(y.mn.Cut(1));
             static bool writes(Ins y, string? reg) => on(y.ops) && y.ops[0].k == "r" && y.ops[0].reg == reg && y.mn is not ("cmp" or "test" or "push");
-            bool within(long t) => lo <= t && t < hi;
+            /// <summary>the jump table may stand behind the function's code (MSVC emits it after the last case with an RVA base)</summary>
+            bool within(long t) => lo <= t && t < hi + 0x10000;
 
             foreach (var x in ins) {
                 if (on(x.bad) || x.mn != "jmp" || x.ops[0].k != "r" || x.rexw) continue;
@@ -429,8 +430,10 @@ public static partial class rcfn {
                         else if (writes(y, T)) break;
                     } else if (mov is null) {
                         var o = y.ops.Count == 2 ? y.ops[1] : null;
-                        if (y.mn == "mov" && y.ops[0].k == "r" && y.ops[0].reg == T && y.ops[0].w == 32 && o!.k == "m" && o.@base == R && on(o.index) && o.scale == 4 && within(im.@base + o.disp))
+                        if (y.mn == "mov" && y.ops[0].k == "r" && y.ops[0].reg == T && y.ops[0].w == 32 && o!.k == "m" && o.scale == 4 && within(im.@base + o.disp) &&
+                            (o.@base == R && on(o.index) || o.@base == T && o.index == R))          // [R + I*4 + D] or PIC [T + R*4 + D]
                             (mov, I, D) = (k, o.index, o.disp);
+                        else if (y.mn == "lea" && y.ops[0].k == "r" && y.ops[0].reg == R && y.ops[1].@base == "rip") { }   // image base loaded after the lookup
                         else if (writes(y, T) || writes(y, R)) break;
                     } else {
                         var o = y.ops.Count == 2 ? y.ops[1] : null;
@@ -464,7 +467,8 @@ public static partial class rcfn {
                     }
                     if (flow(y)) break;
                     if (writes(y, creg)) {
-                        if (y.mn is "mov" or "movsxd" or "movzx" or "movsx" && y.ops[1].k == "r") creg = y.ops[1].reg;
+                        if (y.mn is "cdqe" or "cwde") { }                       // sign/zero extension of the switch value
+                        else if (y.mn is "mov" or "movsxd" or "movzx" or "movsx" && y.ops[1].k == "r") creg = y.ops[1].reg;
                         else break;
                     }
                     k -= 1;
@@ -480,8 +484,8 @@ public static partial class rcfn {
             long data = starts[0];
             Set<long> code = new(ins.Where(y => y.addr < data && !on(y.bad)).Select(y => y.addr));
 
-            long room(long a) => next(starts.Where(q => q > a), hi) - a;
-            long entry(long tab, long n) => im.@base + (long)im.read(tab + 4 * n, 4).ToInt();
+            long room(long a) => next(starts.Where(q => q > a), a >= hi ? a + 1024 : hi) - a;
+            long entry(long tab, long n) { var b = im.read(tab + 4 * n, 4); return b.Count == 4 ? im.@base + (long)b.ToInt() : 0; }
 
             foreach (var f in found) {
                 long tab = f.table; Lst<long> tg;

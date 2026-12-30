@@ -157,6 +157,9 @@ the alignment of that one), and the order of the offsets says which cells cannot
         said = on(said) ? said : new();
         long n = C.Count;
         if (n == 0) return [];
+        // states at cell i grow with the number of (i, j) pairs: narrow the beam on large frames so the
+        // partition stays bounded (frames of up to 40 cells keep the original width unchanged)
+        keep = min(keep, max(4, 1000000 / max(1, n * n)));
         Lst<(double, Lst<(long, long, long, long, long)>)> @out = [];
         foreach (bool dense in new[] { false, true }) {
             // next cell -> (cost, last (size, count, at), sum, objects, end, escaped)
