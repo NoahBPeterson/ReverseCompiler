@@ -161,7 +161,8 @@ public sealed class OptWhy {
         if (!ON || r.ok != true || r.G is null || r.rows <= 0 || r.rows >= (1 << 20)) return o;
         try {
             var seen = new HashSet<string>();
-            foreach (var p in ask(t, flags, va, size, r, budget > 0 ? budget : BUDGET).Take(8))
+            // only clear gains: a one-row wobble costs more in search diversity than it gives
+            foreach (var p in ask(t, flags, va, size, r, budget > 0 ? budget : BUDGET).Where(p => p.rows <= r.rows - 2).Take(2))
                 if (seen.Add(p.text)) o.Add(("optwhy " + p.name, p.text));
         } catch (Exception) { return []; }
         return o;
