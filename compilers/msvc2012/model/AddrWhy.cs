@@ -388,9 +388,11 @@ public sealed class AddrWhy {
         details = [];
 
         // 1. Snapshot clean pre-FrontHalf Mem and run baseline to bytes with exact offset -> Tu map
+        long budgetDeadline = Environment.TickCount64 + Math.Max(500, (long)(budgetSec * 1000.0));
         var preSnap = snapshot(m);
         var sw = Stopwatch.StartNew();
         var bm = cloneFrom(preSnap);
+        bm.deadlineTicks = budgetDeadline;
         List<int>? baseBytes;
         Dictionary<int, Tu> offToTu;
         ulong baseOptHash;
@@ -408,6 +410,7 @@ public sealed class AddrWhy {
             return;
         }
         baselineMs = sw.ElapsedMilliseconds;
+        bm.deadlineTicks = 0;
         warmProcessPages(preSnap, bm);
         if (baseBytes is null || baseBytes.Count == 0) {
             error = "baseline: empty bytes";
@@ -493,14 +496,17 @@ public sealed class AddrWhy {
         }
 
         // 4. Replay each candidate through the proven forward model
+        long perReplayCapMs = Math.Max(1500, Math.Min(4000, Math.Max(baselineMs * 6, (long)(budgetSec * 400.0))));
         var seen = new HashSet<string>();
         foreach (var cand in cands) {
-            if (totalSw.Elapsed.TotalSeconds > budgetSec) break;
+            long remMs = budgetDeadline - Environment.TickCount64;
+            if (remMs <= 50 || totalSw.Elapsed.TotalSeconds > budgetSec) break;
             if (!seen.Add(cand.name)) continue;
             optReplayed++;
             sw.Restart();
             List<int>? candBytes = null;
             var cm = cloneFrom(preSnap);
+            cm.deadlineTicks = Environment.TickCount64 + Math.Min(remMs, perReplayCapMs);
             try {
                 cand.apply(cm);
                 if (!fromOptimizer) FrontHalf.run(cm);
@@ -515,7 +521,7 @@ public sealed class AddrWhy {
                 Between.run(cm);
                 ToBytes.from(cm, 0);
                 candBytes = EncodeFunction.bytes(cm);
-            } catch (Exception e) when (e is NotImplementedException or InvalidOperationException or MemoryError or ArgumentException or KeyNotFoundException or NullReferenceException or IndexOutOfRangeException) {
+            } catch (Exception e) when (e is NotImplementedException or InvalidOperationException or MemoryError or ArgumentException or KeyNotFoundException or NullReferenceException or IndexOutOfRangeException or TimeoutException) {
                 failed++;
                 if (error == "") error = $"{cand.name}: {e.GetType().Name}: {e.Message}";
                 continue;

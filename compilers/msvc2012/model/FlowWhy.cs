@@ -345,9 +345,11 @@ public sealed class FlowWhy {
         details = [];
 
         // 1. Snapshot clean pre-FrontHalf Mem and run baseline to bytes with exact offset -> Tu map
+        long budgetDeadline = Environment.TickCount64 + Math.Max(500, (long)(budgetSec * 1000.0));
         var preSnap = snapshot(m);
         var sw = Stopwatch.StartNew();
         var bm = cloneFrom(preSnap);
+        bm.deadlineTicks = budgetDeadline;
         List<int>? baseBytes;
         Dictionary<int, Tu> offToTu;
         ulong baseOptHash;
@@ -365,6 +367,7 @@ public sealed class FlowWhy {
             return;
         }
         baselineMs = sw.ElapsedMilliseconds;
+        bm.deadlineTicks = 0;
         warmProcessPages(preSnap, bm);
         if (baseBytes is null || baseBytes.Count == 0) {
             error = "baseline: empty bytes";
@@ -459,14 +462,17 @@ public sealed class FlowWhy {
         }
 
         // 4. Replay each candidate through the proven forward model
+        long perReplayCapMs = Math.Max(1500, Math.Min(4000, Math.Max(baselineMs * 6, (long)(budgetSec * 400.0))));
         var seen = new HashSet<string>();
         foreach (var cand in cands) {
-            if (totalSw.Elapsed.TotalSeconds > budgetSec) break;
+            long remMs = budgetDeadline - Environment.TickCount64;
+            if (remMs <= 50 || totalSw.Elapsed.TotalSeconds > budgetSec) break;
             if (!seen.Add(cand.name)) continue;
             optReplayed++;
             sw.Restart();
             List<int>? candBytes = null;
             var cm = cloneFrom(preSnap);
+            cm.deadlineTicks = Environment.TickCount64 + Math.Min(remMs, perReplayCapMs);
             try {
                 cand.apply(cm);
                 if (!fromOptimizer) FrontHalf.run(cm);
@@ -481,8 +487,10 @@ public sealed class FlowWhy {
                 Between.run(cm);
                 ToBytes.from(cm, 0);
                 candBytes = EncodeFunction.bytes(cm);
-            } catch (Exception e) when (e is NotImplementedException or InvalidOperationException or MemoryError or ArgumentException or KeyNotFoundException or NullReferenceException or IndexOutOfRangeException) {
+            } catch (Exception e) when (e is NotImplementedException or InvalidOperationException or MemoryError or ArgumentException or KeyNotFoundException or NullReferenceException or IndexOutOfRangeException or TimeoutException) {
                 failed++;
+                if (Environment.GetEnvironmentVariable("FW_DBG") == "1")
+                    Console.Error.WriteLine($"  FAIL {cand.name}: {e.GetType().Name}: {e.Message}\n{e.StackTrace}");
                 if (error == "") error = $"{cand.name}: {e.GetType().Name}: {e.Message}";
                 continue;
             }
@@ -694,7 +702,9 @@ public sealed class FlowWhy {
 
     static void remapOperand(Mem cm, Tu o, Dictionary<long, Sy> symMap) {
         if (o.kind is 1 or 2 && !o.sym.no && symMap.TryGetValue(o.sym.@base.p, out var ns)) {
-            var ps = cm.part(ns, o.sym.off - o.sym.@base.off, o.type, o.size);
+            var ps = (o.sym == o.sym.@base && o.type == ns.type && o.size == ns.size)
+                ? ns
+                : cm.part(ns, o.sym.off - o.sym.@base.off, o.type, o.size);
             o.sym = ps;
             if (o.kind == 1) cm.w32(o.p + 0x28, ps.p);
         } else if (o.kind is 5 or 6) {
@@ -740,10 +750,12 @@ public sealed class FlowWhy {
                             nt.size = oldBase.size;
                             symMap[oldBase.p] = nt;
                         }
-                        var ps = cm.part(nt, d.sym.off - oldBase.off, d.type, d.size);
+                        var ps = (d.sym == oldBase && d.type == nt.type && d.size == nt.size)
+                            ? nt
+                            : cm.part(nt, d.sym.off - oldBase.off, d.type, d.size);
                         d.sym = ps;
                         if (d.kind == 1) cm.w32(d.p + 0x28, ps.p);
-                        if (oldBase.def == x) nt.def = c;
+                        if (oldBase.def == x || d.sym.def == x) cm.defines(ps, c);
                     } else {
                         remapOperand(cm, d, symMap);
                     }

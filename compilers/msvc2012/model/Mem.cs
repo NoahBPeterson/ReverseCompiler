@@ -15,7 +15,12 @@ public sealed class Mem {
     public IEnumerable<long> funclets() { if (func == 0) yield break; for (long c = u32(func + 0x30); c != 0; c = u32(c + 4)) if (u32(c) is var r && r != 0 && u32(r + 0x48) is var f && f != 0) yield return f; }
     /// <summary>a step on another function than the current one</summary>
     public void on(long f, System.Action step) { long old = func; func = f; try { step(); } finally { func = old; } }
+    /// <summary>optional wall-clock deadline (Environment.TickCount64) to abort runaway replays cleanly; 0 = unlimited</summary>
+    public long deadlineTicks;
+    int ops;
     byte[] pg(long a) {
+        if (deadlineTicks != 0 && (++ops & 0x3fff) == 0 && Environment.TickCount64 > deadlineTicks)
+            throw new TimeoutException("Mem replay deadline exceeded");
         long k = a >> 12;
         if (page.TryGetValue(k, out var b)) return b;
         if (k << 12 >= 0xE0000000) b = new byte[4096];
