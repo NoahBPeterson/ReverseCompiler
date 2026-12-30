@@ -1,30 +1,36 @@
-/// <summary>rcalt.forms: general C++ forms missing in the reader, each grounded in a c2.dll routine and
-/// matching its target statements by content (never by line number) so steps compose cleanly in sweep.
+/// <summary>rcalt.forms: general C++ forms missing in the reader, each grounded in verified c2.dll routines
+/// (see compilers/msvc2012/docs/rc_passes.md section 86) and matching target statements by content (never by
+/// line number) so steps compose cleanly in sweep. Switch off with `RC_forms=0`.
 ///
 /// Forms included:
-///   1. frame_tail / unbuild  [StackPack::colorElemental 10052ec0 / MdmFrameAlloc 1008f910 / LoMBAssign 10045f80]
-///        (a) Split a monolithic frame struct `struct { ... char xK[N]; tail... } vF;` at a padding gap (N >= 16),
-///            dropping the gap and emitting tail fields as loose locals (restoring home-area slots).
+///   1. frame_tail / unbuild  [mid-search; StackPack::colorElemental 10052ec0, StackPack::StkAllocateAutomatic 1005f9d0,
+///                             MdmInitParamShadowUsage 1008f910, LoMBAssign 10045f80]
+///        (a) Split a monolithic frame struct `struct { ... char xK[N]; tail... } vF;` (created mid-search by
+///            `rcread.joined`) at a padding gap (N >= 16), dropping the gap and emitting tail fields as loose
+///            locals so MdmInitParamShadowUsage places them in home-area shadow slots.
 ///        (b) Inverse of `rcagg.built`: flatten single-copy local `U_v*` structs (`v.oK = rhs; *(U_v*)dst = v;`)
-///            into direct member stores (individually and all-at-once), plus combined with `frame_tail` when both
-///            appear together so the frame hits exact size in one step.
-///   2. shrink_agg            [MdmFrameAlloc 1008f910 / StackPack::colorElemental 10052ec0]
+///            into direct member stores (individually, all-at-once, and jointly with `frame_tail`).
+///   2. shrink_agg            [StackPack::StkAllocateAutomatic 1005f9d0, StackPack::colorElemental 10052ec0,
+///                             MdmCalculateFrameInfo 1006c4c0]
 ///        (a) Shrink oversized `union U_v* { ... char all[N]; }` down to ceil8(maxFieldEnd) when `all[N]` exceeds
 ///            all accessed members.
 ///        (b) Drop trailing padding `char pK[M];` on `struct U_v*`, and unwrap single-field padded
 ///            `struct U_v* { T o0; char pK[M]; }` back to a plain scalar `T v;`.
-///   3. unreduce_loop         [LoptIvStrengthReduce 100e1bc0 / LoptUnrollLoop 100e26f0]
-///        Undo strength reduction in a counted `while (i < n)` pointer-delta loop (`p = base; i = 0; while (i < n)
-///        { d = other - base; ... *(T*)(p_or_inner + d + k); ... p += S; i++; }`) back into an indexed `for` loop
-///        using `base + (s8)i * S` and `other + (s8)i * S`, allowing LoptUnrollLoop to unroll and LoptIvStrengthReduce
-///        to re-derive exact induction variables.
-///   4. volatile_mask64       [LoLowerTuple 100450e0 / CmdIdentifyImmedCandidates 10067bc0 / GrgRewriteImmedAsReg 10188c00]
-///        Rewrite `*(s8*)p = *(s8*)p & 4294967295i64;` to `*(volatile u8*)p &= 4294967295ui64;` (or combine with an
-///        adjacent `| X`) so LoLowerTuple keeps `mov reg, 0xffffffff; and qword [p], reg` instead of narrowing to a
-///        32-bit zero store to `[p+4]`.
-///   5. global_base           [AddrModes 10062620 / GoptCse 1005a810]
+///   3. unreduce_loop         [LoptStrengthReduce 1015e900, LurUnroll 100866b0, LurUnrollLoop 1015b780,
+///                             LurDetermineDoUnrollAmount 10086ac0]
+///        Undo strength reduction in counted `while (i < n)` and `do { ... } while` pointer-delta loops
+///        (`d = other - (s8)base` or `d = (P)(other - (s8)p); ... *(T*)(p + d + k); ... p += S;`) back into an
+///        indexed `for` loop (`base + (s8)i * S`, `other + (s8)i * S`), allowing LurUnrollLoop to unroll and
+///        LoptStrengthReduce to re-derive exact induction variables.
+///   4. volatile_mask64       [rare; LoLowerTuple 10146070 case 0x531, CmdIdentifyImmedCandidates 10067bc0,
+///                             GrgRewriteImmedAsReg 10188c00]
+///        Rewrite `*(s8*)p = *(s8*)p & MASK;` (MASK in {255, 65535, 4294967295}) to `*(volatile u8*)p &= MASK;`
+///        (or combine with an adjacent `| X`) so LoLowerTuple case 0x531 keeps `AND` instead of narrowing to
+///        MOVZX / a 32-bit zero store to `[p+4]`, letting CmdIdentifyImmedCandidates hoist the mask register.
+///   5. global_base           [AddrModes 10062620, BuildAddr 10062950, GoptOptimizeInstr 1005a7a0,
+///                             GoptCommonSubExpression 101565b0]
 ///        Express nearby `extern "C" char DAT_HEX[];` globals (within 0x1000 B) as offsets from the lowest cluster
-///        global so AddrModes shares a single RIP-relative base register.
+///        global so GoptCommonSubExpression + AddrModes share a single RIP-relative base register.
 /// </summary>
 public static partial class rcalt {
     static readonly Rx MONO_FRAME = re.compile(@"^struct \{ (.+) \} (v\d+);$");
@@ -36,17 +42,20 @@ public static partial class rcalt {
     static readonly Rx UNION_MEM = re.compile(@"\bm(\d+)_(\d+)_(\d+)\b");
     static readonly Rx STRUCT_TAIL_PAD = re.compile(@"^struct (?:__declspec\(align\(\d+\)\) )?(U_v\d+) \{ (.+?); char p(\d+)\[(\d+)\]; \};$");
     static readonly Rx STRUCT_SINGLE_PAD = re.compile(@"^struct (?:__declspec\(align\(\d+\)\) )?(U_v\d+) \{ (s1|u1|s2|u2|s4|u4|s8|u8|f4|f8|P) o0; char p(\d+)\[(\d+)\]; \};$");
-    static readonly Rx MASK_LO32 = re.compile(@"^\*\((s8|u8)\*\)(.+?) = \*\(\1\*\)\2 & 4294967295u?i64;$");
+    static readonly Rx MASK_LO = re.compile(@"^\*\((s8|u8)\*\)(.+?) = \*\(\1\*\)\2 & (255|65535|4294967295)u?i64;$");
     static readonly Rx GLOB_ARR_DECL = re.compile(@"^extern ""C"" char (DAT_([0-9a-f]+))\[\];$");
     static readonly Rx WHILE_LT = re.compile(@"^while \((v\d+) < (a\d+|v\d+)\) \{$");
+    static readonly Rx DO_WHILE_END = re.compile(@"^\} while \((?:(v\d+) != 0u?i64|(v\d+) != 0|(v\d+) < (a\d+|v\d+))\);$");
     static readonly Rx PTR_INIT = re.compile(@"^(v\d+) = \(P\)\(\(s8\)(a\d+|v\d+)\);$|^(v\d+) = (a\d+|v\d+);$");
-    static readonly Rx DELTA_DEF = re.compile(@"^(v\d+) = (a\d+|v\d+) - \(s8\)(a\d+|v\d+);$");
+    static readonly Rx DELTA_DEF = re.compile(@"^(v\d+) = (?:\(P\)\()?(?:\(s8\))?(a\d+|v\d+) - (?:\(s8\))?(a\d+|v\d+)\)?;");
     static readonly Rx PTR_STEP = re.compile(@"^(v\d+) = \(P\)\(\(s8\)\1 \+ (\d+)i64\);$");
     static readonly Rx IDX_STEP = re.compile(@"^(v\d+) = \1 \+ 1;$");
+    static readonly Rx CNT_DEC = re.compile(@"^(v\d+) = \1 - 1u?i64;$|^(v\d+) = \1 - 1;$");
     static readonly Rx INNER_OFF = re.compile(@"^(v\d+) = \(P\)\(\(s8\)(v\d+) \+ (-?\d+)i64\);$");
     static readonly Rx SAME_PTR = re.compile(@"^(v\d+) = \(P\)\(\(\(s8\)(v\d+) \+ 0i64\)\);$");
 
     public static Lst<(string, string, Alt)> forms(Src s) {
+        if (env("RC_forms") == "0") return [];
         var M = new Lst<(string, string, Alt)>();
         addFrameTailAndUnbuild(s, M);
         addShrinkAgg(s, M);
@@ -57,10 +66,11 @@ public static partial class rcalt {
     }
 
     // =========================================================================
-    // 1. frame_tail & unbuild [StackPack::colorElemental 10052ec0 / MdmFrameAlloc 1008f910 / LoMBAssign 10045f80]
+    // 1. frame_tail & unbuild (mid-search)
+    //    [StackPack::colorElemental 10052ec0, StackPack::StkAllocateAutomatic 1005f9d0,
+    //     MdmInitParamShadowUsage 1008f910, LoMBAssign 10045f80]
     // =========================================================================
     static void addFrameTailAndUnbuild(Src s, Lst<(string, string, Alt)> M) {
-        // Collect single-copy built U_v* structs eligible for unbuilding
         var builtTargets = new List<(string copyLn, string uType, string dst, string v, string sdef)>();
         var seenBuilt = new HashSet<string>();
         foreach (string ln in s.body) {
@@ -75,7 +85,6 @@ public static partial class rcalt {
         if (builtTargets.Count >= 2)
             M.Add(("whole", $"unbuild all {builtTargets.Count} structs", unbuildMany(builtTargets)));
 
-        // Collect monolithic frame structs with padding gap `char xK[N];` (N >= 16) followed by tail fields
         foreach (string dl in s.decl) {
             var fm = MONO_FRAME.match(dl.Strip());
             if (fm is null) continue;
@@ -132,7 +141,7 @@ public static partial class rcalt {
             if (q is null) return null;
             string nv = o.@new();
             string declLine = $"{q.g(1)} {nv}{q.g(3)};";
-            o.decl.Add(declLine); // reserve unique name for subsequent o.@new()
+            o.decl.Add(declLine);
             looseDecls.Add(declLine);
             renames[q.g(2)] = nv;
         }
@@ -183,7 +192,9 @@ public static partial class rcalt {
     };
 
     // =========================================================================
-    // 2. shrink_agg [MdmFrameAlloc 1008f910 / StackPack::colorElemental 10052ec0]
+    // 2. shrink_agg
+    //    [StackPack::StkAllocateAutomatic 1005f9d0, StackPack::colorElemental 10052ec0,
+    //     MdmCalculateFrameInfo 1006c4c0]
     // =========================================================================
     static void addShrinkAgg(Src s, Lst<(string, string, Alt)> M) {
         foreach (string h in s.head) {
@@ -191,10 +202,8 @@ public static partial class rcalt {
 
             // (2a) Oversized `union U_v* { ... char all[N]; };` -> shrink `all[N]` to ceil8(maxFieldEnd)
             if (UNION_HEAD.match(hs) is { } um) {
-                string uName = um.g(1);
-                string mems = um.g(2);
-                long curSz = int64(um.g(3));
-                long maxEnd = 0;
+                string uName = um.g(1), mems = um.g(2);
+                long curSz = int64(um.g(3)), maxEnd = 0;
                 foreach (var fm in UNION_MEM.finditer(mems)) {
                     long off = int64(fm.g(1)), sz = int64(fm.g(3));
                     long end = off + Math.Max(sz, 1);
@@ -248,183 +257,235 @@ public static partial class rcalt {
     };
 
     // =========================================================================
-    // 3. unreduce_loop [LoptIvStrengthReduce 100e1bc0 / LoptUnrollLoop 100e26f0]
+    // 3. unreduce_loop
+    //    [LoptStrengthReduce 1015e900, LurUnroll 100866b0, LurUnrollLoop 1015b780,
+    //     LurDetermineDoUnrollAmount 10086ac0]
     // =========================================================================
-    static void addUnreduceLoop(Src s, Lst<(string, string, Alt)> M) {
-        for (int i = 0; i < s.body.Count; i++) {
-            var wm = WHILE_LT.match(s.body[i]);
-            if (wm is null) continue;
-            string idxVar = wm.g(1), limVar = wm.g(2);
-            // Find matching closing brace of this while loop
-            int depth = 1, end = i + 1;
-            while (end < s.body.Count && depth > 0) {
-                string ln = s.body[end];
-                if (ln.StartsWith('}') && ln.EndsWith('{')) { }
-                else if (ln.StartsWith('{') || rcread.opens(ln)) depth++;
-                else if (ln.StartsWith('}')) depth--;
-                if (depth > 0) end++;
-            }
-            if (depth != 0 || end <= i + 3) continue;
-
-            // Check for `idxVar = 0;` and `ptrVar = base;` just before `while`
-            string? ptrVar = null, baseVar = null, ptrInitLn = null, idxInitLn = null;
-            for (int k = Math.Max(0, i - 4); k < i; k++) {
-                if (s.body[k] == $"{idxVar} = 0;") idxInitLn = s.body[k];
-                if (PTR_INIT.match(s.body[k]) is { } pm) {
-                    string pv = on(pm[1]) ? pm.g(1) : pm.g(3);
-                    string bv = on(pm[1]) ? pm.g(2) : pm.g(4);
-                    if (pv != idxVar) { ptrVar = pv; baseVar = bv; ptrInitLn = s.body[k]; }
-                }
-            }
-            if (ptrVar is null || baseVar is null || ptrInitLn is null || idxInitLn is null) continue;
-
-            // Check loop tail has `ptrVar = (P)((s8)ptrVar + STRIDE i64);` and `idxVar = idxVar + 1;`
-            long stride = 0;
-            string? ptrStepLn = null, idxStepLn = null;
-            for (int k = Math.Max(i + 1, end - 3); k < end; k++) {
-                if (PTR_STEP.match(s.body[k]) is { } sm && sm.g(1) == ptrVar) { stride = int64(sm.g(2)); ptrStepLn = s.body[k]; }
-                if (IDX_STEP.match(s.body[k]) is { } im && im.g(1) == idxVar) idxStepLn = s.body[k];
-            }
-            if (stride <= 0 || ptrStepLn is null || idxStepLn is null) continue;
-
-            // Check loop body has `deltaVar = otherVar - (s8)baseVar;`
-            string? deltaVar = null, otherVar = null, deltaLn = null;
-            for (int k = i + 1; k < end; k++) {
-                if (DELTA_DEF.match(s.body[k]) is { } dm && dm.g(3) == baseVar) {
-                    deltaVar = dm.g(1); otherVar = dm.g(2); deltaLn = s.body[k];
-                    break;
-                }
-            }
-            if (deltaVar is null || otherVar is null || deltaLn is null) continue;
-
-            M.Add(("loop", $"unreduce delta loop {idxVar} stride {stride}", unreduceDeltaLoop(
-                s.body[i], ptrInitLn, idxInitLn, ptrStepLn, idxStepLn, deltaLn, idxVar, limVar, ptrVar, baseVar, deltaVar, otherVar, stride)));
-        }
-    }
-
-    static Alt unreduceDeltaLoop(string whileLn, string ptrInitLn, string idxInitLn, string ptrStepLn, string idxStepLn,
-        string deltaLn, string idxVar, string limVar, string ptrVar, string baseVar, string deltaVar, string otherVar, long stride) => s => {
-        int wi = (int)s.body.IndexOf(whileLn);
-        if (wi < 0) return null;
-        int depth = 1, end = wi + 1;
-        while (end < s.body.Count && depth > 0) {
-            string ln = s.body[end];
+    static int findBlockEnd(Lst<string> body, int startOpen) {
+        int depth = 1, end = startOpen + 1;
+        while (end < body.Count && depth > 0) {
+            string ln = body[end];
             if (ln.StartsWith('}') && ln.EndsWith('{')) { }
             else if (ln.StartsWith('{') || rcread.opens(ln)) depth++;
             else if (ln.StartsWith('}')) depth--;
             if (depth > 0) end++;
         }
-        if (depth != 0) return null;
+        return depth == 0 ? end : -1;
+    }
 
-        int pi = -1, ii = -1;
+    static void addUnreduceLoop(Src s, Lst<(string, string, Alt)> M) {
+        var seen = new HashSet<string>();
+        for (int i = 0; i < s.body.Count; i++) {
+            // (3a) Counted `while (i < lim) { ... delta = other - (s8)base; ... p += S; i++; }`
+            if (WHILE_LT.match(s.body[i]) is { } wm) {
+                string idxVar = wm.g(1), limVar = wm.g(2);
+                int end = findBlockEnd(s.body, i);
+                if (end <= i + 3) continue;
+
+                string? ptrVar = null, baseVar = null, ptrInitLn = null, idxInitLn = null;
+                for (int k = Math.Max(0, i - 4); k < i; k++) {
+                    if (s.body[k] == $"{idxVar} = 0;") idxInitLn = s.body[k];
+                    if (PTR_INIT.match(s.body[k]) is { } pm) {
+                        string pv = on(pm[1]) ? pm.g(1) : pm.g(3);
+                        string bv = on(pm[1]) ? pm.g(2) : pm.g(4);
+                        if (pv != idxVar) { ptrVar = pv; baseVar = bv; ptrInitLn = s.body[k]; }
+                    }
+                }
+                if (ptrVar is null || baseVar is null || ptrInitLn is null || idxInitLn is null) continue;
+
+                long stride = 0;
+                string? ptrStepLn = null, idxStepLn = null;
+                for (int k = Math.Max(i + 1, end - 3); k < end; k++) {
+                    if (PTR_STEP.match(s.body[k]) is { } sm && sm.g(1) == ptrVar) { stride = int64(sm.g(2)); ptrStepLn = s.body[k]; }
+                    if (IDX_STEP.match(s.body[k]) is { } im && im.g(1) == idxVar) idxStepLn = s.body[k];
+                }
+                if (stride <= 0 || ptrStepLn is null || idxStepLn is null) continue;
+
+                string? deltaVar = null, otherVar = null, deltaLn = null;
+                for (int k = Math.Max(0, i - 2); k < end; k++) {
+                    if (DELTA_DEF.match(s.body[k]) is { } dm && (dm.g(3) == baseVar || dm.g(3) == ptrVar)) {
+                        deltaVar = dm.g(1); otherVar = dm.g(2); deltaLn = s.body[k];
+                        break;
+                    }
+                }
+                if (deltaVar is null || otherVar is null || deltaLn is null || !seen.Add("w|" + s.body[i] + "|" + deltaLn)) continue;
+
+                M.Add(("loop", $"unreduce delta loop {idxVar} stride {stride}", unreduceWhileDelta(
+                    s.body[i], ptrInitLn, idxInitLn, ptrStepLn, idxStepLn, deltaLn, idxVar, limVar, ptrVar, baseVar, deltaVar, otherVar, stride)));
+            }
+
+            // (3b) Pre-hoisted `delta = (P)(other - (s8)ptr); do { ... *((s8)delta + (s8)ptr [+ k]) ... ptr += S; cnt -= 1 / += 1; } while (...);`
+            if (s.body[i] == "do {" && i > 0) {
+                int end = findBlockEnd(s.body, i);
+                if (end <= i + 3 || DO_WHILE_END.match(s.body[end]) is not { } dw) continue;
+                string cntVar = on(dw[1]) ? dw.g(1) : on(dw[2]) ? dw.g(2) : dw.g(3);
+                string? limVar = on(dw[4]) ? dw.g(4) : null;
+
+                // Look for delta = (P)(other - (s8)ptr) in the 2 lines before `do {`
+                string? deltaVar = null, otherVar = null, ptrVar = null, deltaLn = null;
+                for (int k = Math.Max(0, i - 2); k < i; k++) {
+                    if (DELTA_DEF.match(s.body[k]) is { } dm) {
+                        deltaVar = dm.g(1); otherVar = dm.g(2); ptrVar = dm.g(3); deltaLn = s.body[k];
+                    }
+                }
+                if (deltaVar is null || otherVar is null || ptrVar is null || deltaLn is null) continue;
+
+                long stride = 0;
+                string? ptrStepLn = null, cntStepLn = null;
+                for (int k = Math.Max(i + 1, end - 3); k < end; k++) {
+                    if (PTR_STEP.match(s.body[k]) is { } sm && sm.g(1) == ptrVar) { stride = int64(sm.g(2)); ptrStepLn = s.body[k]; }
+                    if (limVar is null && CNT_DEC.match(s.body[k]) is { } cm && (on(cm[1]) ? cm.g(1) : cm.g(2)) == cntVar) cntStepLn = s.body[k];
+                    if (limVar is not null && IDX_STEP.match(s.body[k]) is { } im && im.g(1) == cntVar) cntStepLn = s.body[k];
+                }
+                if (stride <= 0 || ptrStepLn is null || cntStepLn is null) continue;
+                if (!seen.Add("d|" + deltaLn + "|" + s.body[end])) continue;
+
+                M.Add(("loop", $"unreduce do-delta loop {ptrVar} stride {stride}", unreduceDoDelta(
+                    deltaLn, s.body[end], ptrStepLn, cntStepLn, cntVar, limVar, ptrVar, deltaVar, otherVar, stride)));
+            }
+        }
+    }
+
+    static Alt unreduceWhileDelta(string whileLn, string ptrInitLn, string idxInitLn, string ptrStepLn, string idxStepLn,
+        string deltaLn, string idxVar, string limVar, string ptrVar, string baseVar, string deltaVar, string otherVar, long stride) => s => {
+        int wi = (int)s.body.IndexOf(whileLn);
+        if (wi < 0) return null;
+        int end = findBlockEnd(s.body, wi);
+        if (end < 0) return null;
+
+        int pi = -1, ii = -1, preDelta = -1;
         for (int k = Math.Max(0, wi - 4); k < wi; k++) {
             if (s.body[k] == ptrInitLn) pi = k;
             if (s.body[k] == idxInitLn) ii = k;
+            if (s.body[k] == deltaLn) preDelta = k;
         }
         if (pi < 0 || ii < 0) return null;
 
-        // Collect inner offset aliases: `inner = (P)((s8)ptrVar + C i64);` and `alias = (P)(((s8)ptrVar + 0i64));`
         var aliases = new Dictionary<string, long> { [ptrVar] = 0 };
         var dropLines = new HashSet<int>();
         for (int k = wi + 1; k < end; k++) {
             string ln = s.body[k];
             if (ln == deltaLn || ln == ptrStepLn || ln == idxStepLn || ln == "__assume(1);") { dropLines.Add(k); continue; }
-            if (INNER_OFF.match(ln) is { } om && om.g(2) == ptrVar) {
-                aliases[om.g(1)] = int64(om.g(3));
-                dropLines.Add(k);
-            } else if (SAME_PTR.match(ln) is { } am && am.g(2) == ptrVar) {
-                aliases[am.g(1)] = 0;
-                dropLines.Add(k);
-            }
+            if (INNER_OFF.match(ln) is { } om && om.g(2) == ptrVar) { aliases[om.g(1)] = int64(om.g(3)); dropLines.Add(k); }
+            else if (SAME_PTR.match(ln) is { } am && am.g(2) == ptrVar) { aliases[am.g(1)] = 0; dropLines.Add(k); }
         }
 
         var o = s.copy();
-        string dstV = o.@new();
-        o.decl.Add($"char* {dstV};");
-        string srcV = o.@new();
-        o.decl.Add($"char* {srcV};");
+        string dstV = o.@new(); o.decl.Add($"char* {dstV};");
+        string srcV = o.@new(); o.decl.Add($"char* {srcV};");
 
-        // Build rewritten loop body
         var newLoop = new Lst<string> {
-            $"for (s4 {idxVar} = 0; {idxVar} < {limVar}; {idxVar}++) {{",
+            $"for ({idxVar} = 0; {idxVar} < {limVar}; {idxVar}++) {{",
             $"{dstV} = (char*){baseVar} + (s8){idxVar} * {stride}i64;",
             $"{srcV} = (char*){otherVar} + (s8){idxVar} * {stride}i64;"
         };
-
-        string aliasAlt = string.Join("|", aliases.Keys);
-        // Match `(((s8)v8) + v2 + -16i64)` or `(((s8)v8) + v2)` (src deref through delta)
-        var srcOffRx = re.compile($@"\(\(\(s8\)({aliasAlt})\)\s*\+\s*{deltaVar}(?:\s*\+\s*(-?\d+)i64)?\)");
-        var srcOffRx2 = re.compile($@"\(\(s8\)({aliasAlt})\s*\+\s*{deltaVar}(?:\s*\+\s*(-?\d+)i64)?\)");
-        // Match `((s8)v7 + 32i64)` or `((s8)v8)` or `(s8)v5` (dst deref through alias)
-        var dstOffRx = re.compile($@"\(\(s8\)({aliasAlt})\s*\+\s*(-?\d+)i64\)");
-        var dstPlainRx = re.compile($@"\(\(s8\)({aliasAlt})\)|\(s8\)({aliasAlt})\b");
-
-        int rewrote = 0;
-        for (int k = wi + 1; k < end; k++) {
-            if (dropLines.Contains(k)) continue;
-            string ln = s.body[k];
-            string cur = ln;
-            cur = srcOffRx.sub(m => {
-                long off = aliases[m.g(1)] + (on(m[2]) ? int64(m.g(2)) : 0);
-                return $"({srcV} + {off}i64)";
-            }, cur);
-            cur = srcOffRx2.sub(m => {
-                long off = aliases[m.g(1)] + (on(m[2]) ? int64(m.g(2)) : 0);
-                return $"({srcV} + {off}i64)";
-            }, cur);
-            cur = dstOffRx.sub(m => {
-                long off = aliases[m.g(1)] + int64(m.g(2));
-                return $"({dstV} + {off}i64)";
-            }, cur);
-            cur = dstPlainRx.sub(m => {
-                string av = on(m[1]) ? m.g(1) : m.g(2);
-                long off = aliases[av];
-                return off == 0 ? dstV : $"({dstV} + {off}i64)";
-            }, cur);
-            if (cur != ln) rewrote++;
-            newLoop.Add(cur);
-        }
+        if (rewriteDeltaBody(s.body, wi + 1, end, dropLines, aliases, deltaVar, dstV, srcV, newLoop) == 0) return null;
         newLoop.Add("}");
-        if (rewrote == 0) return null;
 
-        // Also drop the outer `s4 idxVar;` declaration only if idxVar is not used outside the loop
-        // (simpler: reuse outer `idxVar` in `for (idxVar = 0; ...)` so we never shadow or break outer uses!)
-        newLoop[0] = $"for ({idxVar} = 0; {idxVar} < {limVar}; {idxVar}++) {{";
-
-        // Remove ptrInitLn and idxInitLn before `wi`, and replace `wi..end` with `newLoop`
         var outBody = new Lst<string>();
-        for (int k = 0; k < wi; k++) if (k != pi && k != ii) outBody.Add(s.body[k]);
+        for (int k = 0; k < wi; k++) if (k != pi && k != ii && k != preDelta) outBody.Add(s.body[k]);
         outBody.Extend(newLoop);
         for (int k = end + 1; k < s.body.Count; k++) outBody.Add(s.body[k]);
         o.body = outBody;
         return o;
     };
 
+    static Alt unreduceDoDelta(string deltaLn, string doEndLn, string ptrStepLn, string cntStepLn,
+        string cntVar, string? limVar, string ptrVar, string deltaVar, string otherVar, long stride) => s => {
+        int di = (int)s.body.IndexOf(deltaLn);
+        if (di < 0) return null;
+        int doIdx = -1;
+        for (int k = di + 1; k <= Math.Min(s.body.Count - 1, di + 2); k++)
+            if (s.body[k] == "do {") { doIdx = k; break; }
+        if (doIdx < 0) return null;
+        int end = findBlockEnd(s.body, doIdx);
+        if (end < 0 || s.body[end] != doEndLn) return null;
+
+        var aliases = new Dictionary<string, long> { [ptrVar] = 0 };
+        var dropLines = new HashSet<int>();
+        for (int k = doIdx + 1; k < end; k++) {
+            string ln = s.body[k];
+            if (ln == ptrStepLn || ln == cntStepLn || ln == "__assume(1);") { dropLines.Add(k); continue; }
+            if (INNER_OFF.match(ln) is { } om && om.g(2) == ptrVar) { aliases[om.g(1)] = int64(om.g(3)); dropLines.Add(k); }
+            else if (SAME_PTR.match(ln) is { } am && am.g(2) == ptrVar) { aliases[am.g(1)] = 0; dropLines.Add(k); }
+        }
+
+        var o = s.copy();
+        string idxV = o.@new(); o.decl.Add($"s8 {idxV};");
+        string dstV = o.@new(); o.decl.Add($"char* {dstV};");
+        string srcV = o.@new(); o.decl.Add($"char* {srcV};");
+
+        string tripExpr = limVar is not null ? $"(s8){limVar}" : $"(s8){cntVar}";
+        var newLoop = new Lst<string> {
+            $"for ({idxV} = 0i64; {idxV} < {tripExpr}; {idxV}++) {{",
+            $"{dstV} = (char*){ptrVar} + {idxV} * {stride}i64;",
+            $"{srcV} = (char*){otherVar} + {idxV} * {stride}i64;"
+        };
+        if (rewriteDeltaBody(s.body, doIdx + 1, end, dropLines, aliases, deltaVar, dstV, srcV, newLoop) == 0) return null;
+        newLoop.Add("}");
+
+        var outBody = new Lst<string>();
+        for (int k = 0; k < doIdx; k++) if (k != di) outBody.Add(s.body[k]);
+        outBody.Extend(newLoop);
+        for (int k = end + 1; k < s.body.Count; k++) outBody.Add(s.body[k]);
+        o.body = outBody;
+        return o;
+    };
+
+    static int rewriteDeltaBody(Lst<string> body, int lo, int hi, HashSet<int> dropLines,
+        Dictionary<string, long> aliases, string deltaVar, string dstV, string srcV, Lst<string> outLoop) {
+        string aliasAlt = string.Join("|", aliases.Keys);
+        // Source forms: `(((s8)v8) + d [+ k])`, `((s8)p + d [+ k])`, `((s8)d + (s8)p [+ k])`
+        var srcRx1 = re.compile($@"\(\(\(s8\)({aliasAlt})\)\s*\+\s*(?:\(s8\))?{deltaVar}(?:\s*\+\s*(-?\d+)i64)?\)");
+        var srcRx2 = re.compile($@"\(\(s8\)({aliasAlt})\s*\+\s*(?:\(s8\))?{deltaVar}(?:\s*\+\s*(-?\d+)i64)?\)");
+        var srcRx3 = re.compile($@"\(\(s8\){deltaVar}\s*\+\s*\(s8\)({aliasAlt})(?:\s*\+\s*(-?\d+)i64)?\)");
+        var dstOffRx = re.compile($@"\(\(s8\)({aliasAlt})\s*\+\s*(-?\d+)i64\)");
+        var dstPlainRx = re.compile($@"\(\(s8\)({aliasAlt})\)|\(s8\)({aliasAlt})\b");
+
+        int rewrote = 0;
+        for (int k = lo; k < hi; k++) {
+            if (dropLines.Contains(k)) continue;
+            string ln = body[k], cur = ln;
+            cur = srcRx1.sub(m => $"({srcV} + {aliases[m.g(1)] + (on(m[2]) ? int64(m.g(2)) : 0)}i64)", cur);
+            cur = srcRx2.sub(m => $"({srcV} + {aliases[m.g(1)] + (on(m[2]) ? int64(m.g(2)) : 0)}i64)", cur);
+            cur = srcRx3.sub(m => $"({srcV} + {aliases[m.g(1)] + (on(m[2]) ? int64(m.g(2)) : 0)}i64)", cur);
+            cur = dstOffRx.sub(m => $"({dstV} + {aliases[m.g(1)] + int64(m.g(2))}i64)", cur);
+            cur = dstPlainRx.sub(m => {
+                long off = aliases[on(m[1]) ? m.g(1) : m.g(2)];
+                return off == 0 ? dstV : $"({dstV} + {off}i64)";
+            }, cur);
+            if (cur != ln) rewrote++;
+            outLoop.Add(cur);
+        }
+        return rewrote;
+    }
+
     // =========================================================================
-    // 4. volatile_mask64 [LoLowerTuple 100450e0 / CmdIdentifyImmedCandidates 10067bc0 / GrgRewriteImmedAsReg 10188c00]
+    // 4. volatile_mask64 (rare)
+    //    [LoLowerTuple 10146070 case 0x531, CmdIdentifyImmedCandidates 10067bc0,
+    //     GrgRewriteImmedAsReg 10188c00]
     // =========================================================================
     static void addVolatileMask64(Src s, Lst<(string, string, Alt)> M) {
         var maskLines = new List<string>();
         var seen = new HashSet<string>();
         for (int i = 0; i < s.body.Count; i++) {
             string ln = s.body[i];
-            if (MASK_LO32.match(ln) is not { } mm || !seen.Add(ln)) continue;
-            string addr = mm.g(2);
+            if (MASK_LO.match(ln) is not { } mm || !seen.Add(ln)) continue;
+            string addr = mm.g(2), mask = mm.g(3);
             maskLines.Add(ln);
-            M.Add(("const", $"volatile mask lo32 at {addr.Cut(0, 24)}", replaceOneLine(ln, $"*(volatile u8*){addr} &= 4294967295ui64;")));
+            M.Add(("const", $"volatile mask {mask} at {addr.Cut(0, 24)}", replaceOneLine(ln, $"*(volatile u8*){addr} &= {mask}ui64;")));
 
-            // Also check for nearby `*(s8*)addr = *(s8*)addr | RHS;` within 4 lines
             string orPrefix = $"*({mm.g(1)}*){addr} = *({mm.g(1)}*){addr} | ";
             for (int j = i + 1; j < Math.Min(s.body.Count, i + 5); j++) {
                 if (s.body[j].StartsWith(orPrefix) && s.body[j].EndsWith(';')) {
                     string rhs = s.body[j].Cut(orPrefix.Length, -1);
-                    M.Add(("const", $"combine mask|or at {addr.Cut(0, 24)}", combineMaskOr(ln, s.body[j], $"*(u8*){addr} = (*(u8*){addr} & 4294967295ui64) | (u8)({rhs});")));
+                    M.Add(("const", $"combine mask|or at {addr.Cut(0, 24)}", combineMaskOr(ln, s.body[j], $"*(u8*){addr} = (*(u8*){addr} & {mask}ui64) | (u8)({rhs});")));
                     break;
                 }
             }
         }
         if (maskLines.Count >= 2)
-            M.Add(("const", $"volatile all {maskLines.Count} mask lo32", volatileAllMasks(maskLines)));
+            M.Add(("const", $"volatile all {maskLines.Count} lo masks", volatileAllMasks(maskLines)));
     }
 
     static Alt replaceOneLine(string targetLn, string repl) => s => {
@@ -439,8 +500,8 @@ public static partial class rcalt {
         var o = s.copy();
         int n = 0;
         for (int i = 0; i < o.body.Count; i++) {
-            if (maskLines.Contains(o.body[i]) && MASK_LO32.match(o.body[i]) is { } mm) {
-                o.body[i] = $"*(volatile u8*){mm.g(2)} &= 4294967295ui64;";
+            if (maskLines.Contains(o.body[i]) && MASK_LO.match(o.body[i]) is { } mm) {
+                o.body[i] = $"*(volatile u8*){mm.g(2)} &= {mm.g(3)}ui64;";
                 n++;
             }
         }
@@ -461,7 +522,9 @@ public static partial class rcalt {
     };
 
     // =========================================================================
-    // 5. global_base [AddrModes 10062620 / GoptCse 1005a810]
+    // 5. global_base
+    //    [AddrModes 10062620, BuildAddr 10062950, GoptOptimizeInstr 1005a7a0,
+    //     GoptCommonSubExpression 101565b0]
     // =========================================================================
     static void addGlobalBase(Src s, Lst<(string, string, Alt)> M) {
         var arrs = new List<(string name, long addr)>();
