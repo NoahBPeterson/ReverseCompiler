@@ -26,6 +26,7 @@ public static partial class rclow {
     public static readonly Dict<long, long> LOG = new() { [1] = 0, [2] = 1, [4] = 2, [8] = 3 };
     /// <summary>classes of the vector types</summary>
     public static readonly Lst<long> VCL = [12, 13, 14];
+    public static readonly Dict<long, string> LOAD = new() { [12] = "_mm_load_ps", [13] = "_mm_load_pd", [14] = "_mm_load_si128" };
     public static readonly Dict<long, string> LOADU = new() { [12] = "_mm_loadu_ps", [13] = "_mm_loadu_pd", [14] = "_mm_loadu_si128" };
     public static readonly Dict<long, string> STOREU = new() { [12] = "_mm_storeu_ps", [13] = "_mm_storeu_pd", [14] = "_mm_storeu_si128" };
     public static readonly Dict<long, string> SSOP = new() { [ADD] = "_mm_add_ss", [SUB] = "_mm_sub_ss", [MUL] = "_mm_mul_ss", [DIV] = "_mm_div_ss" };

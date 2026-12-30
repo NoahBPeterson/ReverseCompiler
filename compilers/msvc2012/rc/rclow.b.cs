@@ -820,7 +820,17 @@ public static partial class rclow {
             long c = x.mn.At(3) == 'd' ? 14 : x.mn.At(-1) == 'd' ? 13 : 12;
             var T = new Ty(c, 16) { any = x.mn.At(3) == 'u' || x.mn.At(-1) == 'u' };
             if (d.k == s.k && s.k == "r") return wr(d.reg, 16, rd(s.reg, 16), k);
-            if (d.k == "r") return wr(d.reg, 16, mem(s, T, k), k);
+            if (d.k == "r") {
+                var m = mem(s, T, k);
+                // An aligned 16-byte constant in read-only data loaded into a register is a vector load
+                // (`XMVECTORF32` / `__xmm@` literal), not a bare __m128 symbol: c2 would fold the symbol
+                // into the memory operand of the next packed operation (`andps xmm, [rip]` instead of
+                // `movaps xmm, [rip]; andps xmm, xmm`), losing the separate load the source had.
+                if (opts.Get("vecload") != "0" && !T.any && m.op == "m" && m.a[0] is null && m.a[1] is null &&
+                    Py.on(m.mem.va) && dec.sem.in_rdata(m.mem.va!.Value) && LOAD.TryGet(T.c, out string? ld))
+                    return wr(d.reg, 16, new N("in", [new N("ga", null, new Ty(T.c, 16) { al = true }, m.mem.va!.Value)], T, ld), k);
+                return wr(d.reg, 16, m, k);
+            }
             put(d, 16, rd(s.reg, 16), k, T);
             return null;
         }

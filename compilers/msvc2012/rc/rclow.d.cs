@@ -1964,6 +1964,10 @@ public static partial class rclow {
             }
             var d = syms[gsym[va]];
             if (d.tsize < T.n) (d.cls, d.tsize, d.size) = (T.c != 0 ? T.c : 1, T.n, T.n);
+            if (T.al) {
+                string h = syms[gsym[va]].hex is { Length: >= 0x62 } y ? y : "00".Times(0x50);
+                syms[gsym[va]] = syms[gsym[va]] with { hex = h.Cut(0, 0x60) + "05" + h.Cut(0x62) };
+            }
             return gsym[va];
         }
 
@@ -2043,7 +2047,7 @@ public static partial class rclow {
             }
             if (op == "c") return [lf(7, T, val: T.c == 2 && T.n != 0 ? (Int)n.x & mask(8 * T.n) : (Int)n.x)];
             if (op == "f") return [lf(8, new(5, n.T.n != 0 ? n.T.n : 4), fbytes: U64(bitsD((double)n.x)).Hex())];
-            if (op == "ga") return [lf(3, (1, 8), sym: glob(n.i))];
+            if (op == "ga") return [lf(3, (1, 8), sym: glob(n.i, n.T))];
             if (op == "fn") return [lf(4, (1, 8), callee: Fmt.F("FUN_%x", n.i))];
             if (op == "sa") return [lf(3, (1, 8), sym: obj(n.i))];
             if (op == "m" && n.T.any) return [oper(new N("in", [rclow.address(new N("ea", n.a, (0, 8), n.x))], n.T, LOADU[n.T.c]), T)!];
