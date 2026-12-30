@@ -862,8 +862,9 @@ public static partial class rclow {
         // rclow.py:4552
         public void settle() {
             _loop = new();
-            // each pass over all statements costs O(size): bound the number of sweeps on large functions
-            long lim = min(2000L, max(100L, 200000L / max(1L, order.Sum(i => B[i].S.Count))));
+            // each pass over all statements costs O(size): bound the number of sweeps on functions of 600 instructions
+            // or more (the limit of rcread.LIFT_SECS); smaller functions keep the 2000 sweeps
+            long lim = ins.Count < 600 ? 2000L : min(2000L, max(100L, 200000L / max(1L, order.Sum(i => B[i].S.Count))));
             for (long _ = 0; _ < lim; _++) {
                 scan();
                 if (dead()) continue;
