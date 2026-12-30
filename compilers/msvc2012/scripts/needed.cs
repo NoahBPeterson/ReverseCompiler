@@ -172,7 +172,7 @@ public static class needed {
                     var U = units(wide); if (U.Count == 0) continue; var r = test(U.Select(u => with([u])).ToList());
                     if (!wide) for (int n = 0; n < U.Count; n++) if (U[n].k.Count == 1) eff[U[n].k[0]] = r[n];
                     var good = U.Where((u, n) => r[n] == 0).ToList();
-                    void all(List<(List<int>, List<string>, bool)> G) { if (G.Count == 0) return; if (test([with(G)])[0] == 0) { take(G); any = true; return; } if (G.Count == 1) return; all(G.GetRange(0, G.Count / 2)); all(G.GetRange(G.Count / 2, G.Count - G.Count / 2)); }
+                    void all(List<(List<int>, List<string>, bool)> G) { if (G.Count == 0) return; if (test(new List<string> { with(G) })[0] == 0) { take(G); any = true; return; } if (G.Count == 1) return; all(G.GetRange(0, G.Count / 2)); all(G.GetRange(G.Count / 2, G.Count - G.Count / 2)); }
                     all(good);
                 }
                 if (!any) break;
