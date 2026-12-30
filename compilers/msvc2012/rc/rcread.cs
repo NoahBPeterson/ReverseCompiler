@@ -1075,6 +1075,7 @@ public static partial class rcread {
                 if (s.type(v) is ({ } T, false) && SCALAR.Contains(T)) M.Add(("keep", "keep " + v, keep(v)));
             }
             if (v.StartsWith('v') && n > 1) M.Add(("inline", "inline same " + v, inlinesame(v)));
+            if (v.StartsWith('v') && n > 1) foreach (var (nam, f) in rcalt.handed(s, v)) M.Add(("own", nam, f));      // the value of an expanded function, copied into v
             if (v.StartsWith('a')) M.Add(("formal", "local for " + v, formal(v)));
             else if (on(narrower(s, v))) M.Add(("width", "narrow " + v, narrow(v)));
         }
@@ -1092,6 +1093,10 @@ public static partial class rcread {
         }
         foreach (string how in new[] { "m", "f" }) M.Add(("order", "arguments of an expanded function, " + (how == "m" ? "members" : "members and objects"), x => rcargs.values(x, how)));
         M.Extend(rcwhole.alternatives(s));
+        M.Extend(rcalt.small(s));
+        M.Extend(rcalt.grouped(s));
+        M.Extend(rcalt.vectors(s));
+        foreach (var (k, n, f) in rcalt.forms(s)) M.Add((k, n, f));      // forms that no step wrote before (rcalt.forms.cs)
         if (CALLS != "0") M.Extend(rccall.alternatives(s));
         M.Extend(rcagg.alternatives(s));
         foreach (string v in defs)
@@ -1407,6 +1412,8 @@ public static partial class rcread {
                     if (r9 is not null && SCHED && !early) X = rcsched.alternatives(st, r9);
                     double q0 = time(); if (r9 is not null && k == 0) foreach (var (nq, tq) in rcbatch.timed("objects", () => rcobjs.texts(stt, flags, r9))) X.Add(("object", "objects " + nq, _ => new Src(tq)));      // the allocator asked backwards
                     if (r9 is not null && k == 0 && !early) foreach (var (nq, tq) in rcbatch.timed("scheduler", () => rcback.steps(stt, flags, va, r9))) X.Add(("order", nq, _ => new Src(tq)));      // the scheduler asked backwards
+                    if (r9 is not null && k == 0 && (rd == 0 || stale > 0)) X.AddRange(rcbatch.timed("inliner", () => rcinl2.steps(stt, flags, r9)));      // the inliner asked backwards
+                    if (r9 is not null && k == 0) X.AddRange(rcbatch.timed("copies", () => rccopy2.steps(stt, flags, r9)));      // copies and repeated expressions asked backwards
                     asked += time() - q0;
                     foreach (var (kind, nam, f) in X + rcbatch.timed("alternatives", () => alternatives(st)) + (rcvars.ON ? rcvars.alternatives(st) : []) + (rcname.STEPS ? rcname.alternatives(st, alternatives(st) + rcvars.alternatives(st)) : []) + (!early && (top.c.rows <= MUT || rcoracle.on) ? rcmut.alternatives(st) : [])) {
                         if (early && kind == "order") continue;
@@ -1736,6 +1743,8 @@ public static partial class rcread {
         if (t.Contains(" = (P)DAT_")) t = selfset(t);
         if ((p.StrOr("args", null) ?? env("RC_ARGS") ?? "0") is var ag && ag != "0" && rcargs.values(new Src(t), ag) is { } sa) t = sa.text();       // the values handed to an expanded function that sets members
         if ((p.StrOr("onev", null) ?? env("RC_ONEV") ?? "0") != "0" && rcalt.once_copied(new Src(t)) is { } oc) t = oc.text();       // a copy whose source ends there
+        if ((p.StrOr("vsrc", "") is { Length: > 0 } vq ? vq : env("RC_VSRC") ?? "0") is var vh && vh != "0" && t.Contains("_mm_")) { var s1 = new Src(t); var s2 = rcalt.asvectors(s1, vh); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // vector code as expanded functions over objects write it
+        if (O.Get("leaf") != "0" && env("RC_LEAF") != "0" && t.Contains("_mm_")) { var s1 = new Src(t); var s2 = rcalt.leaves(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // the order of two operands: a value of its own (OptLeftWeightTree 100abf60)
         return rcname.ON ? rcname.mark(t) : t;
     }
 
@@ -1964,7 +1973,7 @@ public static partial class rcread {
             }
             var past = new HashSet<string>();
             foreach (var (v, s0, lg) in S) {
-                var (b, s, n) = search(s0 ?? new Src(v.t), int64(addr, 16), size, v.f!, log: lg, secs: secs, texts: texts, past: past);
+                var (b, s, n) = size >= BIG && L[0].r > 0 && texts == 0 ? steep(s0 ?? new Src(v.t), int64(addr, 16), size, v.f!, lg, secs, best ?? 1 << 20) : search(s0 ?? new Src(v.t), int64(addr, 16), size, v.f!, log: lg, secs: secs, texts: texts, past: past);
                 tried += n;
                 if (best is null || b < best) {
                     (best, src, log) = (b, s, lg);

@@ -1385,7 +1385,7 @@ public static partial class rclow {
                 // x: the read of the register the result goes to
                 N? x = null, y = null; foreach (int j in new[] { 0, 1 }) { var n = s.e.a[j]; if (n is { op: "r" } && n.x == s.dd.loc && n.d is { Count: > 0 }) (x, y) = (n, s.e.a[1 - j]); if (x is not null) break; }
                 if (x is null || y is null || x.d!.Any(d => ReferenceEquals(d, UND) || d.entry == -1 || d.size != s.dd.size)) continue;
-                // the result is what the function returns, handed over by `mov rax, R`: a value of its own would have been worked out in rax (NColCoalesce, the copy to the return register), so its variable lives longer
+                // the result is what the function returns, handed over by `mov rax, R`: a value of its own would have been worked out in rax (NColCombineLifetimes 101475b0, the copy to the return register), so its variable lives longer
                 if (over.Contains(s.dd.id) && opts.Get("inpl") != "1" && (x.d!.Count > 1 || x.d!.Any(d => d.st is null || uses.Get(d.id, 0) > 1))) { updates++; yield return (s.dd.id, x.d!.First().id); continue; }
                 // a plain variable: read somewhere else too, more than one value, a parameter, or made in another block
                 if (!(x.d!.Count > 1 || x.d!.Any(d => d.st is null || uses.Get(d.id, 0) > 1 || home.TryGetValue(d.id, out long h) && h != i))) continue;

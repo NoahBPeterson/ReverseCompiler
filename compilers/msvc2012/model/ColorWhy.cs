@@ -135,7 +135,7 @@ public sealed class ColorWhy {
             var R = O.Where(n => !S.Contains(n) && !B.Contains(n)).ToList(); foreach (long n in B.OrderByDescending(n => L[rank[n]].prio)) { var o = L[rank[n]]; int i = R.FindIndex(q => L[rank[q]] is var z && whole(z) && (z.cls > o.cls || z.cls == o.cls && z.prio < o.prio)); R.Insert(i < 0 ? R.Count : i, n); }
             return [.. O.Where(S.Contains).OrderBy(n => L[rank[n]].cls).ThenByDescending(n => L[rank[n]].prio), .. R];
         }
-        if (Environment.GetEnvironmentVariable("OBJ_SHOW") == "1") foreach (var o in L.Where(o => o.goal is not ("?" or "many") && o.goal != o.got)) print($"OBJ wrong {o.no} '{o.name}' type {o.type:x} class {o.cls} prio {o.prio} got {o.got} goal {o.goal} tuples {o.first}-{o.last} lines {string.Join(",", o.parts.SelectMany(q => q.at).Select(t => tuple.TryGetValue(t, out var tp) ? m.tu(tp).line : -1).Distinct().Take(8))} why {string.Join(" ", o.why.Select(w => w.register + ":" + w.why))}"); if (Environment.GetEnvironmentVariable("OBJ_SHOW") == "1") foreach (var o in L.Where(o => o.partner != 0)) print($"OBJ partner {o.no} {o.name} with {name(m.sy(o.partner))} at {o.partnerAt} life {o.first}-{o.last} got {o.got}");
+        if (Environment.GetEnvironmentVariable("OBJ_SHOW") == "1") foreach (var o in L.Where(o => o.goal is not ("?" or "many") && o.goal != o.got)) print($"OBJ wrong {o.no} '{o.name}' type {o.type:x} class {o.cls} prio {o.prio} got {o.got} goal {o.goal} tuples {o.first}-{o.last} lines {string.Join(",", o.parts.SelectMany(q => q.at).Select(t => tuple.TryGetValue(t, out var tp) ? m.tu(tp).line : -1).Distinct().Take(8))} why {string.Join(" ", o.why.Select(w => w.register + ":" + w.why))}"); if (Environment.GetEnvironmentVariable("OBJ_SHOW") == "1") foreach (var o in L.Where(o => o.partner != 0)) print($"OBJ partner {o.no} {o.name} with {name(m.sy(o.partner))} at {o.partnerAt} life {o.first}-{o.last} got {o.got} ranges {string.Join(" ", o.life.Select(q => q[0] + "-" + q[1]))}");
         for (int round = 0; round < most; round++) {
             string? pick = null; int top = now; HashSet<long>? with = null, less = null; foreach (var (name, G) in N.OrderBy(q => q.Key[0] == 'a' ? 1 : 0)) {
                 if (name[0] == 'a' && pick is not null) break;          // a parameter only when no local explains anything
@@ -145,12 +145,15 @@ public sealed class ColorWhy {
             if (pick is null) break; chosen.Add((pick, top - now)); now = top; front = with!; back = less!; var P = trial(O => order(O, front, back), false, out _); best = right(P); foreach (var o in P) if (N.Values.SelectMany(g => g).FirstOrDefault(z => z.no == o.no) is { } z) z.got = o.got;
         }
         { var Q = trial(O => order(O, front, back), false, out _); foreach (var o in Q) o.goal = goals.GetValueOrDefault(o.no, "?"); left = reason(Q);
-            foreach (var x in Q.Where(o => o.goal is not ("?" or "many") && o.goal != o.got)) if (robbed(Q, x) is { partner: not 0 } h && h.lines.Count > 1 && !joins.Contains(h.lines)) joins.Add(h.lines); }
+            foreach (var x in Q.Where(o => o.goal is not ("?" or "many") && o.goal != o.got)) if (robbed(Q, x) is { partner: not 0 } h && h.lines.Count > 1 && !joins.Contains(h.lines)) joins.Add(h.lines);
+            foreach (var x in Q.Where(o => o.goal is not ("?" or "many") && o.goal != o.got)) if (Q.FirstOrDefault(o => o != x && o.name.Length > 1 && o.partner != 0 && name(m.sy(o.partner)) == x.goal && o.copies.Any(c => c.at == o.partnerAt && c.from && c.at <= x.last && x.first <= c.at + 15) && o.copies.Any(c => c.from && c.reg == x.goal && c.at > x.last)) is { } h && !parts.Contains(h.name)) parts.Add(h.name); }
         return chosen;
     }
     /// <summary>lines that write one value whose wish is its second copy (NColBuildInfo: the first copy of the list counts; joined values keep the wish of the later variable), while the first one would have kept a register free that is free in the
     /// machine code: one variable of the source instead of several</summary>
     public List<List<long>> joins = [];
+    /// <summary>the opposite: variables set by several calls that keep the register of a result free for the 15 instructions behind the first call, though the machine code uses it there: the settings up to there were another variable (rcalt.handed)</summary>
+    public List<string> parts = [];
     static One? robbed(List<One> L, One x) => L.FirstOrDefault(o => o != x && o.copies.Any(c => c.reg == x.got && (c.from ? c.at <= x.first && x.first <= c.at + 15 : x.last <= c.at && c.at - 15 <= x.last) && o.partnerAt != c.at));
     /// <summary>why the first wrong lifetime is wrong: who should have had the register it took, or what kept its own from it</summary>
     static string reason(List<One> L) {

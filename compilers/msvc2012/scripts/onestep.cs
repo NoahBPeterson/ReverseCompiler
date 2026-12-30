@@ -4,6 +4,8 @@ namespace scripts;
 /// Counted per kind of step: functions that become exact by one step of that kind, and by no other kind.  A ranking of the decisions the first text gets wrong; where a rule comes from is the compiler's code, not this list.
 /// runs/low/OUT.json: [address, size, rows, texts, best, [[kind, name, rows] ..] (exact ones and the best)]</summary>
 public static class onestep {
+    /// <summary>OS_ALL=1: every step that brings the text nearer is noted, not only the best three</summary>
+    static readonly bool ALL = env("OS_ALL") is "1";
     public static object? f(Val H) {
         string a = (string)H[0]!; long size = (long)H[1], va = Convert.ToInt64(a[2..], 16), each = (long)H[2]; var kinds = ((string)H[3]!).Split(',', StringSplitOptions.RemoveEmptyEntries).ToHashSet();
         try {
@@ -16,7 +18,7 @@ public static class onestep {
             // the kinds take turns, so that none is cut off as a whole
             var L = T.GroupBy(x => x.kind).SelectMany(g => g.Select((x, i) => (i, x))).OrderBy(x => x.i).Select(x => x.x).Take((int)each).ToList(); var W = new Lst<Val>(); long best = d;
             var R = rcbatch.run(new(L.Select((x, i) => ((Val)(long)i, x.text, va, size))), fl); var E = L.Select((x, i) => (x.kind, x.nam, rows: rcread.dist(R[(long)i]))).ToList();
-            if (E.Count > 0) { best = Math.Min(d, E.Min(x => x.rows)); foreach (var x in E.Where(x => x.rows < d).OrderBy(x => x.rows).Take(best == 0 ? 40 : 3)) if (best > 0 || x.rows == 0) W.Add(Val.Of(new Lst<Val>([x.kind, x.nam, x.rows]))); }
+            if (E.Count > 0) { best = Math.Min(d, E.Min(x => x.rows)); foreach (var x in E.Where(x => x.rows < d).OrderBy(x => x.rows).Take(ALL ? 400 : best == 0 ? 40 : 3)) if (ALL || best > 0 || x.rows == 0) W.Add(Val.Of(new Lst<Val>([x.kind, x.nam, x.rows]))); }
             return new Lst<Val>([a, size, d, (long)L.Count, best, Val.Of(W), ""]);
         } catch (Exception e) { return new Lst<Val>([a, size, 1 << 20, 0, 1 << 20, Val.Of(new Lst<Val>()), errname(e) + ": " + e.Message.Cut(0, 120)]); }
     }

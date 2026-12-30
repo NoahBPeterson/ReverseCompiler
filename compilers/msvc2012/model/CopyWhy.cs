@@ -17,8 +17,8 @@ namespace model;
 ///
 ///   - copy_direct [GoptCanCopyValue 1010f280]            : vB = vA -> read vA directly on vB's reach
 ///   - expr_inline [GoptCanCopyValue 1010f280 / AddrModes 10062620] : vX = pure_expr -> inline pure tree into reads
-///   - copy_join   [NColCoalesce 10068250]                : vY = E; ..; vX = vY -> vX = E
-///   - copy_one    [NColCoalesce 10068250]                : merge two non-overlapping same-type locals vY -> vX
+///   - copy_join   [NColCombineLifetimes 101475b0]                : vY = E; ..; vX = vY -> vX = E
+///   - copy_one    [NColCombineLifetimes 101475b0]                : merge two non-overlapping same-type locals vY -> vX
 ///   - copy_intro  [GoptCopyPropagation 1005aca0]         : introduce vNew = vX before line L (whole reach or once)
 ///   - copy_split  [GoptSingleUseCopyProp 1010c770]       : vX = E -> vNew = E; vX = vNew (immediate or late)
 ///   - addr_part   [BuildArgMap 100b9e10 / AddrModes 10062620] : materialize vNew = v + C for repeated [v + d]
@@ -685,7 +685,7 @@ public sealed class CopyWhy {
                                 bool diffJoin = readInDiff || diffVars.Contains(vY);
                                 long copyP = defTu.p, dstP = dSym.p, srcP = sSym.p;
                                 int prio = hotJoin ? 11 : diffJoin ? 26 : (acrossCall || liveAcrossCall(sSym.p)) ? 52 : 64;
-                                list.Add(new($"join {vX}={vY}@{tuLn}", "copy_join[NColCoalesce 10068250]", prio, cm => {
+                                list.Add(new($"join {vX}={vY}@{tuLn}", "copy_join[NColCombineLifetimes 101475b0]", prio, cm => {
                                     var cx = cm.tu(copyP);
                                     var dS = cm.sy(dstP);
                                     var sS = cm.sy(srcP);
@@ -847,7 +847,7 @@ public sealed class CopyWhy {
                     if (!diffVars.Contains(l[a]) && !diffVars.Contains(l[b])) continue;
                     if (!onePairs.Add((l[a], l[b]))) continue;
                     long pa = sa.p, pb = sb.p;
-                    list.Add(new($"one {l[a]}={l[b]}", "copy_one[NColCoalesce 10068250]", 25, cm => applyOne(cm, pa, pb)));
+                    list.Add(new($"one {l[a]}={l[b]}", "copy_one[NColCombineLifetimes 101475b0]", 25, cm => applyOne(cm, pa, pb)));
                 }
             }
         }
@@ -869,7 +869,7 @@ public sealed class CopyWhy {
                 if (!onePairs.Add((na, nb))) continue;
                 oneCount++;
                 long pa = vaS.p, pb = vbS.p;
-                list.Add(new($"one {na}={nb}", "copy_one[NColCoalesce 10068250]", 36, cm => applyOne(cm, pa, pb)));
+                list.Add(new($"one {na}={nb}", "copy_one[NColCombineLifetimes 101475b0]", 36, cm => applyOne(cm, pa, pb)));
             }
         }
 

@@ -26,21 +26,24 @@ Single-build verification (`rc prove BytesFromStream ... deep=1`):
 ## The two ways back
 
 - **The reader** (`compilers/msvc2012/rc/`) is the only path from raw bytes to C++ that gives the same bytes. Where a pass can be asked backwards it does that with the forward model on the compiler's own list for its text: the scheduler (`model/ScheduleWhy.cs`, `rc/rcback.cs`), the
-  register allocator (`model/ColorWhy.cs`, `rc/rcobjs.cs`). Next: the inliner (`model/InlineWhy.cs`, being written) and the optimizer (`model/OptWhy.cs`, not begun).
+  register allocator (`model/ColorWhy.cs`, `rc/rcobjs.cs`), the inliner (`model/InlineWhy.cs`, `rc/rcinl2.cs`), copies and repeated expressions (`model/CopyWhy.cs`, `rc/rccopy2.cs`) and structs taken apart (`model/StructWhy.cs`). Block order and `?:` are being written (`model/FlowWhy.cs`).
 - **The pass inverses in memory** (`model/Back*.cs`, table in `docs/BACKWARD.md`) are tests of single passes. They start from a copy of the compiler's memory that still holds the original symbols. From raw bytes they give 0 of 423 functions, from the memory behind the encoder
   6 of 423. The reader does not use them. They are kept as tests and no longer count as progress (agreed on 29 December after an audit).
 
-## Reverse reader (29 December 2026)
+## Reverse reader (30 December 2026)
 
 **Functions above 900 bytes come first.** Random Fallout 4 functions of 900 to 2,000 bytes:
 
 | Sample | Exact on the first text | Exact with the search | Median of differing lines, first text |
 |---|---:|---:|---:|
-| 400 functions nobody looks at (seed 9917, counts only) | 7 (5 with the version before) | 23 of the 360 that are not in the other sample; only the 39 nearest were searched | 126 (152) |
-| 400 functions the gaps are read from (seed 80) | 18 (18) | 41; about 60 were searched | 122 (149) |
+| 400 functions nobody looks at (seed 9917, counts only) | 7 (5 on 28 December) | **34 of 400 (8.5 %)**, every function searched for 60 s; copies of a template once: 32; without the 40 that are also in the other sample: 28 of 360 | 126 (152) |
+| 400 functions the gaps are read from (seed 80) | 18 (18) | 41; about 60 were searched, with the older search | 122 (149) |
 
-The second sample is an easier draw, so only the first one says how well big functions do. What these numbers do not say:
+The second sample is an easier draw, so only the first one says how well big functions do. After the search 105 of the 400 are within 20 differing lines, the median is 55. What these numbers do not say:
 
+- "7 to 34" is the search against no search. The search before had 28 of these 400 although only 50 had been searched, and it finds at least 33 with its full time. The proven gain is time: about 37 s per function instead of 106 to 193 s. The whole new reader (both searches in turn)
+  against the whole old one on this sample is not measured.
+- **Vector code:** 98 of the 400 compute with packed vectors, and none of them is exact. Without them it is 34 of 299 (11.4 %). Functions that compute with floats: 10 of 218. Two of the 400 get their `cl` options from a stored solution of their own.
 - 5 and 7 of 400 cannot be told apart from chance.
 - Most of the fall of the median comes from a changed way of counting: rows that only pair up differently are matched again before they are counted (`RC_ALIGN`). Counted the same way less than half of it is real, nearly all from the question to the register allocator (84.1).
   In operations (registers and order left out) the median went from 25 to 22.
@@ -48,7 +51,7 @@ The second sample is an easier draw, so only the first one says how well big fun
 
 | Other measures | Result |
 |---|---|
-| Benchmark with search (`g41a` to `g41e`, 360 functions up to 900 bytes) | 321 of 360 exact (319 before), none lost. 12 s per start as before, but the clock now starts again with every improvement (at most 120 s), so part of the gain is time |
+| Benchmark with search (`g41a` to `g41e`, 360 functions up to 900 bytes) | 322 of 360 exact (321 before, 319 on 29 December at noon), none lost. 12 s per start as before, but the clock now starts again with every improvement (at most 120 s), so part of the gain is time |
 | 8,635 functions of 24 to 900 bytes, six programs, first text | 5,532 exact; against the version before 92 new, 1 lost (exact again with the search), 1,127 nearer, 79 further. The rules were made while looking at these functions |
 | Without the game's debug file (`RC_NOPDB=1`) | 1,083 of 1,500 instead of 1,086; 98 of 800 above 400 bytes both ways. The `cl` options per source file still come from it |
 | Validation samples (`v42c`, `v42d`, `v42e`; counts only) | 139 of 180 exact (126 on 24 December; 17 new, 4 lost); by code size 61 % (48 %) |
@@ -91,16 +94,21 @@ stands out. Compared by kind of instruction, 11,700 of the surplus ones have a c
 (first texts): for the others no answer about registers or order can be enough.
 
 **Review 1 (29 December, noon)**, taken over: copies of templates are counted once; the game's debug file is named as an input; the search refuses local repairs that shift registers elsewhere (19 whole functions better, 53 worse of 84), but applying all repairs together did not help either
-(`joint`: 0 of 43 exact), and counting operations before lines brought nothing. **Audit (29 December, evening)**, taken over: the two ways back are named apart, starts with the same machine code are searched once, the clock starts again with every improvement.
+(`joint`: 0 of 43 exact). Counting operations before lines in every step brought nothing; going on by operations only when the search is stuck does help (85). **Audit (29 December, evening)**, taken over: the two ways back are named apart, starts with the same machine code are searched once, the clock starts again with every improvement.
 **Review 2 (29 December, evening)** found two rules that were wrong and are corrected: a repeated sum written as a variable of its own could change the meaning of the text (6 of the reviewer's 86 test functions), and members handed over as arguments were on by default (7 lost). It also corrected
 the reading of the median above, and marked limits in three rules that are counted on test functions and not read in the compiler (`quiet`, `ranked`, `subs`).
+**Review 3 (30 December)** of the new search: the comparison "7 to 34" was wrong as first written (see above), four rules named the wrong routine, a patch could rename a variable twice, texts of one run were overwritten by the next. All corrected.
+
+**Vector code, where it is lost** (112 known functions of 300 to 700 bytes with packed vectors, one printing): from the true first list 27 exact, from the true optimized list 35, from the bytes 0. So it is lost between the optimized list and the bytes. Tried and dropped: an order of the
+statements made from the bytes (11.2 % wrong pairs against 13.3 % for the order of the bytes), three general ways of writing loads and stores as the default, frame places alone (3 % of the lines that are left), and the operand sort of `OptLeftWeightTree` 100abf60 (with a compiler that does
+not sort at all 62 of 297 texts are nearer and 75 further).
 
 **Order of work**
 
-1. The optimizer asked backwards (`model/OptWhy.cs`): a value kept or read again, copies between registers, a variable of its own or the expression again.
-2. The inliner asked backwards (`model/InlineWhy.cs`): which variables have no name.
+1. Vector code: a quarter of the big functions, none exact. Which differences stand between the optimized list and the reader's text (`rc levels one .. Co`).
+2. Floats: 10 of 218 exact; probably the same causes.
 3. Structs: whole copies, members set by a constructor, objects handed to calls. Three floats as one object is there (`rc_passes.md` 83.2).
-4. Vector code: 0 of 99 functions of 400 to 2,000 bytes with packed vectors were exact on the first text.
+4. Block order, joined tails, `?:` (`model/FlowWhy.cs`).
 5. Functions above 4 KB without a text (14 of 35; some fail quickly, so it is not only the time limit).
 
 **One line each, not followed:** eight functions of other programs without a text (ogre 0x1401181a0, 0x14016edc0, 0x140478fc0; assimp 0x1402738e0; newton 0x1400ab590, 0x14003cb10; irrlicht 0x140085bc0, 0x14007ef50); a `__m128` parameter in xmm0 to xmm3 is an `f4` (1 of 400); two 4-byte

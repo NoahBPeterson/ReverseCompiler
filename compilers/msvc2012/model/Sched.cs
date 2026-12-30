@@ -84,6 +84,8 @@ sealed class Stretch(Mem m, Dag g, List<Tu> saves) {
 
     /// <summary>for the way back (ScheduleWhy): asked with every instruction that is taken and the wait of its unit; what is ready, the cycle</summary>
     internal Action<DagNode, long>? look; internal IEnumerable<DagNode> waiting => ready; internal long now => cycle;
+    /// <summary>nothing but its place in the queue keeps this one from being taken now</summary>
+    internal bool could(DagNode x) => busy[x.unit] < LIMIT[x.unit] && !rare(x) && !fuses(x) && x.early <= cycle + Math.Max(0, busy[x.unit]);
     static DagEdge? find(DagNode a, DagNode b) => b.ins.FirstOrDefault(e => e.from == a);
     static DagEdge make(DagNode a, DagNode b, long kind) { var e = new DagEdge { from = a, to = b, kind = kind }; a.outs.Add(e); b.ins.Add(e); a.go++; b.need++; return e; }
     static void dep(DagNode a, DagNode b, long kind) { if (find(a, b) is { } e) e.kind |= kind; else make(a, b, kind); }

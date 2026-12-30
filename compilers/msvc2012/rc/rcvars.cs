@@ -10,6 +10,8 @@ public static class rcvars {
     static Rx plain(string v) => re.compile($@"(?<![\w.&]){v}\b(?!\.)");
     /// <summary>the reads of a line changed, not the variable it assigns</summary>
     static string reads(string ln, string v, Rx rx, string to) { string p = ln.StartsWith(v + " = ") ? v + " = " : ln.StartsWith("auto " + v + " = ") ? "auto " + v + " = " : ""; return p + rx.sub(_ => to, ln.Cut(p.Length)); }
+    /// <summary>where the line stands now that was line i: the nearest one with the same words (other steps may have put lines in front of it); -1: gone</summary>
+    static long find(Src s, long i, string ln) { var B = s.body; if (i < B.Count && B[i] == ln) return i; for (long d = 1; d < B.Count; d++) { if (i + d < B.Count && B[i + d] == ln) return i + d; if (i - d >= 0 && i - d < B.Count && B[i - d] == ln) return i - d; } return -1; }
     static bool sets(string ln, string v) => ln.StartsWith(v + " = ") || ln.StartsWith("auto " + v + " = ");
     /// <summary>a statement can stand in front of line i</summary>
     static bool room(Src s, long i) => !s.body[i].StartsWith('}') && !s.body[i].StartsWith("case ") && !s.body[i].StartsWith("default:") && !(i > 0 && s.body[i - 1] is "do" or "else");
@@ -19,14 +21,14 @@ public static class rcvars {
         return e < b ? e + 1 : b;                             // (the line that gives the next value still reads the old one)
     }
     /// <summary>the lines i .. e that read v read a copy made in front of line i; one: line i only</summary>
-    public static Alt copied(string v, long i, bool one, string at) => s => {
-        if (i >= s.body.Count || s.body[i] != at || !room(s, i)) return null; var rx = plain(v); long e = one ? i + 1 : reach(s, i, v); string? T = s.formals().Get(v) ?? s.type(v).Item1; if (T is null || T.Contains("struct") || T.Contains("U_")) return null;
+    public static Alt copied(string v, long i0, bool one, string at) => s => {
+        long i = find(s, i0, at); if (i < 0 || !room(s, i)) return null; var rx = plain(v); long e = one ? i + 1 : reach(s, i, v); string? T = s.formals().Get(v) ?? s.type(v).Item1; if (T is null || T.Contains("struct") || T.Contains("U_")) return null;
         var o = s.copy(); string t = o.@new(); long n = 0; foreach (long k in range(i, e)) { string w = reads(o.body[k], v, rx, t); if (w != o.body[k]) n++; o.body[k] = w; } if (n == 0) return null;
         o.body.Insert(i, $"{t} = {v};"); o.decl.Add($"{T} {t};"); return o;
     };
     /// <summary>`&amp;v` in the lines i .. e is the address of a copy made in front of line i: a parameter passed by value whose address the put-in function takes</summary>
-    public static Alt lent(string v, long i, bool one, string at) => s => {
-        if (i >= s.body.Count || s.body[i] != at || !room(s, i)) return null; var rx = re.compile($@"&{v}\b(?![.\w])"); long e = one ? i + 1 : reach(s, i, v); string? T = s.formals().Get(v) ?? s.type(v).Item1; if (T is null || T.Contains("struct") || T.Contains("U_")) return null;
+    public static Alt lent(string v, long i0, bool one, string at) => s => {
+        long i = find(s, i0, at); if (i < 0 || !room(s, i)) return null; var rx = re.compile($@"&{v}\b(?![.\w])"); long e = one ? i + 1 : reach(s, i, v); string? T = s.formals().Get(v) ?? s.type(v).Item1; if (T is null || T.Contains("struct") || T.Contains("U_")) return null;
         var o = s.copy(); string t = o.@new(); long n = 0; foreach (long k in range(i, e)) { string w = rx.sub(_ => "&" + t, o.body[k]); if (w != o.body[k]) n++; o.body[k] = w; } if (n == 0) return null; o.body.Insert(i, $"{t} = {v};"); o.decl.Add($"{T} {t};"); return o;
     };
     /// <summary>two variables that get the same value at different places are one: `r = f(); while (!r) { g(); r = f(); }`</summary>
@@ -34,29 +36,29 @@ public static class rcvars {
         if (s.type(x).Item1 is not { } T || s.type(y).Item1 != T || s.type(x).Item2) return null; var o = s.copy(); var rx = re.compile($@"(?<![\w.]){y}\b"); o.body = new(o.body.Select(l => rx.sub(_ => x, l))); o.decl = new(o.decl.Where(d => !re.compile($@"\b{y}(\[|;)").Has(d))); return o;
     };
     /// <summary>x = y: the reads of x in line i (one), from line i on, or all (i = the line of the copy itself) go to y</summary>
-    public static Alt direct(long k, long i, bool one, string copy, string at) => s => {
-        if (k >= s.body.Count || i >= s.body.Count || s.body[k] != copy || s.body[i] != at) return null; var m = rcread.DEF.match(copy); if (m is null) return null; string x = m.g(1), y = m.g(2); var rx = plain(x); if (rx.Has(y)) return null; string? T = s.formals().Get(x) ?? s.type(x).Item1;
+    public static Alt direct(long k0, long i0, bool one, string copy, string at) => s => {
+        long k = find(s, k0, copy), i = i0 == k0 ? k : find(s, i0, at); if (k < 0 || i < 0) return null; var m = rcread.DEF.match(copy); if (m is null) return null; string x = m.g(1), y = m.g(2); var rx = plain(x); if (rx.Has(y)) return null; string? T = s.formals().Get(x) ?? s.type(x).Item1;
         string to = VAR.match(y) is { } whole && whole.g() == y ? y : T is null || T.Contains("struct") || copy.StartsWith("auto ") ? $"({y})" : $"(({T})({y}))";
         var o = s.copy(); long e = one ? i + 1 : reach(s, k + 1, x), n = 0; foreach (long j in range(max(i, k + 1), e)) { string w = reads(o.body[j], x, rx, to); if (w != o.body[j]) n++; o.body[j] = w; } if (n == 0) return null;
         if (!any(range(o.body.Count).Where(j => j != k), j => reads(o.body[j], x, rx, "") != o.body[j])) o.body.Pop(k); return o;
     };
     /// <summary>the accesses of v in the lines i .. e at offsets from c on (to: below c + size) go through a variable that holds v + c, made in front of line i; wall: a condition to assume behind it</summary>
-    public static Alt part(string v, long i, long c, long size, bool one, bool wall, string at) => s => {
-        if (i >= s.body.Count || s.body[i] != at || !room(s, i)) return null; long e = one ? i + 1 : reach(s, i, v); var o = s.copy(); string t = o.@new(); long n = 0;
+    public static Alt part(string v, long i0, long c, long size, bool one, bool wall, string at) => s => {
+        long i = find(s, i0, at); if (i < 0 || !room(s, i)) return null; long e = one ? i + 1 : reach(s, i, v); var o = s.copy(); string t = o.@new(); long n = 0;
         foreach (long k in range(i, e)) o.body[k] = OFF.sub(m => { long d = int64(m.g(2)); if (m.g(1) != v || d < c || d >= c + size) return m.g(); n++; return d == c ? $"((s8){t})" : $"((s8){t} + {d - c}i64)"; }, o.body[k]);
         if (n == 0 || n == 1 && !wall) return null; o.body.Insert(i, $"{t} = (P)((s8){v} + {c}i64);"); if (wall) o.body.Insert(i + 1, "__assume(1);"); o.decl.Add($"P {t};"); return o;
     };
     /// <summary>`x = E` where x has other values too: worked out into a variable of its own first, `t = E; x = t`, and the readers behind it read t (late: x gets it at the end of the block).  `t = e; x = t` is one assignment again as long as nobody else reads t
-    /// (GoptSingleUseCopyProp 1010c770: one definition, one reader); with one more reader the copy stays and the two are candidates of their own in front of the allocator, which joins them (NColCoalesce): the bytes show one register either way</summary>
-    public static Alt split(string x, long i, bool late, string at) => s => {
-        if (i >= s.body.Count || s.body[i] != at || rcread.DEF.match(at) is not { } m) return null; string? T = s.formals().Get(x) ?? s.type(x).Item1; if (T is null || T.Contains("struct") || T.Contains("U_")) return null; string plainT = T.Replace("PR", "P");
+    /// (GoptSingleUseCopyProp 1010c770: one definition, one reader); with one more reader the copy stays and the two are candidates of their own in front of the allocator, which joins them (NColCombineLifetimes 101475b0): the bytes show one register either way</summary>
+    public static Alt split(string x, long i0, bool late, string at) => s => {
+        long i = find(s, i0, at); if (i < 0 || rcread.DEF.match(at) is not { } m) return null; string? T = s.formals().Get(x) ?? s.type(x).Item1; if (T is null || T.Contains("struct") || T.Contains("U_")) return null; string plainT = T.Replace("PR", "P");
         var o = s.copy(); string t = o.@new(); long e = reach(s, i + 1, x), n = 0; var rx = plain(x); foreach (long k in range(i + 1, e)) { string w = reads(o.body[k], x, rx, t); if (w != o.body[k]) n++; o.body[k] = w; } if (n == 0) return null;
         long to = i + 1; if (late) { while (to < e && !sets(o.body[to], x) && !o.body[to].StartsWith("goto ") && !o.body[to].StartsWith("return") && o.body[to] is not ("break;" or "continue;")) to++; if (to <= i + 2) return null; }
         o.body[i] = $"{t} = {m.g(2)};"; o.body.Insert(to, $"{x} = {t};"); o.decl.Add($"{plainT} {t};"); return o;
     };
     /// <summary>the other way: `y = E; .. x = y` is `x = E` at the place of y</summary>
-    public static Alt join(string x, string y, long k, string at) => s => {
-        if (k >= s.body.Count || s.body[k] != at || y[0] != 'v' || s.type(x).Item1 is not { } T && s.formals().Get(x) is null || s.type(y).Item1 is not { } U || U.Contains("struct") || s.body.Count(l => sets(l, y)) != 1) return null; string X = s.type(x).Item1 ?? s.formals().Get(x)!;
+    public static Alt join(string x, string y, long k0, string at) => s => {
+        long k = find(s, k0, at); if (k < 0 || y[0] != 'v' || s.type(x).Item1 is not { } T && s.formals().Get(x) is null || s.type(y).Item1 is not { } U || U.Contains("struct") || s.body.Count(l => sets(l, y)) != 1) return null; string X = s.type(x).Item1 ?? s.formals().Get(x)!;
         var o = s.copy(); var rx = plain(y); string to = X.Replace("PR", "P") == U.Replace("PR", "P") ? x : $"(({U.Replace("PR", "P")})({x}))"; if (o.body.Any(l => re.compile($@"&{y}\b").Has(l))) return null; o.body.Pop(k);
         foreach (long j in range(o.body.Count)) { string l = o.body[j]; if (l.StartsWith(y + " = ")) { string r = l.Cut(y.Length + 3, -1); l = $"{x} = {(to == x ? r : $"({X.Replace("PR", "P")})({r})")};"; } o.body[j] = reads(l, x, rx, to); }
         o.decl = new(o.decl.Where(d => !re.compile($@"\b{y};").Has(d))); return o;
@@ -64,8 +66,8 @@ public static class rcvars {
     static readonly Rx READS = re.compile(@"\*\(|\bDAT_"), WRITES = re.compile(@"\w\(.*\)|^\*\(| = .*\w+\(");
     /// <summary>an expression that is written several times from line i on is worked out once, into a variable (an argument that a put-in function reads more than once: BuildArgMap 100b9e10 gives it a variable of its own);
     /// as far as none of its variables gets another value, and one that reads memory not further than the next call or store. wall: one reader is enough</summary>
-    public static Alt shared(string x, long i, bool wall, string at) => s => {
-        if (i >= s.body.Count || s.body[i] != at || !room(s, i)) return null; var (_, b) = rcread.span(s, rcread.block(s, new Set<long>([i]))); var V = new List<string>(); foreach (var m in VAR.finditer(x)) if (!V.Contains(m.g())) V.Add(m.g());
+    public static Alt shared(string x, long i0, bool wall, string at) => s => {
+        long i = find(s, i0, at); if (i < 0 || !room(s, i)) return null; var (_, b) = rcread.span(s, rcread.block(s, new Set<long>([i]))); var V = new List<string>(); foreach (var m in VAR.finditer(x)) if (!V.Contains(m.g())) V.Add(m.g());
         bool mem = READS.Has(x); var o = s.copy(); string t = o.@new(); long n = 0;
         for (long k = i; k < b; k++) {
             string ln = o.body[k]; long c = ln.StartsWith(x + " = ") ? x.Length + 3 : 0, was = ln.Cut(c).CountOf(x); if (was > 0) { o.body[k] = ln.Cut(null, c) + ln.Cut(c).Replace(x, t); n += was; }

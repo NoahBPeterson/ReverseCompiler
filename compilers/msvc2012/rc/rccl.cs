@@ -66,6 +66,9 @@ public static unsafe partial class rccl {
     // rccl.py:62
     public static (string, Dict<string, string>) bin_dir(string? patch = null, Lst<(long, Bytes)>? extra = null) {
         if (bin_dir_as is not null) return bin_dir_as(patch, extra);
+        // RC_CLPATCH="ADDR=HEX+ADDR=HEX": every compilation of this process with these bytes of c2.dll (a question to the compiler, never for a result)
+        if (patch is null && extra is null && Environment.GetEnvironmentVariable("RC_CLPATCH") is { Length: > 0 } cp)
+            extra = [.. cp.Split('+').Select(x => x.Split('=')).Select(x => (Convert.ToInt64(x[0], 16), Bytes.FromHex(x[1])))];
         var (sdir, env) = stock();
         Lst<(long, Bytes)> edits = [];
         foreach (var k in on(patch) ? patch.SplitBy("+") : []) edits.Extend(PATCHES[k]);
