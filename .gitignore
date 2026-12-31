@@ -41,3 +41,5 @@ __pycache__/
 # working copies of agents and briefs that quote the owner (review 7)
 /agents/*/
 /agents/FORMS*.md
+# the owner's agent setup stays on this machine only
+/.claude/
