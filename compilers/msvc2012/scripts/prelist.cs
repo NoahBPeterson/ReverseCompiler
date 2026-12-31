@@ -14,8 +14,10 @@ public static class prelist {
     static readonly Lazy<Dictionary<string, string>> TEXTS = new(() => { var D = new Dictionary<string, string>(); if (env("PL_TEXT") is { Length: > 0 } p) foreach (string l in System.IO.File.ReadLines(p)) { var r = Json.loads(l).As<Obj>()!; if (r.Get("text").IsStr) D[r.Str("addr")] = r.Str("text"); } return D; });
     /// <summary>PL_AT=ADDRESS: in front of another routine than NColor</summary>
     static readonly long AT = env("PL_AT") is { Length: > 0 } p ? Convert.ToInt64(p, 16) : 0x10066390;
+    /// <summary>the source line of every tuple of the last list</summary>
+    [ThreadStatic] internal static List<long>? at;
     internal static List<string>? list(string text, IEnumerable<string> flags, string name) {
-        List<string>? L = null; var t = new rctrace.Tracer(); t.on(AT, (q, c) => { if (L is not null) return 1; var m = new Mem(q, c); if (q.cstr(q.u32(q.u32(m.func) + 4), 400) != name) return 1; L = lines(m); return 1; }, (q, c, s) => { }); t.run(text, new Lst<string>(flags), timeout: 60); return L;
+        List<string>? L = null; var t = new rctrace.Tracer(); t.on(AT, (q, c) => { if (L is not null) return 1; var m = new Mem(q, c); if (q.cstr(q.u32(q.u32(m.func) + 4), 400) != name) return 1; L = lines(m); at = [.. m.list().Select(x => x.line)]; return 1; }, (q, c, s) => { }); t.run(text, new Lst<string>(flags), timeout: 60); return L;
     }
     public static object? f(Val H) {
         string a = (string)H!; var res = new Obj([("addr", a)]);

@@ -112,6 +112,8 @@ public static partial class rclow {
         public Lst<long> firsts = []; public List<(long at, int n)> selfzeros = []; public Dict<long, long>? symof; public Lst<string> firstnames = [];
         /// <summary>webs loaded from a local whose address was taken that ranked() found in front of the value made from them: that local is a class object with one member (a smart pointer)</summary>
         public Lst<long> holders = []; public Lst<string> cellnames = [];
+        /// <summary>variables with more than one definition whose constant was read as a number somewhere (consts), and their names in the text: rcalt.sunk</summary>
+        public Lst<long> waitwebs = []; public Lst<string> waitnames = [];
         /// <summary>one value in one register, as the machine code has it</summary>
         sealed class Life { public int id; public string r = ""; public HashSet<int> gaps = [], defs = []; public int apps, first = int.MaxValue, last = -1, len; public bool bound, konst = true, many, zero, alone, kept; public double prio; public Dictionary<long, int> at = []; }
         static readonly string? RWIN = env("RC_RWIN");

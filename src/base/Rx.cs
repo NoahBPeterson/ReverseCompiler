@@ -5,26 +5,27 @@ using System.Text.RegularExpressions;
 
 /// <summary>a match.  m[1], m["name"]: the text of a group, null when it took no part</summary>
 public sealed class M {
-    readonly System.Text.RegularExpressions.Match m; readonly Rx r; public readonly string s;
+    readonly System.Text.RegularExpressions.Match? m; readonly Rx r; public readonly string s; readonly int at, len;   // m null: a word found without a regular expression
     internal M(System.Text.RegularExpressions.Match m, Rx r, string s) { this.m = m; this.r = r; this.s = s; }
-    Group G(int g) => g < 0 || g >= m.Groups.Count ? throw new IndexError("no such group") : m.Groups[g];
+    internal M(int at, int len, Rx r, string s) { this.at = at; this.len = len; this.r = r; this.s = s; }
+    Group G(int g) => m is null || g < 0 || g >= m.Groups.Count ? throw new IndexError("no such group") : m.Groups[g];
     int N(string name) => r.names.TryGetValue(name, out int g) ? g : throw new IndexError("no such group");
     /// <summary>m.group(g) that can be None</summary>
-    public string? this[int g] => G(g) is { Success: true } x ? x.Value : null;
+    public string? this[int g] => m is null && g == 0 ? s.Substring(at, len) : G(g) is { Success: true } x ? x.Value : null;
     public string? this[string name] => this[N(name)];
     /// <summary>m.group(g) of a group that always takes part (InvalidOperation otherwise)</summary>
     public string g(int g = 0) => this[g] ?? throw new TypeError($"group {g} took no part in the match");
     public string g(string name) => this[name] ?? throw new TypeError($"group {name} took no part in the match");
     /// <summary>m.start(g), -1 when the group took no part</summary>
-    public long start(int g = 0) => G(g) is { Success: true } x ? x.Index : -1;
-    public long end(int g = 0) => G(g) is { Success: true } x ? x.Index + x.Length : -1;
+    public long start(int g = 0) => m is null && g == 0 ? at : G(g) is { Success: true } x ? x.Index : -1;
+    public long end(int g = 0) => m is null && g == 0 ? at + len : G(g) is { Success: true } x ? x.Index + x.Length : -1;
     public (long, long) span(int g = 0) => (start(g), end(g));
     /// <summary>m.groups()</summary>
-    public Lst<string?> groups() { var L = new Lst<string?>(); for (int i = 1; i < m.Groups.Count; i++) L.Add(this[i]); return L; }
+    public Lst<string?> groups() { var L = new Lst<string?>(); if (m is not null) for (int i = 1; i < m.Groups.Count; i++) L.Add(this[i]); return L; }
     /// <summary>m.groups(dflt)</summary>
     public Lst<string> groups(string dflt) => new(groups().Select(x => x ?? dflt));
     /// <summary>m.lastindex: the group that closed last, null when none took part</summary>
-    public long? lastindex { get { long? b = null; for (int i = 1; i < m.Groups.Count; i++) if (m.Groups[i].Success && (b is not long k || end(i) > end((int)k) || end(i) == end((int)k) && r.closed[i] > r.closed[(int)k])) b = i; return b; } }
+    public long? lastindex { get { long? b = null; if (m is not null) for (int i = 1; i < m.Groups.Count; i++) if (m.Groups[i].Success && (b is not long k || end(i) > end((int)k) || end(i) == end((int)k) && r.closed[i] > r.closed[(int)k])) b = i; return b; } }
     /// <summary>m.expand(template)</summary>
     public string expand(string t) => r.Template(t)(this);
     // `var (a, b) = m`: the first groups
@@ -45,8 +46,37 @@ public sealed class Rx {
     public Rx(string pattern, long flags = 0) {
         this.pattern = pattern; opt = RegexOptions.CultureInvariant;
         if ((flags & re.I) != 0) opt |= RegexOptions.IgnoreCase; if ((flags & re.M) != 0) opt |= RegexOptions.Multiline; if ((flags & re.S) != 0) opt |= RegexOptions.Singleline;
-        net = Net(pattern);
+        net = Net(pattern); (needle, word) = Needle(pattern, flags);
     }
+    /// <summary>needle: a piece of text every match contains (null: none known), looked for before a regular expression is made or run.  word: the pattern is nothing but \b, a name and \b, which needs no regular expression</summary>
+    readonly string? needle; readonly bool word;
+    static readonly bool CHECK = Environment.GetEnvironmentVariable("RC_RXCHECK") == "1";
+    static bool W(char c) => c == '_' || char.IsLetterOrDigit(c);
+    static (string?, bool) Needle(string p, long flags) {
+        if ((flags & re.I) != 0 || p.Contains("(?i") || p.Contains("(?x")) return (null, false);
+        if (p.Length > 4 && p.StartsWith("\\b", StringComparison.Ordinal) && p.EndsWith("\\b", StringComparison.Ordinal) && p.AsSpan(2, p.Length - 4) is var mid && !mid.ContainsAnyExcept(NAME)) return (mid.ToString(), true);
+        string best = ""; var run = new StringBuilder(); int deep = 0; void flush() { if (run.Length > best.Length) best = run.ToString(); run.Clear(); }
+        for (int i = 0; i < p.Length; i++) {
+            char c = p[i];
+            if (c == '\\') { if (++i >= p.Length) return (null, false); char d = p[i]; if (char.IsLetterOrDigit(d) || deep > 0) flush(); else run.Append(d); continue; }
+            if (c == '[') { flush(); i++; if (i < p.Length && p[i] == '^') i++; if (i < p.Length && p[i] == ']') i++; while (i < p.Length && p[i] != ']') i += p[i] == '\\' ? 2 : 1; continue; }
+            if (c == '(') { flush(); deep++; continue; } if (c == ')') { deep--; run.Clear(); continue; }
+            if (deep > 0) continue; if (c == '|') return (null, false);
+            if (c is '.' or '^' or '$') flush(); else if (c == '+') flush(); else if (c is '*' or '?' or '{') { if (run.Length > 0) run.Length--; flush(); if (c == '{') while (i < p.Length && p[i] != '}') i++; } else run.Append(c);
+        }
+        flush(); return (best.Length == 0 ? null : best, false);
+    }
+    static readonly System.Buffers.SearchValues<char> NAME = System.Buffers.SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_");
+    /// <summary>can no match begin at or behind pos?</summary>
+    bool none(string s, long pos) {
+        if (needle is null || s.AsSpan((int)Math.Clamp(pos, 0, s.Length)).IndexOf(needle) >= 0) return false;
+        if (CHECK && S.Match(s, (int)Math.Clamp(pos, 0, s.Length)).Success) throw new InvalidOperationException($"Rx: '{needle}' is not in every match of {pattern}: {s}"); return true;
+    }
+    /// <summary>the next place of the word at or behind p, -1: none</summary>
+    int next(string s, int p) {
+        for (; (p = s.IndexOf(needle!, p, StringComparison.Ordinal)) >= 0; p++) if ((p == 0 || !W(s[p - 1])) && (p + needle!.Length == s.Length || !W(s[p + needle.Length]))) return p; return -1;
+    }
+    int find(string s, long pos) { int p = (int)Math.Clamp(pos, 0, s.Length), at = next(s, p); if (CHECK && (S.Match(s, p) is { Success: true } m ? m.Index : -1) != at) throw new InvalidOperationException($"Rx: word {needle} in {s}"); return at; }
     /// <summary>Python's way of writing a pattern as .NET's: named groups become numbered ones (.NET numbers them after the others), \Z, {,n}, (?P=n)</summary>
     string Net(string p) {
         var b = new StringBuilder(p.Length + 8); int g = 0; bool cls = false; var open = new Stack<int>();
@@ -85,12 +115,16 @@ public sealed class Rx {
     M? Of(Regex r, string s, long pos) { var m = r.Match(s, (int)Math.Clamp(pos, 0, s.Length)); return m.Success ? new M(m, this, s) : null; }
 
     /// <summary>p.match(s, pos): at that place</summary>
-    public M? match(string s, long pos = 0) => Of(A, s, pos);
-    public M? search(string s, long pos = 0) => Of(S, s, pos);
-    public M? fullmatch(string s) => Of(Z, s, 0);
-    public bool Is(string s) => A.IsMatch(s, 0);
-    public bool Has(string s) => S.IsMatch(s);
-    public IEnumerable<M> finditer(string s, long pos = 0) { for (var m = S.Match(s, (int)Math.Clamp(pos, 0, s.Length)); m.Success; m = m.NextMatch()) yield return new M(m, this, s); }
+    public M? match(string s, long pos = 0) => none(s, pos) ? null : Of(A, s, pos);
+    public M? search(string s, long pos = 0) => word ? find(s, pos) is >= 0 and var at ? new M(at, needle!.Length, this, s) : null : none(s, pos) ? null : Of(S, s, pos);
+    public M? fullmatch(string s) => none(s, 0) ? null : Of(Z, s, 0);
+    public bool Is(string s) => !none(s, 0) && A.IsMatch(s, 0);
+    public bool Has(string s) => word ? find(s, 0) >= 0 : !none(s, 0) && S.IsMatch(s);
+    public IEnumerable<M> finditer(string s, long pos = 0) {
+        if (word) { for (int p = find(s, pos); p >= 0; p = find(s, p + needle!.Length)) yield return new M(p, needle!.Length, this, s); yield break; }
+        if (none(s, pos)) yield break;
+        for (var m = S.Match(s, (int)Math.Clamp(pos, 0, s.Length)); m.Success; m = m.NextMatch()) yield return new M(m, this, s);
+    }
     /// <summary>p.findall(s) of a pattern with one group or none; a group that took no part gives ""</summary>
     public Lst<string> findall(string s, long pos = 0) { var L = new Lst<string>(); foreach (var m in finditer(s, pos)) { var q = m.groups(); L.Add(q.Count switch { 0 => m.g(), 1 => q[0] ?? "", _ => throw new TypeError("findall with more than one group: use findall2 / findall3 / finditer") }); } return L; }
     public Lst<(string, string)> findall2(string s) => new(finditer(s).Select(m => (m[1] ?? "", m[2] ?? "")));

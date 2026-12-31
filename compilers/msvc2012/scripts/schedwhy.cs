@@ -1,7 +1,7 @@
 namespace scripts;
 using model;
 
-/// <summary>schedwhy FILE.json KEY,KEY.. [n=N] [show=N] [out=NAME]: functions whose first text gives the right instructions in another order (FILE: key -> [[rows, size, address], ..]).  The scheduler is asked backwards (model.ScheduleWhy): which
+/// <summary>schedwhy @LIST | FILE.json KEY,KEY.. (SW_FROM=FOLDER: the texts of a folder in place of the first texts) [n=N] [show=N] [out=NAME]: functions whose first text gives the right instructions in another order (FILE: key -> [[rows, size, address], ..]).  The scheduler is asked backwards (model.ScheduleWhy): which
 /// facts in front of it have to be different so that the order of the machine code comes out.  Counted: stretches with another order, how many of them a small change explains, and of which kind; no known source is needed</summary>
 public static class schedwhy {
     /// <summary>the text of a function compiled with a stop at the scheduler</summary>
@@ -15,7 +15,7 @@ public static class schedwhy {
     public static object? f(Val H) {
         string a = (string)H[0]!; long size = (long)H[1], va = Convert.ToInt64(a[2..], 16); var res = new Obj([("addr", a), ("size", size)]);
         try {
-            string text = rcread.start(a); var fl = game.flags(a); var r = rccmp.compile_and_compare(text, fl, va, size, "rt_fn"); if (r.ok != true) { res["err"] = "text: " + (r.err ?? "").Cut(0, 100); return res; }
+            string text = env("SW_FROM") is { Length: > 0 } sf ? read($"{sf}/{a}.cpp") : rcread.start(a); var fl = game.flags(a); var r = rccmp.compile_and_compare(text, fl, va, size, "rt_fn"); if (r.ok != true) { res["err"] = "text: " + (r.err ?? "").Cut(0, 100); return res; }
             bool filler(rccmp.GI g) => g.mn is "nop" or "int3" || g.mn.StartsWith("nop"); var O = r.O.Where(g => !filler(g)).ToList(); var G = r.G.Where(g => !filler(g)).ToList();
             var where = new Dictionary<string, Queue<int>>(); for (int i = 0; i < G.Count; i++) { if (!where.TryGetValue(G[i].key, out var q)) where[G[i].key] = q = new(); q.Enqueue(i); }
             var to = O.Select(g => where.TryGetValue(g.key, out var q) && q.Count > 0 ? q.Dequeue() : -1).ToList(); if (to.Contains(-1) || O.Count != G.Count) { res["err"] = "not the same instructions"; return res; }
@@ -33,7 +33,7 @@ public static class schedwhy {
     }
     public static void main(Lst<string> argv) {
         string? opt(string k) => argv.Where(x => x.StartsWith(k + "=")).Select(x => x[(k.Length + 1)..]).FirstOrDefault();
-        var W = argv.Where(x => !x.Contains('=')).ToList(); var J = Json.loads(read(W[0])).As<Obj>()!; var A = new List<object?>(); foreach (string k in W[1].Split(',')) foreach (var z in J[k].As<Lst<Val>>()!) A.Add(new Lst<Val>([z[2], z[1]]));
+        var W = argv.Where(x => !x.Contains('=')).ToList(); var A = new List<object?>(); if (W[0].StartsWith("@")) A.AddRange(read(W[0][1..]).Words().Select(a => (object?)new Lst<Val>([a, rctruth.size(a)]))); else { var J = Json.loads(read(W[0])).As<Obj>()!; foreach (string k in W[1].Split(',')) foreach (var z in J[k].As<Lst<Val>>()!) A.Add(new Lst<Val>([z[2], z[1]])); }
         if (opt("n") is { } n) A = A.Take(int.Parse(n)).ToList(); int show = int.Parse(opt("show") ?? "0"); var all = new List<Obj>(); foreach (var z in Pool.map("scripts.schedwhy.f", A, game.procs)) if (z.As<Obj>() is { } o) all.Add(o);
         var bad = all.Where(o => o.Has("err")).ToList(); print($"{all.Count} functions, {bad.Count} without an answer: " + string.Join("; ", bad.GroupBy(o => o.Str("err").Cut(0, 60)).OrderByDescending(g => g.Count()).Take(5).Select(g => $"{g.Count()} {g.Key}")));
         var T = all.Where(o => !o.Has("err")).ToList(); var Z = T.SelectMany(o => o["answers"].As<Lst<Val>>()!.Select(z => (o, z: z.As<Obj>()!))).ToList();

@@ -131,6 +131,7 @@ public static partial class rclow {
             }
             foreach (var (e, z) in objs.Items.ToLst()) {
                 if (z < 8 || e >= 0 && (e < 8 + 8 * min(4, pweb.Count) || e >= 0x28)) continue;
+                if (walks.Any(w => e <= w.lo && w.lo < e + z && arrend.Values.Contains(w.lo))) continue;      // the address behind the array names the array, not the life
                 // lives of different widths are different variables, whatever begins them: no variable is stored with 8 bytes here and read with 4 there (a union would be)
                 if (how != "0" && opts.Get("livw") != "0" && z == 8 && lives(e, z, true) is { Count: > 1 } X && X.Select(g => (g, w: wide(g, e))).ToLst() is var Y && Y.All(y => y.w > 0) && Y.Select(y => y.w).Distinct().Count() > 1) {
                     aparts += 1; sundry += 1;

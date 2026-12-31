@@ -3,7 +3,7 @@
 /// assume (0x58d, notes 67) stands between it and its only use.  In the source these are the parameters of functions that were put in for a call (BuildArgMap 100b9e10, notes 24.2): a parameter is a copy, `this` of a member is the address of a part.
 /// The reader writes the plain form; the steps here give any read its own variable or take it away again.
 /// Found with rcoracle (2026-12-28): of 25 large known functions 14 had copies too many, 13 lacked an address, 12 lacked a copy that no step could write</summary>
-public static class rcvars {
+public static partial class rcvars {
     public static readonly bool ON = env("RC_VARS", "0") != "0" || rcoracle.wide;
     static readonly Rx OFF = re.compile(@"\(\(s8\)([av]\d+) \+ (\d+)i64\)"), COPY = re.compile(@"^([av]\d+) = ((?:\(\w+\))*)([av]\d+);$"), VAR = re.compile(@"(?<![\w.&])[av]\d+\b(?!\.)");
     static readonly Rx ADDR = re.compile(@"&([av]\d+)\b(?![.\w])");
@@ -33,7 +33,7 @@ public static class rcvars {
     };
     /// <summary>two variables that get the same value at different places are one: `r = f(); while (!r) { g(); r = f(); }`</summary>
     public static Alt one(string x, string y) => s => {
-        if (s.type(x).Item1 is not { } T || s.type(y).Item1 != T || s.type(x).Item2) return null; var o = s.copy(); var rx = re.compile($@"(?<![\w.]){y}\b"); o.body = new(o.body.Select(l => rx.sub(_ => x, l))); o.decl = new(o.decl.Where(d => !re.compile($@"\b{y}(\[|;)").Has(d))); return o;
+        if (s.type(x).Item1 is not { } T || s.type(y).Item1 != T || s.type(x).Item2 || rcalt.lives(s, x, y)) return null; var o = s.copy(); var rx = re.compile($@"(?<![\w.]){y}\b"); o.body = new(o.body.Select(l => rx.sub(_ => x, l))); o.decl = new(o.decl.Where(d => !re.compile($@"\b{y}(\[|;)").Has(d))); return o;
     };
     /// <summary>x = y: the reads of x in line i (one), from line i on, or all (i = the line of the copy itself) go to y</summary>
     public static Alt direct(long k0, long i0, bool one, string copy, string at) => s => {
@@ -56,9 +56,9 @@ public static class rcvars {
         long to = i + 1; if (late) { while (to < e && !sets(o.body[to], x) && !o.body[to].StartsWith("goto ") && !o.body[to].StartsWith("return") && o.body[to] is not ("break;" or "continue;")) to++; if (to <= i + 2) return null; }
         o.body[i] = $"{t} = {m.g(2)};"; o.body.Insert(to, $"{x} = {t};"); o.decl.Add($"{plainT} {t};"); return o;
     };
-    /// <summary>the other way: `y = E; .. x = y` is `x = E` at the place of y</summary>
+    /// <summary>the other way: `y = E; .. x = y` is `x = E` at the place of y, unless x is still read between the two (then its own value would be lost)</summary>
     public static Alt join(string x, string y, long k0, string at) => s => {
-        long k = find(s, k0, at); if (k < 0 || y[0] != 'v' || s.type(x).Item1 is not { } T && s.formals().Get(x) is null || s.type(y).Item1 is not { } U || U.Contains("struct") || s.body.Count(l => sets(l, y)) != 1) return null; string X = s.type(x).Item1 ?? s.formals().Get(x)!;
+        long k = find(s, k0, at); if (k < 0 || y[0] != 'v' || s.type(x).Item1 is not { } T && s.formals().Get(x) is null || s.type(y).Item1 is not { } U || U.Contains("struct") || s.body.Count(l => sets(l, y)) != 1 || rcalt.lives(s, x, y, s.body[k])) return null; string X = s.type(x).Item1 ?? s.formals().Get(x)!;
         var o = s.copy(); var rx = plain(y); string to = X.Replace("PR", "P") == U.Replace("PR", "P") ? x : $"(({U.Replace("PR", "P")})({x}))"; if (o.body.Any(l => re.compile($@"&{y}\b").Has(l))) return null; o.body.Pop(k);
         foreach (long j in range(o.body.Count)) { string l = o.body[j]; if (l.StartsWith(y + " = ")) { string r = l.Cut(y.Length + 3, -1); l = $"{x} = {(to == x ? r : $"({X.Replace("PR", "P")})({r})")};"; } o.body[j] = reads(l, x, rx, to); }
         o.decl = new(o.decl.Where(d => !re.compile($@"\b{y};").Has(d))); return o;

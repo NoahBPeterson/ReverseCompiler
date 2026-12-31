@@ -59,12 +59,57 @@ Measured on `t42c..f` (417 functions: `t42c` = 147, `t42d` = 137, `t42e` = 109, 
 
 **How much a row proves (review of 29 December 2026).** These tests ask whether the pass, run forwards on what the backward step returned, gives the same list again. A step that changes nothing passes wherever the pass finds nothing to do. Measured for a step that does nothing, on `t42c` (147 functions): `Peeps` 140, `MscClean` 147; on all 417 `GlobalOptimize` 163. The gain of a step is its number minus that one. For the other rows the number of a step that does nothing is not measured.
 
-## Order of work
+## Layer by layer from the bytes (31 December 2026, the owner's method)
 
-1. Reverse of `LoFinalRunAtEnd`, then the full tail chain on all 417 functions.
-2. Reverse of the stack frame (`dop2_CodegenUpdate`): recover the post-allocator list from the final list.
-3. Reverse of register allocation (`dop2_GlobalRegAlloc`): recover constraints from `NColor` priorities and choice reasons.
-4. Reverse of lowering (`dop2_Codegen`), verified list-to-list.
-5. Reverse of the optimizer (`GlobalOptimize`).
-6. Emit C++ text from the recovered front-end list.
-7. Drive the whole backward chain directly from raw function bytes without a source file.
+Each layer of the forward model, from the last to the first; every decision path of its routines (notes `runs/low/read2/chNN.md`) gets a verdict: **reversed** (where in the reader), **not reversed**, or **no trace** (the bytes leave no choice of the source open). No counting of single functions.
+
+| Layer | Path (routine) | Verdict | Where / what is missing |
+|---|---|---|---|
+| 21 encoding | switch to a jump table: values, gaps to the default or 0, byte tables in order of first appearance (FgLowerSwitches 1011b380, SwMdLowerJumpTable) | reversed | `rc/rcfn.cs` 394 (tables behind the code), `rc/rcdec.cs` 574 (bound check belongs to the switch) |
+| 21 encoding | `int 3` behind a call that never returns (MdmEnsureNotIllegalEnd 101046e0) | reversed | `rc/rcfn.cs` 39-50 (calls that never return: declared or known from a compiled body) |
+| 21 encoding | two-byte nop in front of a function (MdmEnsureFuncHotPatchable 1011a7f0) | no trace | follows from the first instruction |
+| 21 encoding | short or long jumps, padding to 16 of marked loop heads, table padding (MdPrepAdjustBranchLength 100c0780, EncLengthenBranches 1011b560, AlignmentWins 101965f0) | no trace | a padded label marks a loop head at speed; the reader finds loops by their back edges |
+| 21 encoding | `rep ret` (branch predictor) | reversed | `rc/rcfn.cs` 137 |
+| 21 encoding | instruction forms, displacement and immediate sizes, REX, AVX (Encode 100c0a30, get_mod 100c3c80, immed 100c36d0) | no trace | decoding gives the one instruction |
+| 21 encoding | pseudo opcodes made real, prolog mark (UWCleanup 10113bb0, UWExtendProlog 10114d30) | no trace | |
+| 20 scheduler | is the function scheduled: not with C++ or structured exception handling (Schedule 100bf7e0, ch20 20.1 step 15) | reversed | the reader writes the objects with destructors and the `try` that set the flags (`rc/rcobj*`) |
+| 20 scheduler | where a stretch ends; saves and restores mixed into the first block and the epilogue (20.3, 20.4, 20.7) | no trace | follows from the code and the frame |
+| 20 scheduler | which of two independent instructions goes first: priorities, then the order of the list at a tie (20.14, 20.18, 20.21, 20.22) | partly reversed | no unique inverse: only at ties the source's list order shows. The reader asks the scheduler's model backwards (`model/ScheduleWhy.cs`, `rc/rcback.cs`) and moves statements per place (`rc/rcsched.cs`); a calculation inside one statement cannot be moved this way (101.31) |
+| 20 scheduler | a pointer step and its use change places; `lea` folded into the address behind it (20.16, 20.23) | partly reversed | `rc/rcsched.cs` / ScheduleWhy (not checked path by path) |
+| 20 MscClean | a move whose register already holds the value is removed; a source replaced by a register with the same value; zero moves, loaded constants (MscClean 1013fa90, MdmOptimizeRedundantMoveZero 10140f50, 20.30-20.34) | no trace | depends only on its input: the way back must give the list in front of it; the compiler repeats it on the reader's text (in memory: MscCleanBack 417 of 417) |
+| 20 LoFinalRunAtEnd | shorter forms: 4-byte `mov` of a constant or of a zero-extended register, `movzx` for 1- and 2-byte moves, `cdqe`/`cwde`, `xorps` for 0.0, same-register moves removed (LoFinalRunAtEnd 100e0760, 20.40) | no trace | decoding and the lifter read every form back (in memory: LoFinalRunAtEndBack 417 of 417) |
+| 20 LoFinalRunAtEnd | a last call becomes a jump (LoFinalTryCallRetToJmp 1016cba0, LoCheckCallRetToJmp 1016cfe0: not when a local frame object is in the call's alias sets) | partly reversed | the reader writes call and return; whether an object's block ends in front of the call is the step kind "close" (101.30), offered in the search, not derived |
+
+## Layer A pass by pass: the printer as the inverse of the front part (31 December 2026)
+
+Measured on 630 big known functions (true first list printed, compiled, bytes compared): 285 exact. What each pass in front of the optimizer decides, and how far the printer inverts it:
+
+| Pass (routine) | What it decides | Inverse in the printer | Missing |
+|---|---|---|---|
+| Reader, flow (RdrGetTuples 10129be0, 02.4; forms in ch02 Q1/Q2) | labels and jumps of `if`, `while`, `do`, `for`, `switch`, `&&`, `?:` | three global forms (blocks, loops, flat); the form chosen by the printer's own compiled list: 289 instead of 285 (measurement option); inverse per construct: agent at work | a choice per loop / `if`; `if (a) if (b)` against `a && b`; `while (1)` against `for (;;)`; arms the other way round; chains of ends (`L: goto L`). 58 of the misses have label/jump differences |
+| Reader, member access (RdrOpField 100b86e0, RdrSetUnionAccess 100b8920, 02.3.8) | the union mark of each access | rule 102.1: `v.m` marked, `at0(v).m` unmarked, from the true list's marks (front end's part from probes) | marks on memory leaves behind calculated addresses; a form without an inlined helper |
+| Inliner and the front end's temporaries (ActualsToFormals 10060930, 04.24; ExamineInlinee 100bb180, 04.22; InlineInlinee 100ba7b0) | which parameters and results become nameless locals, which arguments are copied | nameless variables (rcname), helpers per bound parameter (rcil2c `outlined`); rule 102.3 (option, off) | **completeness: our first lists hold 75 % of the source's nameless locals** (574 of the 630: 31,839 of 42,524; object copies 1,341 of 1,487). **The reader from the bytes: 54 % of the nameless locals, 2 % of the object copies** (starting texts of 207 big functions: 7,283 of 13,439; 10 of 619); worst for object temporaries that are only address-used (165 of 490 on 35 functions with missing object copies) and copies of variables |
+| Alias sets of calls (ItfBuildCallInterf 100d0d40, 05.7.14) | known callees: what escapes, what a call touches | none: every callee is extern | rule 102.2 (3 of 40 equal-list misses explained) |
+| Scopes (ItfRepairScopes 10099610, ItfRemoveScopes 100cc6d0, 05.3) | which locals live in inner blocks; 0x577 marks for address-taken objects over 16 bytes | rule 102.4: blocks nest as the front end's scopes (285 to 287) | scopes whose used lines cross others |
+| Symbol numbers (SymGarbageCollection 10090610, 12.10 step 3) | order of commutative operands at a tie | none | numbers follow our text's order of declarations and helpers |
+
+## Order of work: two levels (since 30 December 2026)
+
+One search over C++ texts that is judged by the finished code does not get far with big functions: one wrong decision moves registers everywhere, so nobody sees which step was right. The way back is therefore cut where the register allocator begins, and each half is solved and checked where its decisions are made.
+
+**Level 1, structure.** Which calculations, loads, stores, compares and jumps does the list in front of the allocator hold? Told from the bytes by the values each instruction calculates (`rc/rcrun.values.cs`), never by registers. Several texts are kept; of two with the same values the one with fewer changes wins.
+
+**Level 2, hidden properties.** The type class of a variable, which values are one variable, the order of statements in front of the scheduler, copies that are joined, the block a variable lives in: the optimizer leaves no trace of them, only registers, order and frame show them. They are solved together in memory, on the compiler's own list
+for our text: allocator (NColor 10066390), frame (StackPack::colorElemental 10052ec0, MdmCalculateFrameInfo 1006c4c0), scheduler (Schedule 100bf7e0).
+
+- The run of the model names the first wrong decision and what decided it. Only changes that turn this decision are tried, then the next one, with a step back when they contradict.
+- Only changes C++ can express: each has a name, an action on the list and a step on the text. It counts only when the compiled text really has it.
+- When no change gives the registers, level 1 gets the value and the reason back.
+
+**The first link.** The true first list holds everything the back end gets, so C++ printed from it has to give the same bytes always. On 31 December it does for 276 of 631 look functions above 900 bytes, without a search (`rc levels`, layer A; the known source counts when its bytes are the program's, see `scripts/levels.cs`). In 143 of the misses the two lists differ: a nameless value written as a variable (64), the order of the parts of a sum (50), a jump of the front end's own (15), a value stored and tested in one expression (10), the unused result of `new` (10). In 76 the lists are equal and the code is not: 43 of them part because of the numbers the variables get.
+
+The three links on the 149 functions of the first set whose forms the printer has: from the true first list 149 exact, from the true optimized list 23, from the bytes 8, all without a search. The optimizer undone (`rc/rcun.cs`) is therefore the weakest link.
+
+First evidence (`rc colorcause`, from the bytes alone, 38 look texts of 900 to 2,000 bytes without a wrong decision in level 1, run after the solver was corrected on 30 December): one hidden change brings the registers nearer in 9 of them and solves none. An earlier count (6 of 52 solved by one change) was made with a solver that asked for the wrong registers and is void. Level 2 as a whole made 4 of 62 further look functions exact for the first time (and one that was exact before), three of them through the stack frame.
+
+The pass inverses in the table above stay as tests of single passes.

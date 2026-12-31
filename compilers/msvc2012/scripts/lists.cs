@@ -1,6 +1,6 @@
 namespace scripts;
 
-/// <summary>lists SAMPLE.. | @LIST.json out=NAME [point=first|opt]: the compiler's true lists of functions with a known source as text:
+/// <summary>lists FILE.cpp [flags=..]: the list in front of the optimizer and the optimized list of every function of a source file.  lists SAMPLE.. | @LIST.json out=NAME [point=first|opt]: the compiler's true lists of functions with a known source as text:
 /// runs/low/NAME.jsonl, one line per function: addr, lines, names (name -> kind, size, class, symbol bytes)</summary>
 public static class lists {
     public static object? f(Val a) {
@@ -17,6 +17,16 @@ public static class lists {
     }
     public static void main(Lst<string> argv) {
         string Opt(string k, string d) => argv.FirstOrDefault(x => x.StartsWith(k + "="))?[(k.Length + 1)..] ?? d;
+        if (argv.FirstOrDefault(x => x.EndsWith(".cpp")) is { } file) {   // a probe: both lists of every function of the file, side by side
+            var fl = new Lst<string>(Opt("flags", "/O2 /Ob2 /Oi /GS- /GR- /MT").SplitBy(" ")); string text = read(file);
+            var (P, Q) = (rcil0.capture(text, fl, point: rcfix.POINTS["first"]), rcil0.capture(text, fl, point: rcfix.POINTS["opt"]));
+            if (P.rc != 0) print(P.@out);
+            foreach (var (k, F) in P.funcs.Items) {
+                print("==", k); foreach (string x in new rcprint.Canon(F!).lines) print("  first ", x);
+                if (Q.funcs.Get(k) is { } G) foreach (string x in new rcprint.Canon(G).lines) print("  opt   ", x);
+            }
+            return;
+        }
         var A = new Lst<string>(argv.Where(x => !x.Contains('=')).SelectMany(x => x.StartsWith("@") ? Json.load(x[1..]).As<Lst<Val>>()!.Select(q => (string)q) : rcprint.sample(x)));
         string p = rcpath.in_project($"runs/low/{Opt("out", "lists")}.jsonl"), pt = Opt("point", "first");
         long n = 0;

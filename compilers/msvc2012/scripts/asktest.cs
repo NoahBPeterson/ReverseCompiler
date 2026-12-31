@@ -1,0 +1,15 @@
+using System; using System.Linq; using System.Collections.Generic;
+namespace scripts;
+/// <summary>rc asktest ADDR FOLDER [N]: the first N steps of a text of FOLDER (rcplace) asked of the allocator model one by one and in one compiler run: are the verdicts the same, and what does a question cost</summary>
+public static class asktest {
+    public static void main(Lst<string> argv) {
+        string a = argv[0]; long va = Convert.ToInt64(a, 16), size = rctruth.size(a); string t0 = read($"{argv[1]}/{a}.cpp"); int n = argv.Count > 2 ? int.Parse(argv[2]) : 40; bool full = !argv.Contains("reuse"); var fl = game.flags(a); var s = new rcread.Src(t0); if (s.text() != t0) print("the text does not survive reading");
+        var P = rcread.places(s, va, size, fl, null, true, false).Select(p => p.text).Where(t => t != t0).Distinct().Take(n).Prepend(t0).ToList(); var R = rcbatch.run(new(P.Select((t, i) => ((Val)(long)i, t, va, size))), fl);
+        var L = P.Select((t, i) => (text: t, r: R.TryGet((long)i, out var r) ? r : null)).Where(x => x.r is { ok: true, rows: > 0 }).Select(x => (x.text, r: x.r!)).ToList(); print($"{P.Count} texts, {L.Count} to ask");
+        string say(rcplace.Verdict? v) => v is null ? "-" : $"{v.wrong}/{v.decisions} {v.cost:0.000000} {(!full ? "" : string.Join(",", v.names.Order()) + " " + string.Join(",", v.lines.Order()))}"; rchidden.reuse = argv.Contains("reuse");
+        if (argv.Contains("twice")) { rchidden.told = []; rcplace.verdicts([(L[0].text, L[0].r), (L[0].text + "\n", L[0].r)], fl, () => false); var (x, y) = (rchidden.told[0], rchidden.told[1]); int d = 0; for (int i = 0; i < Math.Min(x.Count, y.Count) && d < 25; i++) if (x[i] != y[i]) { print($"{i} of {x.Count}/{y.Count}: {x[i]} | {y[i]} (before: {string.Join("; ", x.Skip(Math.Max(0, i - 4)).Take(Math.Min(4, i)))})"); d++; } return; }
+        var B = run("together", () => rcplace.verdicts(L, fl, () => false)); print($"{rchidden.again} answered by an equal list, fingerprint {1000 * rchidden.indigest / L.Count:0.0} ms"); rchidden.reuse = false; var A = run("one by one", () => L.ToDictionary(x => x.text, x => rcplace.verdict(x.text, fl, x.r)));
+        int same = 0; foreach (var (t, _) in L) if (say(A[t]) == say(B.GetValueOrDefault(t))) same++; else print($"  differs: {say(A[t]).Cut(0, 150)} | {say(B.GetValueOrDefault(t)).Cut(0, 150)}"); print($"same {same} of {L.Count}, without an answer {A.Values.Count(v => v is null)} one by one, {B.Values.Count(v => v is null)} together; different verdicts {A.Values.Select(say).Distinct().Count()}");
+        T run<T>(string what, Func<T> f) { double t = time(), m = rchidden.inmodel, r = rchidden.inrun, p = rchidden.inpair; var x = f(); double all = time() - t; print($"{what}: {1000 * all / L.Count:0} ms a question: model {1000 * (rchidden.inmodel - m) / L.Count:0}, compiler {1000 * (rchidden.inrun - r - rchidden.inmodel + m) / L.Count:0}, pairing {1000 * (rchidden.inpair - p) / L.Count:0}; model parts {string.Join(" ", model.ColorWhy.took.Select(q => $"{1000 * q / L.Count:0.0}"))}"); Array.Clear(model.ColorWhy.took); return x; }
+    }
+}

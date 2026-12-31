@@ -30,7 +30,13 @@ public static class unsched {
         try { var d = rcprint.truth_cap(a); if (d?.name is null) return null; if (stretches(d.text, d.flags, d.name) is { } L) res["stretches"] = Val.Of(new Lst<Val>(L)); } catch (Exception e) { res["err"] = errname(e) + ": " + e.Message.Cut(0, 160); }
         return res;
     }
+    /// <summary>the source line of every instruction, in the order behind Schedule 100bf7e0</summary>
+    static void lines(string text, Lst<string> flags) {
+        List<long>? L = null; var t = new rctrace.Tracer();
+        t.on(0x100bf7e0, (q, c) => 1, (q, c, s) => { var m = new Mem(q, c); if (q.cstr(q.u32(q.u32(m.func) + 4), 400) != "rt_fn") return; L = []; for (var x = m.first; !x.no && x.op != Schedule.END; x = x.next) if (x.instr) L.Add(x.line); }); t.run(text, flags, timeout: 60); print(string.Join(" ", L ?? []));
+    }
     public static void main(Lst<string> argv) {
+        if (argv[0] == "lines") { lines(System.IO.File.ReadAllText(argv[1]), new Lst<string>(argv.Skip(2))); return; }
         var S = argv.Where(x => !x.Contains('=')).SelectMany(n => n.StartsWith("0x") ? [n] : rcprint.sample(n)).Distinct().ToList(); string name = argv.First(x => x.StartsWith("out="))[4..]; var all = new List<Obj>(); foreach (var z in Pool.map("scripts.unsched.f", S.Select(x => (object?)x), game.procs)) if (z.As<Obj>() is { } o) all.Add(o);
         System.IO.File.WriteAllText(rcpath.in_project($"runs/low/{name}.json"), Json.dumps(new Lst<Val>(all.Select(o => Val.Of(o))))); print($"{all.Count} functions, {all.Count(o => o.Get("stretches").As<object>() is not null)} with stretches");
     }

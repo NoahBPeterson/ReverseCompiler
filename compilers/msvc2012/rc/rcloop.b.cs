@@ -637,9 +637,9 @@ public static partial class rcloop {
             }
         }
         foreach (string v in folds) if (!twin.Any(y => y.v == v)) { sub.Remove(v); word1 = new(word1.Where(y => y.v != v)); }
-        if (kind == "down" && !x.zero && NUMB.match(x.n) is null && x.T[1] == '4' && word1.Count == 0) { why = "sign extension without an address"; return null; }
-        if (x.zero && !shown && !bound) { why = "zero extension"; return null; }
-        if (kind == "keep" && word1.Count == 0 && !x.own) { why = "nothing to do"; return null; }
+        if (kind == "down" && !x.zero && NUMB.match(x.n) is null && x.T[1] == '4' && word1.Count == 0 && !use("force")) { why = "sign extension without an address"; return null; }
+        if (x.zero && !shown && !bound && !use("force")) { why = "zero extension"; return null; }
+        if (kind == "keep" && word1.Count == 0 && !x.own && !(use("force") && q.G is not null)) { why = "nothing to do"; return null; }
 
         // what stands between the guard and the loop
         var gone = new HashSet<Nd>(ReferenceEqualityComparer.Instance);
@@ -652,12 +652,12 @@ public static partial class rcloop {
         Lst<Nd> late = [];
         if (drop && skipped) (late, tail) = (tail, []);
         else if (drop && !copied) {
-            if (x.wide is null && word1.Count == 0) { why = "tail"; return null; }
+            if (x.wide is null && word1.Count == 0 && !use("force")) { why = "tail"; return null; }
             drop = false;
         }
         // `do { .. } while (i < n)` of the source with a 4-byte index: widened the same way (LurHoistConverts 10049d40 -> LurTryWidenComparison 1004a170 -> LurWidenComparison 1019b800), the limit's extension shows it.
         // Without a guard only an index with a sign (LurIVMayOverflow 1004a470), and only when the address of a load or store reads the extended index
-        if (!drop && !x.always && !x.own && (kind != "keep" || !use("bare")) && (kind != "wide" || !use("barew") || x.T != "s4" || q.G is not null || !q.inside.Any(z => re.search($@"\*\(\w+\*\)\([^;=]*\b{x.wide ?? iv}\b", z) is not null) && word1.Count == 0)) { why = "guard"; return null; }
+        if (!drop && !x.always && !x.own && !use("force") && (kind != "keep" || !use("bare")) && (kind != "wide" || !use("barew") || x.T != "s4" || q.G is not null || !q.inside.Any(z => re.search($@"\*\(\w+\*\)\([^;=]*\b{x.wide ?? iv}\b", z) is not null) && word1.Count == 0)) { why = "guard"; return null; }
         string pres = " ".Join(pre); var steps = new Dict<long, string>(); var back1 = new Lst<(string v, string b, Int c)>();
         foreach (var y in drop ? q.L.Cut(null, q.i) : []) {
             if (y.line && inits.Has(y.h)) continue;
@@ -669,7 +669,7 @@ public static partial class rcloop {
             bool still = count(q.all, z => rs.Has(z)) == 1 && lead is null && !rw.Has(pres) && (typed1 || !any(q.inside, z => rcmem.kills(z, m.g(2), rcmem.refs(m.g(2), ctx), ctx))) &&
                 count(q.all, z => rw.Has(z)) == 1 + count(q.inside, z => rw.Has(z));
             if (!still && WHY) Console.Error.WriteLine($"  between {FOR.Value}: {y.h}  stepped with the index: {" ".Join(word1.Select(w => w.v))}");
-            if (!still && rcmem.refs(m.g(2), ctx).Count > 0) { why = "load between guard and loop"; return null; }   // the source read it behind the test
+            if (!still && !use("force") && rcmem.refs(m.g(2), ctx).Count > 0) { why = "load between guard and loop"; return null; }   // the source read it behind the test
             if (!still && linear(s, m.g(2)) is Lin Z && Z.c != 0 && W.TryGet(v, out var wz) && wz.ini == y.h && Z.text() is string z0 && z0 != "" && s.type(v).Item1 is string tz && lead is null) {
                 // LoptFindCandidates 1010e7f0, kind 1: stepped variable + constant became a variable of its own; the start of the stepped variable needs no code
                 // .. unless that one is there as well: LoptBuildAddressModes 10161000 puts pointer + constant back into its loads and stores when the pointer is read in the loop anyway
@@ -684,7 +684,7 @@ public static partial class rcloop {
                 steps[wz.j] = $"{b} = {(tz == "P" ? "(P)" : tz == "u8" ? "(u8)" : "")}((s8){b} + {wz.D}i64);";
                 continue;
             }
-            if (!still && !MOVE.Is(plain(m.g(2)))) { why = "value between guard and loop"; return null; }            // it would be computed in front of the test
+            if (!still && !use("force") && !MOVE.Is(plain(m.g(2)))) { why = "value between guard and loop"; return null; }            // it would be computed in front of the test
             (still ? top : front).Add(still && typed1 ? new Nd($"{v} = (P){pointed(m.g(2))};") : y);
         }
 
@@ -751,7 +751,7 @@ public static partial class rcloop {
         if (!stay) B.Insert(atop && word1.Count > 0 ? 0 : B.Count, new Nd($"{iv} = {iv} {(x.d < 0 ? '-' : '+')} {number(x.d < 0 ? -x.d : x.d, x.T)};"));
 
         // the limit is read where the loop stands, unless something in between or in the loop changes it: then it had a variable
-        string lm = x.n; var Q = rcmem.refs(lm, ctx);
+        string lm = x.n; var Q = rcmem.refs(lm, ctx); (Nd at, string line)? wider = null;             // the extended limit is read elsewhere too: it is made from the new variable
         if (kind != "keep" || x.wide is not null) {
             long from = x.lim is null ? before.Count : next(range(before.Count).Where(y => before[y].line && sets(x.lim).Has(before[y].h)), -1);
             if (from < 0) { why = "limit set in a branch"; return null; }
@@ -759,7 +759,7 @@ public static partial class rcloop {
             if (moved || any(q.inside, y => rcmem.kills(y, lm, Q, ctx))) {
                 string b = "v" + str(fresh++);
                 extra.Add($"{x.T} {b};");
-                if (moved) { var y = before[from]; y.h = $"{b} = {typed(s, lm, x.T)};"; }
+                if (moved) { var y = before[from]; y.h = $"{b} = {typed(s, lm, x.T)};"; wider = (y, $"{x.lim} = ({s.type(x.lim!).Item1}){b};"); }
                 else pre.Add($"{b} = {typed(s, lm, x.T)};");
                 lm = b;
             }
@@ -784,6 +784,7 @@ public static partial class rcloop {
             if (q.G is not null) GL.SetCut(null, null, rid(GL));
         }
         if (x.wide is not null && q.after(x.wide)) t.SetCut(null, null, new Lst<Nd>(t.Select(y => every(y, z => w0(z, -1)))));
+        if (wider is var (wat, wln)) foreach (var (l, k, _) in rcalt.walk(t).ToLst()) if (ReferenceEquals(l[k], wat)) { l.Insert((int)k + 1, new Nd(wln)); break; }
         foreach (string? z in new[] { x.lim, x.low })
             if (z is not null && rcalt.lines(t).Count(y => word(z).Has(y)) == 1)                             // nothing reads the extended limit any more
                 foreach (var (l, k, _) in rcalt.walk(t).ToLst()) if (l[k].line && sets(z).Has(l[k].h)) { l.RemoveAt((int)k); break; }
@@ -876,7 +877,7 @@ public static partial class rcloop {
     public static readonly bool WHY = Environment.GetEnvironmentVariable("RC_WHY") is not null;
     public static readonly ThreadLocal<string> FOR = new(() => "");
     /// <summary>the text with every loop turned back that shows what it was; use(rule) switches parts off, log gets (closing line, reason) of the loops that stay</summary>
-    public static Src natural(Src s, Func<string, bool> use, Lst<(string, string)>? log = null) {
+    public static Src natural(Src s, Func<string, bool> use, Lst<(string, string)>? log = null, long? only = null) {
         long skip = 0;
         if (use("again")) s = reloaded(s);
         if (use("chain")) s = unchained(s);
@@ -887,14 +888,28 @@ public static partial class rcloop {
             if (skip >= W.Count) return s;
             var (L, i, _) = W[W.Count - 1 - skip];            // the inner loops first
             string key = L[i].z!, why; Src? o;
+            if (only is long pick && skip != pick) { if (skip++ > pick) return s; continue; }
             try { o = back(s, t, L, i, use, out why); }
             catch (Exception e) when (isValue(e) || e is KeyError or IndexError) { (o, why) = (null, errname(e)); }
             if (WHY) Console.Error.WriteLine($"loop {FOR.Value} {key} {(o is null ? "stays: " + why : "back")}");
             if (o is null) { skip++; log?.Add((key, why)); }
             else {
                 s = o; log?.Add((key, "back"));
+                if (only is not null) return s;
                 if (s.body.Count(y => y == "do {") >= W.Count) skip++;      // it stays a do loop: done as well
             }
         }
+    }
+
+    /// <summary>the loops `natural` leaves alone for want of evidence, as options: the counted loop it would write when the refusal is lifted.  The refusals: a value or a load between guard and loop that would be computed in
+    /// front of the test, statements behind the loop inside its guard, a count that is a sign or zero extension without an address that shows the index.  All of these also arise from a counted loop of the source
+    /// (GoptCodeMotionBlock puts values between the copied test of LgZtripTest1 100496c0 and the loop, LoptCountedLoop 10157900 extends the count), so both forms are offered and the judges of the search decide</summary>
+    public static IEnumerable<(string name, Func<Src, Src?> f)> forced(Src s) {
+        static bool plainly(string w) => w != "vec" && w != "force"; static bool force(string w) => w != "vec"; if (!s.body.Contains("do {")) yield break;
+        var sure = new Lst<(string, string)>(); var may = new Lst<(string, string)>(); string t0 = s.text(); natural(s.copy(), plainly, sure); var all = natural(s.copy(), force, may);
+        long n = s.body.Count(y => y == "do {"); var one = new List<(string, Func<Src, Src?>)>();
+        for (long k = 0; k < n; k++) { long at = k; if (natural(s.copy(), force, null, at) is var o && o.text() != t0) { string key = rcalt.walk(rcalt.parse(s.body)).Where(w => !w.L[w.i].line && w.L[w.i].h == "do {").ToLst() is var W && W.Count > at ? W[W.Count - 1 - at].L[W[W.Count - 1 - at].i].z! : ""; one.Add(($"counted loop {at} {key.Cut(0, 40)}", q => natural(q.copy(), force, null, at) is var y && y.text() != q.text() ? y : null)); } }
+        if (one.Count > 1 && all.text() != t0) yield return ("counted loops, all", q => natural(q.copy(), force) is var y && y.text() != q.text() ? y : null);
+        foreach (var x in one) yield return x;
     }
 }

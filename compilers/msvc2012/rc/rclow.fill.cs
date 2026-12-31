@@ -28,7 +28,7 @@ public static partial class rclow {
                         if (size > 128 || size / u > 9) continue;                                   // a longer one is a call or `rep stos`
                         if (whatof(run[0].s, h.made, u) is not { } what || !apartfrom(S, lo, hi, run)) continue;
                         if (what.op == "c" && u < 4 && run.Count > 1 && run[1].n == u) continue;     // the element of a constant has 8 bytes when the alignment is 1 or 2
-                        bool sure = what.op != "c" || (what.i == 0 ? rewritten(S, hi, run) || ownzero(h.made, run) : run.Any(q => q.n < wide(h.made)) && alone(h.made, run));
+                        bool sure = what.op != "c" || (what.i == 0 ? rewritten(S, hi, run) && !aliased(S, hi, run) || ownzero(h.made, run) : run.Any(q => q.n < wide(h.made)) && alone(h.made, run));
                         if (!sure) continue;
                         // the alignment the pointer's type promises: 8 or nothing for a constant in elements of 8 bytes, else the element itself
                         long al = what.op == "c" && u == 8 ? 1 : run.Count > 1 || what.op != "c" ? u : 1; var m = run[0].s.dn;
@@ -118,18 +118,22 @@ public static partial class rclow {
         /// takes a register that is known to hold it: a plain 0 would have come from the other one.  CgiSetupXVal 1014d300 makes a register for each block.  Option fillz: "0" off</summary>
         bool ownzero(long made, List<(long at, long n, St s, int p)> run) {
             if (opts.Get("fillz") == "0" || run.Count < 2 || run[0].n < 4 && run.Count < 3) return false; string r = ins[made].ops[0].reg!; var own = run.Select(q => q.s.k).ToHashSet();
-            return zerolife(made, r, any(sts(), s => s.kind == "ret" && s.e is not null)) is { Count: > 0 } L && L.All(t => own.Contains(t.Item1)) && zeroat(made, r);
+            bool rets = any(sts(), s => s.kind == "ret" && s.e is not null);
+            return zerolife(made, r, rets) is { Count: > 0 } L && L.All(t => own.Contains(t.Item1)) && zeroat(made, r) || onlyrun(made, r, own, rets) && otherzero(made, run);
         }
-        /// <summary>does a register other than r hold 0 in front of instruction k, made by `xor q,q` in this block, on the only way here, or as the only value the register has, in a block every way passes?</summary>
+        /// <summary>does a register other than r hold 0 in front of instruction k: is every setting of it that reaches k, on whatever way, a `xor q,q`?</summary>
         bool zeroat(long k, string r) {
-            foreach (string q in rcfn.SAVED.Concat(["rax", "rcx", "rdx", "r8", "r9", "r10", "r11"])) {
-                if (q == r || q == "rsp") continue; long j = setting(k, q); if (j >= 0) { if (zeroes(ins[j], q)) return true; continue; } if (!rcfn.SAVED.Contains(q)) continue;
-                var D = Enumerable.Range(0, (int)ins.Count).Where(n => written(ins[n]).Contains(q) && !(ins[n].mn == "pop" || ins[n].mn == "mov" && ins[n].ops[1].k == "m" && ins[n].ops[1].@base is "rsp" or "r11" or "rbp")).ToList();
-                if (D.Count != 1 || !zeroes(ins[D[0]], q)) continue;
-                long at = blk[D[0]], to = blk[k]; var S = new HashSet<long>(); var T = new Stack<long>(); if (at != 0) T.Push(0); bool past = false; while (T.Count > 0 && !past) { long i = T.Pop(); if (i == to) past = true; else if (i != at && S.Add(i)) foreach (long n in B0[i].succ) T.Push(n); }
-                if (!past) return true;
-            }
+            foreach (string q in rcfn.SAVED.Concat(["rax", "rcx", "rdx", "r8", "r9", "r10", "r11"])) if (q != r && q != "rsp" && zeroon(k, q)) return true;
             return false;
+        }
+        bool zeroon(long k, string q) {
+            var T = new Stack<(long b, long end)>(); var S = new HashSet<long>(); T.Push((blk[k], k)); bool any = false;
+            while (T.Count > 0) {
+                var (i, end) = T.Pop(); var b = B0[i]; long j = end - 1; while (j >= b.start && !written(ins[j]).Contains(q)) j--;
+                if (j >= b.start) { if (!zeroes(ins[j], q)) return false; any = true; continue; }
+                if (b.pred.Count == 0 || i == 0) return false; foreach (long n in b.pred) if (S.Add(n)) T.Push((n, B0[n].end));
+            }
+            return any;
         }
         /// <summary>an access as address without its distance, and the distance</summary>
         static (string where, long at) spot(N n) { var (sc, d, va, so) = n.mem; return ($"{sc} {repr(n.a[0])} {repr(n.a[1])} {(va is null ? "" : "g")}{(so is null ? "" : "f")}", d + (va ?? 0) + (so ?? 0)); }

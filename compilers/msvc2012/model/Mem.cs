@@ -10,6 +10,7 @@ public sealed class Mem {
         this.t = t; tls = t.tls(); func = u32(tls + 0xdccc);
         if (c is not null) { arg[0] = c.ecx; arg[1] = c.edx; for (int i = 2; i < 8; i++) try { arg[i] = u32(c.esp + 4 + 4 * (i - 2)); } catch (MemoryError) { }
             if (arg[0] != func && funclets().Contains(arg[0])) func = arg[0]; }
+        at0 = -1;
     }
     /// <summary>the functions that handlers and destructors became (FUNC of a region, function +0x30)</summary>
     public IEnumerable<long> funclets() { if (func == 0) yield break; for (long c = u32(func + 0x30); c != 0; c = u32(c + 4)) if (u32(c) is var r && r != 0 && u32(r + 0x48) is var f && f != 0) yield return f; }
@@ -21,15 +22,24 @@ public sealed class Mem {
     byte[] pg(long a) {
         if (deadlineTicks != 0 && (++ops & 0x3fff) == 0 && Environment.TickCount64 > deadlineTicks)
             throw new TimeoutException("Mem replay deadline exceeded");
-        long k = a >> 12;
-        if (page.TryGetValue(k, out var b)) return b;
+        long k = a >> 12; if (k == at0) return pg0!;
+        int h = (int)k & 255; if (nearno[h] == k) { at0 = k; return pg0 = near[h]!; }
+        if (page.TryGetValue(k, out var b)) { at0 = nearno[h] = k; return pg0 = near[h] = b; }
         if (k << 12 >= 0xE0000000) b = new byte[4096];
         else { var x = t.mem(k << 12, 4096); b = new byte[4096]; for (int i = 0; i < 4096; i++) b[i] = (byte)x[i]; }
-        return page[k] = b;
+        at0 = nearno[h] = k; return pg0 = near[h] = page[k] = b;
     }
+    long at0 = -1; byte[]? pg0;
+    /// <summary>the pages looked at last, by the low part of their number</summary>
+    readonly long[] nearno = Enumerable.Repeat(-1L, 256).ToArray(); readonly byte[]?[] near = new byte[256][]; void far() { Array.Fill(nearno, -1L); at0 = kept = -1; }
+    /// <summary>steps that are tried, one inside the other: from `enter` on the old contents of every page that is written are kept, `leave` puts them back.  Much cheaper than mark and reset, which copy all pages</summary>
+    public void enter() { tried.Push((new(), top)); kept = -1; }
+    public void leave() { var (P, t) = tried.Pop(); foreach (var (k, b) in P) if (page.TryGetValue(k, out var c)) Array.Copy(b, c, 4096); else page[k] = b; top = t; far(); }
+    readonly Stack<(Dictionary<long, byte[]> pages, long top)> tried = new(); long kept = -1;
+    byte[] own(long a) { var b = pg(a); long k = a >> 12; if (k == kept || tried.Count == 0) return b; var P = tried.Peek().pages; if (!P.ContainsKey(k)) P[k] = (byte[])b.Clone(); kept = k; return b; }
     /// <summary>the memory as it is now, and back to it: for steps that are tried</summary>
     public (Dictionary<long, byte[]> pages, long top) mark() => (page.ToDictionary(q => q.Key, q => (byte[])q.Value.Clone()), top);
-    public void reset((Dictionary<long, byte[]> pages, long top) k) { foreach (long a in page.Keys.ToList()) if (k.pages.TryGetValue(a, out var b)) Array.Copy(b, page[a], 4096); else page.Remove(a); top = k.top; }
+    public void reset((Dictionary<long, byte[]> pages, long top) k) { foreach (long a in page.Keys.ToList()) if (k.pages.TryGetValue(a, out var b)) Array.Copy(b, page[a], 4096); else page.Remove(a); top = k.top; far(); }
     /// <summary>the pages that were looked at so far</summary>
     public List<long> pages => page.Keys.ToList();
     /// <summary>what-if: the records of symbols change places (old address -> new address), so that they get each other's number; every pointer to them on the given pages goes along</summary>
@@ -50,9 +60,9 @@ public sealed class Mem {
     public long u32(long a) { int o = (int)(a & 0xfff); if (o > 4092) return u16(a) | u16(a + 2) << 16; long v = BitConverter.ToUInt32(pg(a), o); return log is null ? v : note(a, v); }
     public long i32(long a) => unchecked((int)(uint)u32(a));
     public long i64(long a) => unchecked((long)((ulong)u32(a) | (ulong)u32(a + 4) << 32));
-    public void w8(long a, long v) => pg(a)[a & 0xfff] = unchecked((byte)v);
+    public void w8(long a, long v) => own(a)[a & 0xfff] = unchecked((byte)v);
     public void w16(long a, long v) { w8(a, v); w8(a + 1, v >> 8); }
-    public void w32(long a, long v) { w16(a, v); w16(a + 2, v >> 16); }
+    public void w32(long a, long v) { int o = (int)(a & 0xfff); if (o > 4092) { w16(a, v); w16(a + 2, v >> 16); } else BitConverter.TryWriteBytes(own(a).AsSpan(o, 4), unchecked((uint)v)); }
     public void w64(long a, long v) { w32(a, v); w32(a + 4, v >> 32); }
     /// <summary>new memory, all zero</summary>
     /// <summary>a text that ends with a zero byte</summary>
@@ -77,7 +87,10 @@ public sealed class Mem {
     public long T(long off) => u32(tls + off);
     /// <summary>which branches of a model were taken: `hit("name")` returns true, `prove .. cover=1` prints the counts</summary>
     public static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> hits = new();
+    /// <summary>switched off where a model is asked thousands of times (rchidden)</summary>
+    public static bool counting = true;
     public bool hit(string name, [System.Runtime.CompilerServices.CallerFilePath] string file = "", [System.Runtime.CompilerServices.CallerMemberName] string member = "") {
+        if (!counting) return true;
         if (placed) name = file[(file.LastIndexOfAny(['/', '\\']) + 1)..].Replace(".cs", "") + "." + member + ": " + name; hits.AddOrUpdate(name, 1, (_, n) => n + 1); return true; }
     /// <summary>`decisions`: the marks carry the file and the method they stand in</summary>
     public static bool placed;

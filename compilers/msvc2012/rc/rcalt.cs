@@ -1315,6 +1315,18 @@ public static partial class rcalt {
         }
         return new(@out);
     }
+    /// <summary>do x and y hold different values at the same time? Where one of them is set the other one must not be read any more; the statement `copy` (x = y) may do it, both are the same behind it. RC_OFF=lives: never asked</summary>
+    public static bool lives(Src s, string x, string y, string? copy = null) {
+        if (LIVES) return false; var fl = new Flow(tree(s)); Lst<bool> lx = live(fl, x), ly = live(fl, y); Rx sx = sets(x), sy = sets(y);
+        foreach (var (k, t) in enumerate(fl.text)) if (lx[k] && sy.Has(t) && !same(k, x) || ly[k] && sx.Has(t) && t != copy && !same(k, y)) return true; return false;
+        // `x = 0; .. y = 0;` in one straight stretch: both hold the same number
+        bool same(long k, string other) {
+            if (NUMBER.match(fl.text[k]) is not { } m) return false; var so = sets(other);
+            for (long i = k - 1; i >= 0 && NUMBER.match(fl.text[i]) is { } q; i--) if (so.Has(fl.text[i])) return q.g(1) == m.g(1); return false;
+        }
+    }
+    static readonly Rx NUMBER = re.compile(@"^\s*v\d+ = ((?:\(\w+\))*-?[\d.]+\w*);$");
+    static readonly bool LIVES = (Environment.GetEnvironmentVariable("RC_OFF") ?? "").Split(',').Contains("lives");
     /// <summary>definitions of v that reach the entry of every node (-1 = the value at the entry)</summary>
     // rcalt.py:1368
     public static (Lst<Set<long>> inn, Lst<bool> de) reaching(Flow fl, string v) {
@@ -1801,6 +1813,13 @@ public static partial class rcalt {
         if (n > 1) M.Add(("exit", "share returns", shares));
         if (g > 1) M.Add(("guard", "guards everywhere", guards));
         M.Extend(rcways.alternatives(s, t));
+        M.Extend(armobjects(s));
+        M.Extend(indexes(s));
+        M.Extend(objectsteps(s));
+        if (Environment.GetEnvironmentVariable("RCALT_later") != "0") foreach (var (n1, f1) in sinks(s)) M.Add(("later", n1, f1));
+        if (Environment.GetEnvironmentVariable("RCALT_home") != "0") foreach (var (n1, f1) in homes(s)) M.Add(("home", n1, f1)); if (Environment.GetEnvironmentVariable("RCALT_home") != "0") foreach (var (n1, f1) in sameplaces(s)) M.Add(("same", n1, f1)); foreach (var (n1, f1) in closings(s)) M.Add(("close", n1, f1));
+        M.Extend(rcvec.alternatives(s)); M.Extend(rcflt.alternatives(s)); M.Extend(rcint.alternatives(s)); M.Extend(rcmemo.alternatives(s));                                                                  // packed vectors (RC_VECFORMS=0 off)
+        foreach (var (n1, f1) in rcuninl.steps(s)) M.Add(("body", n1, f1));                               // the inliner undone from the program's own functions
         foreach (string x in rcloop.places(s)) {
             M.Add(("count", "count " + x.Cut(null, 50), rcloop.counted(x)));
             M.Add(("count", $"count {x.Cut(null, 50)}, address first", rcloop.counted(x, true)));
@@ -1828,6 +1847,7 @@ public static partial class rcalt {
                 foreach (string v in once(NAMES.findall(m.g(2)))) if (v != m[1]) M.Add(("own", $"own {m[1]} {v}", own(m.g(1), v)));
         }
         M.Add(("known", "known all", o => knowns(o) is var r && !ReferenceEquals(r, o) ? r : null));
+        M.Extend(testedsteps(s));
         foreach (var (v, k) in splits(s)) M.Add(("apart", $"apart {v} #{k}", apart(v, k)));
         n = ones(s).Count;
         if (n > 1 || n != 0 && any(s.body, x => x.Contains("_Interlocked"))) {

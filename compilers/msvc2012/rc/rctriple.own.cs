@@ -102,10 +102,61 @@ public static partial class rctriple {
     /// <summary>the operands of the call whose bracket opens at i</summary>
     static (int m, int e) operands(string x, int i) { int d = 0, m = -1; for (int j = i; j < x.Length; j++) { if (x[j] is '(' or '[') d++; else if (x[j] is ')' or ']') { if (--d == 0) return (m, j); } else if (x[j] == ',' && d == 1 && m < 0) m = j; } return (-1, -1); }
 
+    /// <summary>every way to turn loose floats into statements over points (operators), and every way to write the class</summary>
+    static readonly string[] KINDS = ["c", "p", "l", "cv", "pv", "lv", "ck", "pk", "lk"], WAYS = [.. STYLES, .. KINDS.Where(k => !k.Contains('v')).SelectMany(k => new[] { k + "m", k + "mr" })];
+    /// <summary>the texts with statements over points, one for each way to write the class; none when the function calculates with too few points</summary>
+    public static List<(string style, rcread.Src s)> ways(rcread.Src s) {
+        if (operators(s, "cmr") is not { } o || o.body.Sum(x => re.compile(@"v3_\w+\(|\*\(V3\*\)").finditer(x).Count()) < 4) return []; var had = new HashSet<string>(); return WAYS.Where(w => w.Contains('m')).Select(w => (w, operators(s, w)!)).Where(x => x.Item2 is not null && had.Add(x.Item2.text())).ToList();
+    }
+    static readonly Rx MADE3 = re.compile(@"^(.+?) = v3_(add|sub|mul|div)\("), TO3 = re.compile(@"^v3_(add|sub|mul|div)to\(");
+    /// <summary>the same text with the class written another way</summary>
+    static rcread.Src? restyled(rcread.Src s, string style) { var o = s.copy(); int i = o.head.ToList().FindIndex(h => h.StartsWith("struct V3 {")); if (i < 0) return null; o.head = new(o.head.Where(h => !h.StartsWith("struct V3 {") && !OWN3.Has(h))); int at = i; foreach (string d in Ops.header(style).Split('\n')) o.head.Insert(at++, d); return o; }
+    static readonly Rx OWN3 = re.compile(@"^static __forceinline (?:V3|void|f4) v3_\w+\(");
+    static string member3(string e, int k) => e.StartsWith("*(V3*)") ? $"(*(V3*){e[6..]}).o{k}" : $"{e}.o{k}";
+    /// <summary>a dot product written out over the members; an operand that is itself a calculation stays a call</summary>
+    static string? bymember(string a, string b) => a.StartsWith("v3_") || b.StartsWith("v3_") ? null : "(" + string.Join(" + ", new[] { 0, 4, 8 }.Select(k => $"{member3(a, k)} * {member3(b, k)}")) + ")";
+    /// <summary>the places of three floats a line reads</summary>
+    static IEnumerable<string> PLACES3(string x) {
+        for (int i = x.IndexOf("*(V3*)"); i >= 0; i = x.IndexOf("*(V3*)", i + 6)) { if (i + 6 >= x.Length || x[i + 6] != '(') continue; int e = close(x, i + 6) + 1; string rest = x[e..]; if (i == 0 && rest.StartsWith(" = ") || i > 0 && x[..i].EndsWith("to(") || i > 0 && x[..i].EndsWith("tov(") || rest.StartsWith(").o") && x.StartsWith("(") && i == 1) continue; yield return x[i..e]; }
+    }
+    /// <summary>`V3 c = *p;` once, c at every later use: an object of the source that holds the point; GoptOptimizeInstr 1005a7a0 gives equal loads one temporary only until something is stored, and the temporary is a candidate of another kind</summary>
+    static rcread.Src? held(rcread.Src s, string e) {
+        int i = s.body.ToList().FindIndex(x => PLACES3(x).Contains(e)); if (i < 0) return null; int at = i; while (at > 0 && (s.body[at].StartsWith("}") || s.body[at].StartsWith("while ") || s.body[at].StartsWith("for "))) at--; var o = s.copy(); string v = o.@new(); o.decl.Add($"V3 {v};");
+        for (int k = i; k < o.body.Count; k++) { string x = o.body[k]; if (!PLACES3(x).Contains(e)) continue; int q = x.StartsWith(e) || x.StartsWith("v3_") && x.IndexOf('(') is var w && x[(w + 1)..].StartsWith(e) && TO3.Has(x) ? x.IndexOf(e) + e.Length : 0; o.body[k] = x[..q] + x[q..].Replace(e, v); } o.body.Insert(at, $"{v} = {e};"); return o;
+    }
+    /// <summary>the point read at its place at every use</summary>
+    static rcread.Src? unheld(rcread.Src s, string line) {
+        if (WHOLE3.match(line) is not { } m) return null; string v = m.g(1); var r = word(v); int i = s.body.ToList().IndexOf(line); if (i < 0 || Enumerable.Range(0, s.body.Count).Any(k => k != i && r.Has(s.body[k]) && (s.body[k].StartsWith(v) || TO3.Has(s.body[k]) && s.body[k].Contains($"({v},") || s.body[k].Contains("&" + v)))) return null;
+        var o = s.copy(); o.body = new(s.body.Where((_, k) => k != i).Select(x => new Rx($@"\b{v}\.o(\d+)\b").sub(q => $"({m.g(2)}).o{q.g(1)}", x)).Select(x => r.sub(_ => m.g(2), x))); o.decl = new(o.decl.Where(d => d != $"V3 {v};")); return o;
+    }
+    static readonly Rx FROM3 = re.compile(@"^(?:\*\(V3\*\)&)?(v\d+) = (?:v3_\w+\()?(?:\*\(V3\*\)&)?(v\d+)[,;)]");
+    /// <summary>two objects of the frame, one of them set from the other</summary>
+    static List<(string a, string b)> kin(rcread.Src s) => s.body.Select(x => FROM3.match(x)).Where(m => m is not null && m.g(1) != m.g(2)).Select(m => string.CompareOrdinal(m!.g(1), m.g(2)) < 0 ? (m.g(1), m.g(2)) : (m.g(2), m.g(1))).Distinct().Where(q => new[] { q.Item1, q.Item2 }.All(v => s.decl.Any(d => d == $"V3 {v};" || d == $"U_{v} {v};") || s.body.Contains($"V3 {v};"))).ToList();
+    /// <summary>Two objects are one: the members of an object whose address goes to a call live in registers between the calls (RewriteAsGlobregs 100e1f70, ItfBuildCallInterf 100d0d40), and the bytes show a second one; and `d *= s` leaves the old and the new value in different registers</summary>
+    static rcread.Src? merged(rcread.Src s, string a, string b) {
+        bool cell(string v) => s.decl.Contains($"U_{v} {v};"); int rank(string v) => cell(v) ? 3 : s.decl.Contains($"V3 {v};") ? 2 : s.body.Contains($"V3 {v};") ? 1 : 0; if (cell(a) && cell(b) || rank(a) == 0 || rank(b) == 0) return null; if (rank(a) > rank(b)) (a, b) = (b, a);       // a goes, b stays
+        var o = s.copy(); var member = re.compile($@"\b{a}\.o(\d+)\b"); var taken = re.compile($@"&{a}\b(?!\.)"); var name = word(a); string all = cell(b) ? $"*(V3*)&{b}" : b; var B = new Lst<string>();
+        foreach (string x in o.body) { if (x == $"V3 {a};") continue; string y = name.sub(all, taken.sub($"&{b}", member.sub($"{b}.o$1".Replace("$1", "\\1"), x))); if (WHOLE3.match(y) is { } w && w.g(1) == w.g(2)) continue; if (y != x && MADE3.match(y) is { } m && operands(y, (int)m.end() - 1) is { m: > 0 } q && y[(int)m.end()..q.m] == m.g(1) && y[(q.e + 1)..] == ";") y = $"v3_{m.g(2)}to({m.g(1)}, {y[(q.m + 2)..q.e]});"; B.Add(y); }
+        o.body = B; o.decl = new(o.decl.Where(d => d != $"V3 {a};")); return o;
+    }
+    /// <summary>`d = a + b` as `d = a; d += b`: the operator that changes its left side (only one line, or all)</summary>
+    static rcread.Src? inplaced(rcread.Src s, string? only) {
+        var B = new Lst<string>(); bool any = false; foreach (string x in s.body) { if (MADE3.match(x) is { } m && (only is null || x == only) && operands(x, (int)m.end() - 1) is { m: > 0 } q && x[(q.e + 1)..] == ";" && !x[(q.m + 1)..q.e].Contains(m.g(1))) { B.Add($"{m.g(1)} = {x[(int)m.end()..q.m]};"); B.Add($"v3_{m.g(2)}to({m.g(1)}, {x[(q.m + 2)..q.e]});"); any = true; } else B.Add(x); }
+        if (!any) return null; var o = s.copy(); o.body = B; return o;
+    }
+    /// <summary>`d = a; d += b` as `d = a + b`</summary>
+    static rcread.Src? joined(rcread.Src s, string? only) {
+        var B = new Lst<string>(); bool any = false; foreach (string x in s.body) {
+            if (B.Count > 0 && TO3.match(x) is { } m && (only is null || x == only) && operands(x, (int)m.end() - 1) is { m: > 0 } q && x[(int)m.end()..q.m] is var d && B[^1].StartsWith(d + " = ") && WHOLE3.match(B[^1]) is { } w) { B[^1] = $"{d} = v3_{m.g(1)}({w.g(2)}, {x[(q.m + 2)..q.e]});"; any = true; } else B.Add(x);
+        }
+        if (!any) return null; var o = s.copy(); o.body = B; return o;
+    }
+
     /// <summary>steps in a text with operators: the other operand first, an operand by value (a copy of its own, made by the caller), a copy member by member, an object in the block that uses it.  They stand for what the class of the
     /// program looked like and leave no other trace than order and registers, so each is a trial</summary>
     static Lst<(string, string, Func<rcread.Src, rcread.Src?>)> opsteps(rcread.Src s) {
-        var M = new Lst<(string, string, Func<rcread.Src, rcread.Src?>)>(); if (!s.head.Any(h => h.StartsWith("struct V3 {"))) return M;
+        var M = new Lst<(string, string, Func<rcread.Src, rcread.Src?>)>(); if (!s.head.Any(h => h.StartsWith("struct V3 {"))) { foreach (string y in WAYS) { string style = y; M.Add(("points", "points " + style, t => operators(t, style))); } return M; }
+        foreach (string y in KINDS) { string style = y; M.Add(("class", "class " + style, t => restyled(t, style))); }
         rcread.Src with(rcread.Src t, int i, string x) { var o = t.copy(); o.body[i] = x; return o; }
         rcread.Src? nth(rcread.Src t, string line, int n, Func<string, string, string, string?> f) {
             int i = t.body.ToList().IndexOf(line); if (i < 0) return null; int k = 0; foreach (var m in CALL3.finditer(line)) if (k++ == n) { var (c, e) = operands(line, (int)m.end() - 1); if (c < 0) return null; return f(m.g(1), line[(int)m.end()..c], line[(c + 2)..e]) is { } z ? with(t, i, line[..(int)m.start()] + z + line[(e + 1)..]) : null; }
@@ -115,6 +166,9 @@ public static partial class rctriple {
         static string? value(string c, string a, string b) => c switch { "dot" or "dotr" => $"v3_dotv({a}, {b})", "dotv" => $"v3_dotr({a}, {b})", "add" or "sub" or "addto" or "subto" => $"v3_{c}v({a}, {b})", "addv" or "subv" or "addtov" or "subtov" => $"v3_{c[..^1]}({a}, {b})", _ => null };
         static string? swap(string c, string a, string b) => c is "dot" or "dotv" or "dotr" or "add" or "each" ? $"v3_{c}({b}, {a})" : null;
         M.Add(("ops", "ops all dots by value", t => everywhere(t, (c, a, b) => c.StartsWith("dot") ? value(c, a, b) : null))); M.Add(("ops", "ops all dots swapped", t => everywhere(t, (c, a, b) => c.StartsWith("dot") ? swap(c, a, b) : null))); M.Add(("ops", "ops all sums by value", t => everywhere(t, (c, a, b) => c.StartsWith("dot") ? null : value(c, a, b))));
+        foreach (string e in s.body.SelectMany(PLACES3).GroupBy(e => e).Where(g => g.Count() > 1).Select(g => g.Key).ToList()) M.Add(("hold", $"hold {e}", t => held(t, e))); foreach (string x in s.body.Distinct().ToList()) if (WHOLE3.match(x) is { } h && s.decl.Contains($"V3 {h.g(1)};") && h.g(2).StartsWith("*(V3*)")) M.Add(("hold", $"hold not {x.Cut(0, 60)}", t => unheld(t, x)));
+        M.Add(("ops", "ops all dots by members", t => everywhere(t, (c, a, b) => c.StartsWith("dot") ? bymember(a, b) : null)));
+        foreach (var (a, b) in kin(s)) M.Add(("one", $"one object {a} {b}", t => merged(t, a, b))); M.Add(("inplace", "inplace all", t => inplaced(t, null))); M.Add(("inplace", "inplace none", t => joined(t, null))); foreach (string line in s.body.Distinct()) { string l = line; if (MADE3.Has(line)) M.Add(("inplace", $"inplace {line.Cut(0, 60)}", t => inplaced(t, l))); if (TO3.Has(line)) M.Add(("inplace", $"inplace not {line.Cut(0, 60)}", t => joined(t, l))); }
         foreach (string line in s.body.Distinct()) {
             int n = 0; foreach (var m in CALL3.finditer(line)) { int k = n++; string x = line, w = $"{m.g(1)} {k} in {line.Cut(0, 60)}"; if (value(m.g(1), "", "") is not null) M.Add(("ops", "ops by value " + w, t => nth(t, x, k, value))); if (swap(m.g(1), "", "") is not null) M.Add(("ops", "ops swap " + w, t => nth(t, x, k, swap))); }
             if (WHOLE3.match(line) is { } c && !c.g(1).Contains(" = ")) foreach (string order in new[] { "048", "840" }) {

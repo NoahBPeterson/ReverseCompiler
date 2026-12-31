@@ -162,7 +162,8 @@ public static class NColBlockInfo {
         }
     }
     static string bits(Mem m, long at) { long s = m.u32(at); if (s == 0) return "none"; long w = m.u32(s); return string.Join(",", Enumerable.Range(0, (int)m.T(0xf690)).Where(i => (m.u32(w + (i >> 5) * 4) >> (i & 31) & 1) != 0)); }
-    static void dense(Mem m, long at, IEnumerable<int> what) { int n = m.blocks().Count(); long s = m.alloc(8), w = m.alloc((n + 63) / 64 * 8); m.w32(s, w); m.w32(s + 4, (long)n << 8 | 2); foreach (int j in what) m.w32(w + (j >> 5) * 4, m.u32(w + (j >> 5) * 4) | 1L << (j & 31)); m.w32(at, s); }
+    /// <summary>a set of block numbers as the compiler keeps it: the size and a kind, then the bits</summary>
+    static void dense(Mem m, long at, ulong[] bits, int n) { long s = m.alloc(8), w = m.alloc((n + 63) / 64 * 8); m.w32(s, w); m.w32(s + 4, (long)n << 8 | 2); for (int k = 0; k < bits.Length; k++) if (bits[k] != 0) { m.w32(w + k * 8, (long)(bits[k] & 0xffffffff)); m.w32(w + k * 8 + 4, (long)(bits[k] >> 32)); } m.w32(at, s); }
     public static void run(Mem m) {
         if (m.T(0xdcf4) == 0) { m.hit("allocator without the optimizer"); FlowGraph.minimal(m); FlowGraph.number(m); }          // functions made for destructors (EhMdGenFunclet)
         else { FlowGraph.build(m); FlowGraph.reorder(m, true); FlowGraph.single(m); zones(m); if (pads(m, new Zone(m, m.T(0xf6ac)))) { FlowGraph.number(m); FlowGraph.dominators(m); } reachable(m); after(m); }
@@ -212,14 +213,16 @@ public static class NColBlockInfo {
     }
     /// <summary>LgFindReachableGraph 100834d0 (16.8): from which blocks each block can be reached</summary>
     static void reachable(Mem m) {
-        var B = m.blocks().ToList(); var S = B.Select((_, i) => new HashSet<int> { i }).ToArray(); for (bool more = true; more;) { more = false; for (int i = 0; i < B.Count; i++) { int n = S[i].Count; foreach (var a in B[i].from()) S[i].UnionWith(S[(int)a.from.id]); more |= S[i].Count != n; } }
-        for (int i = 0; i < B.Count; i++) dense(m, B[i].p + 0xa8, S[i]);
+        var B = m.blocks().ToList(); int n = B.Count, z = (n + 63) / 64; var F = B.Select(b => b.from().Select(a => (int)a.from.id).ToArray()).ToArray(); var S = new ulong[n][]; for (int i = 0; i < n; i++) (S[i] = new ulong[z])[i >> 6] = 1UL << (i & 63);
+        for (bool more = true; more;) { more = false; for (int i = 0; i < n; i++) { var s = S[i]; foreach (int f in F[i]) { var o = S[f]; for (int k = 0; k < z; k++) if ((o[k] & ~s[k]) != 0) { s[k] |= o[k]; more = true; } } } }
+        for (int i = 0; i < n; i++) dense(m, B[i].p + 0xa8, S[i], n);
     }
     /// <summary>FgFindPostDominators 1006ebd0 (16.8): the blocks every way from here to the last block of the list passes; ways that never get there do not count</summary>
     static void after(Mem m) {
-        var B = m.blocks().ToList(); int n = B.Count; bool gets(int i) => (m.u32(m.u32(m.u32(B[n - 1].p + 0xa8)) + (i >> 5) * 4) >> (i & 31) & 1) != 0; var all = Enumerable.Range(0, n); var S = B.Select((_, i) => i < n - 1 && gets(i) ? all.ToHashSet() : new HashSet<int> { i }).ToArray();
-        for (bool more = true; more;) { more = false; for (int i = n - 2; i >= 0; i--) { var s = all.ToHashSet(); foreach (var a in B[i].to()) s.IntersectWith(S[(int)a.to.id]); s.Add(i); if (!s.SetEquals(S[i])) { S[i] = s; more = true; } } }
-        for (int i = 0; i < n; i++) { S[i].Remove(i); dense(m, B[i].p + 0xa0, S[i]); }
+        var B = m.blocks().ToList(); int n = B.Count, z = (n + 63) / 64; long w = m.u32(m.u32(B[n - 1].p + 0xa8)); bool gets(int i) => (m.u32(w + (i >> 5) * 4) >> (i & 31) & 1) != 0; var F = B.Select(b => b.to().Select(a => (int)a.to.id).ToArray()).ToArray();
+        ulong[] all() { var a = new ulong[z]; Array.Fill(a, ulong.MaxValue); if ((n & 63) != 0) a[z - 1] = (1UL << (n & 63)) - 1; return a; } var S = new ulong[n][]; for (int i = 0; i < n; i++) if (i < n - 1 && gets(i)) S[i] = all(); else (S[i] = new ulong[z])[i >> 6] = 1UL << (i & 63);
+        for (bool more = true; more;) { more = false; for (int i = n - 2; i >= 0; i--) { var s = all(); foreach (int f in F[i]) for (int k = 0; k < z; k++) s[k] &= S[f][k]; s[i >> 6] |= 1UL << (i & 63); if (!s.AsSpan().SequenceEqual(S[i])) { S[i] = s; more = true; } } }
+        for (int i = 0; i < n; i++) { S[i][i >> 6] &= ~(1UL << (i & 63)); dense(m, B[i].p + 0xa0, S[i], n); }
     }
 }
 

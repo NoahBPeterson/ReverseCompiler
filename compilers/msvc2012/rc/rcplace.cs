@@ -1,545 +1,124 @@
-/// <summary>rcplace - where to put how many unused locals so that the operand lists come out as in the game.
-///
-/// The optimizer orders the operands of commutative operations by a key whose low part is a hash of SYMBOL NUMBERS
-/// (rcchain). A symbol number is a pool slot handed out in allocation order (rcpool), and the compiler numbers a
-/// function's locals in the order of their FIRST USE in the statement stream (measured 2026-12-22, runs/probe/
-/// order.cpp: declared a, b, c and used c, b, a -> numbered c, b, a; parameters first). So an unused local placed
-/// before a statement takes the next number there and moves every later one. Inside an inlined helper it is numbered
-/// once per expansion, when that expansion is read.
-///
-/// rcnum handles one block at one place. This tool handles every statement of the draft as a place:
-///   1. one compile with a named marker local before every statement gives the allocation event(s) of each place,
-///   2. the pool replay gives the symbol numbers for any count at any place,
-///   3. the sort model gives the operand lists that turn round (the expression optimizer's last sort: it alone decides
-///      the emitted order, measured with the forced-order oracle on MovieImpl::Advance, 2026-12-22),
-///   4. all settings (place x count) fall into a few thousand DISTINCT outcomes (Advance: 376,832 settings -> 1,737),
-///   5. the outcomes are ranked with the oracle's sensitivity table (rcflip ADDR single -> runs/flip/ADDR.json:
-///      the rows each list costs or repairs when forced alone; first-order sum) and compiled best first,
-///   6. the best compiled plan becomes the base and one more block is searched on top of it (--depth).
-///
-///   rcplace ADDR [--src F] [--fn NAME] pos                       the places and their allocation events
-///   rcplace ADDR [--src F] [--fn NAME] [--table JSON] solve [--nmax 2048] [--depth 2] [--budget 240] [--out F]
-/// Without a sensitivity table the outcomes that turn the fewest lists are compiled first. Every compiled plan is
-/// kept in runs/place/ADDR.json.</summary>
+using System; using System.Linq; using System.Collections.Generic;
+
+/// <summary>Level 1 of the way back, place by place.  The text's machine code and the program's are paired by what they calculate (rcrun.partners); what is left over, and every value that is cut differently (rcrun.cuts), is one place that was decided in front of the register allocator (NColor 10066390).
+/// Registers, the frame and the order do not count.  So a right change removes its place and touches no other one: changes of different places are judged each for itself and written in together.  From the bytes alone</summary>
 public static partial class rcplace {
-    const string DOC = """
-        rcplace - where to put how many unused locals so that the operand lists come out as in the game.
-
-        The optimizer orders the operands of commutative operations by a key whose low part is a hash of SYMBOL NUMBERS
-        (rcchain). A symbol number is a pool slot handed out in allocation order (rcpool), and the compiler numbers a
-        function's locals in the order of their FIRST USE in the statement stream (measured 2026-12-22, runs/probe/
-        order.cpp: declared a, b, c and used c, b, a -> numbered c, b, a; parameters first). So an unused local placed
-        before a statement takes the next number there and moves every later one. Inside an inlined helper it is numbered
-        once per expansion, when that expansion is read.
-
-        rcnum handles one block at one place. This tool handles every statement of the draft as a place:
-          1. one compile with a named marker local before every statement gives the allocation event(s) of each place,
-          2. the pool replay gives the symbol numbers for any count at any place,
-          3. the sort model gives the operand lists that turn round (the expression optimizer's last sort: it alone decides
-             the emitted order, measured with the forced-order oracle on MovieImpl::Advance, 2026-12-22),
-          4. all settings (place x count) fall into a few thousand DISTINCT outcomes (Advance: 376,832 settings -> 1,737),
-          5. the outcomes are ranked with the oracle's sensitivity table (rcflip ADDR single -> runs/flip/ADDR.json:
-             the rows each list costs or repairs when forced alone; first-order sum) and compiled best first,
-          6. the best compiled plan becomes the base and one more block is searched on top of it (--depth).
-
-          rcplace ADDR [--src F] [--fn NAME] pos                       the places and their allocation events
-          rcplace ADDR [--src F] [--fn NAME] [--table JSON] solve [--nmax 2048] [--depth 2] [--budget 240] [--out F]
-        Without a sensitivity table the outcomes that turn the fewest lists are compiled first. Every compiled plan is
-        kept in runs/place/ADDR.json.
-
-        """;
-    public static readonly Rx PMARK = re.compile(@"^__kqp(\d+)$");
-    public static readonly string FLIPS = rcpath.in_project("runs/flip");
-    public static readonly string PLACE = rcpath.in_project("runs/place");
-    public static readonly Lst<long> PROBES = [1, 31, 32, 33, 64, 1023, 1024, 1025];      // counts that tell two allocation points apart
-
-    // rcplace.py:42
-    public static string sha(string src) => sha1(src).Cut(0, 16);
-
-    static string indent(string l) => l.Cut(0, l.Length - l.LStrip().Length);
-
-    /// <summary>the source with one named marker local before each of the given (0-based) lines</summary>
-    // rcplace.py:46
-    public static string mark_lines(string src, IEnumerable<long> lines) {
-        var L = src.SplitBy("\n");
-        foreach (long i in sorted(new Set<long>(lines), reverse: true)) {
-            string ind = indent(L[i]);
-            L.Insert(i, F("%sint __kqp%d = 0; (void)__kqp%d;", ind, i, i));
+    static readonly bool SAY = env("RC_PLACESAY") == "1", DEEP = env("RC_PLACEDEEP") != "0", FRAMES = env("RC_PLACEFRAMES") != "0", LAZY = env("RC_PLACELAZY") != "0"; static readonly int DEPTH = (int)int64(env("RC_PLACEDEPTH") ?? "3"), WIDTH = (int)int64(env("RC_PLACEWIDTH") ?? "4");
+    public sealed class State { public Dictionary<string, int> cuts = []; public long rows; public int all, elsewhere, frame; public ulong code; public bool? sound; }
+    public sealed class Work(long va, long size, Lst<string> fl, string first) {
+        public readonly rcrun.Against ask = new(va, size, first); public readonly Dictionary<string, State?> known = []; public int n, again; readonly Dictionary<ulong, State?> seen = []; public readonly System.Diagnostics.Stopwatch cl = new(), run = new(), list = new();
+        /// <summary>a text judged already whose bytes are the wanted ones; the walk may have had no time left to take it</summary>
+        /// <summary>does the text still do what the program does (rcrun.Against.keeps: the seeds in which the first text did)?  Asked before a text is taken; one that does not is judged no more</summary>
+        public bool sound(string t) {
+            if (known.GetValueOrDefault(t) is not { } k) return false; if (k.rows == 0) return true; if (k.sound is { } b) return b; if (!begun) { begun = true; if (rcbatch.run([(0L, first, va, size)], fl)[0L] is { obj: not null } r0) ask.begin(r0.obj, r0.name!); }
+            bool s = rcbatch.run([(0L, t, va, size)], fl)[0L] is { obj: not null } r && ask.keeps(r.obj, r.name!); k.sound = s; if (!s) { known[t] = null; refused++; } return s;
         }
-        return "\n".Join(L);
-    }
-
-    /// <summary>plan = {0-based line: count} -> the source with COUNT unused locals before each line (sortcheck's form)</summary>
-    // rcplace.py:55
-    public static string pads_at(string src, Dict<long, long> plan) {
-        var L = src.SplitBy("\n");
-        Lst<long> ids = new(re.findall(@"\b__kq(\d+)\b", src).Select(x => int64(x)));
-        long q = on(ids) ? max(ids) + 1 : 0;
-        foreach (long i in sorted(plan.Keys, reverse: true)) {
-            long n = plan[i];
-            if (n <= 0) continue;
-            string ind = indent(L[i]);
-            L.SetCut(i, i, new Lst<string>(range(n).Select(k => F("%sint __kq%d = 0; (void)__kq%d;", ind, q + k, q + k))));
-            q += n;
-        }
-        return "\n".Join(L);
-    }
-
-    /// <summary>the recorded sorts of one kind (mode) as the model reads them: roots: the lists whose order can depend on symbol numbers, final: the last one of each unit, need: the records they are computed from,
-    /// ids: the structure of every record (rcflip.structure), unit: structure -> its final list</summary>
-    public sealed class Part {
-        public string mode = ""; public Lst<rcchain.Rec> recs = []; public Lst<rcchain.Node> G = []; public Lst<long> mk0 = [], roots = [], final = [], need = [];
-        public Lst<string> ids = []; public Dict<string, long> unit = new();
-    }
-    /// <summary>a compiled plan: rows that differ (null: it did not compile), {line: count}, the predicted change, number of lists turned</summary>
-    public sealed class Tried { public long? rows; public Dict<long, long> plan = new(); public long pred, lists; }
-
-    static Obj planobj(Dict<long, long> plan) => new(plan.Items.Select(q => (str(q.k), (Val)q.v)));
-
-    // rcplace.py:70
-    public partial class Model {
-        public Action<string> say; public string addr, src; public Lst<string> flags; public string? fn, name;
-        public Lst<(string k, long cls, long num, long ph, long n)> ev; public Lst<string?> nm;
-        public rcpool.Layout L; public rcpool.Fast F;
-        public Lst<Part> parts = []; public Lst<long> sids;
-        public Dict<long, Lst<long>>? places; public bool? exact;
-        public Lst<(Lst<long> es, long ln)>? _points;
-        public Dict<(long, string, string), Dict<Set<(long pi, long i)>, (long d, long ln)>>? _outs;
-
-        // rcplace.py:71
-        public Model(string addr, string? src = null, Lst<string>? flags = null, string? fn = null, Lst<string>? modes = null, Action<string>? say = null) {
-            modes ??= ["lw"];
-            this.say = say ??= s => print(s);
-            this.addr = Fmt.F("0x%x", int64(addr, 16));
-            string? dsrc = null; Lst<string>? dfl = null;
-            try {
-                (dsrc, dfl) = rcwhy.draft_of(this.addr);
-            } catch (Exception e) when (e is not SystemExit) {
+        bool begun; public int refused;
+        public string? exact() => known.FirstOrDefault(q => q.Value is { rows: 0 }).Key;
+        public void judge(IEnumerable<string> T) {
+            foreach (var part in T.Where(t => !known.ContainsKey(t)).Distinct().ToList().Chunk(80)) {
+                foreach (string t in part) known[t] = null; cl.Start(); var R = rcbatch.run(new(part.Select((t, i) => ((Val)(long)i, t, va, size))), fl); cl.Stop(); n += part.Length; run.Start();
+                for (int i = 0; i < part.Length; i++) if (R.TryGet((long)i, out var r) && r is not null && r.obj is not null && rcread.dist(r) < 1 << 20) {
+                    ulong own = same(r.obj, r.name!); if (seen.TryGetValue(own, out var old)) { known[part[i]] = old; again++; continue; } if (ask.cuts(r.obj, r.name!) is not { } C) { seen[own] = null; continue; } var s = new State { rows = rcread.dist(r), elsewhere = ask.elsewhere, code = hash(r.O!), frame = misplaced(r)?.wrong ?? 0 }; if (s.rows > 0) foreach (var c in C) s.cuts[c.id] = s.cuts.GetValueOrDefault(c.id) + c.weight; s.all = s.cuts.Values.Sum(); known[part[i]] = seen[own] = s; }
+                run.Stop();
             }
-            this.src = on(src) ? src! : dsrc!;
-            this.flags = new(on(flags) ? flags! : dfl!);
-            if (fn is null)
-                try {
-                    fn = rcbase.target_name(this.addr, this.src);
-                } catch (Exception e) when (e is not SystemExit) {
-                    fn = null;
-                }
-            this.fn = fn;
-            double t0 = time();
-            (name, ev, nm, _) = rcalloc.records_named(this.src, this.flags, fn);
-            if (!on(ev)) throw new ValueError(Fmt.F("no allocation record for %s", fn));
-            L = new(ev);
-            F = new(L);
-            foreach (string mode in modes) {
-                var (cname, recs, _) = rcchain.records(this.src, this.flags, name, false, mode);
-                if (!on(recs)) continue;
-                var (G, mk0, _) = rcchain.build(recs, mode);
-                var roots = rcchain.movable(G, mk0);
-                // units over the optimizer passes (same structure, rcflip.structure); the last instance of a unit is
-                // its final order
-                var ids = rcflip.structure(recs);
-                Dict<string, long> last = new();
-                foreach (long i in roots) {
-                    var r = recs[i];
-                    string u = ids[i];
-                    if (!last.TryGet(u, out long j) || cmp((r.ps, i), (recs[j].ps, j)) >= 0) last[u] = i;
-                }
-                var final = sorted(new Set<long>(last.Values));
-                parts.Add(new() { mode = mode, recs = recs, G = G, mk0 = mk0, roots = roots, final = final,
-                    need = rcchain.closure(G, final), ids = ids, unit = new(final.Select(i => (ids[i], i))) });
-            }
-            sids = _sids(enumerate(parts).SelectMany(q => q.x.need.Select(i => (q.i, i))), closed: true);
-            places = null;
-            exact = null;
-            say(Fmt.F("%s %s: %d allocation events; %s (%.0f s)",
-                this.addr, (on(name) ? name! : "?").Cut(0, 50), ev.Count,
-                ", ".Join(parts.Select(P => Fmt.F("%s %d lists (%d final)", P.mode, P.roots.Count, P.final.Count))),
-                time() - t0));
-        }
-
-        // ---- helpers
-        /// <summary>symbol numbers the records in items read (items = [(part, record)])</summary>
-        // rcplace.py:129
-        public Lst<long> _sids(IEnumerable<(long pi, long i)> items, bool closed = false) {
-            Set<long> @out = [];
-            foreach (var (pi, i) in items)
-                foreach (var o in parts[pi].recs[i].ops)
-                    foreach (var x in new[] { o, o.@base, o.index })
-                        if (x is not null && x.sid is long s) @out.Add(s);
-            return sorted(@out);
-        }
-
-        /// <summary>a cheap evaluator for some final lists only: roots = [(part, record)] -> f(inserts) = those that turn</summary>
-        // rcplace.py:139
-        public Func<Lst<(long cls, long count, long at)>, Set<(long pi, long i)>> subset(IEnumerable<(long pi, long i)> roots) {
-            Dict<long, Lst<long>> by = new(() => []);
-            foreach (var (pi, i) in roots) by[pi].Add(i);
-            Dict<long, Lst<long>> need = new(by.Items.Select(q => (q.k, rcchain.closure(parts[q.k].G, q.v))));
-            var sids = _sids(need.Items.SelectMany(q => q.v.Select(i => (q.k, i))));
-
-            Set<(long pi, long i)> f(Lst<(long cls, long count, long at)> ins) {
-                if (!on(ins)) return [];
-                var @new = F.numbers(ins, want: sids);
-                long ren(long s) => @new.Get(s, s);
-                Set<(long pi, long i)> @out = [];
-                foreach (var (pi, rs) in by.Items) {
-                    var P = parts[pi];
-                    var got = rcchain.whatif(P.G, P.mk0, need[pi], rs, ren);
-                    @out.Update(got.Keys.Select(i => (pi, i)));
-                }
-                return @out;
-            }
-            return f;
-        }
-
-        /// <summary>every final list that a set of inserts [(class, count, event)] turns round -> {(part, record)}</summary>
-        // rcplace.py:160
-        public Set<(long pi, long i)> flips(Lst<(long cls, long count, long at)> ins) {
-            if (!on(ins)) return [];
-            var @new = F.numbers(ins, want: sids);
-            long ren(long s) => @new.Get(s, s);
-            Set<(long pi, long i)> @out = [];
-            foreach (var (pi, P) in enumerate(parts)) {
-                var got = rcchain.whatif(P.G, P.mk0, P.need, P.final, ren);
-                @out.Update(got.Keys.Select(i => (pi, i)));
-            }
-            return @out;
-        }
-
-        // rcplace.py:172
-        public string text(long pi, long i) {
-            var P = parts[pi];
-            return Fmt.F("%s %s", P.mode, rcchain.rtext(P.recs[i], P.G[i]));
-        }
-
-        // ---- the places
-        static readonly Rx MARKNAME = re.compile(@"__kqp(\d+)"), ERRLINE = re.compile(@"\((\d+)\)\s*:\s*(?:fatal )?error");
-
-        /// <summary>-> {0-based source line: (allocation events in the UNMARKED stream)}; one traced compile</summary>
-        // rcplace.py:177
-        public Dict<long, Lst<long>> find_places() {
-            if (this.places is not null) return this.places;
-            var L = src.SplitBy("\n");
-            var cand = rcbase.code_lines(L);
-            Lst<string> fl = [.. flags.Where(f => f != "/w"), "/w"];
-            string? msrc = null; bool compiled = false;
-            foreach (long _ in range(6)) {
-                msrc = mark_lines(src, cand);
-                var c = rccl.compile_text(msrc, fl);
-                if (c.rc == 0) {
-                    compiled = true;
-                    break;
-                }
-                string @out = c.@out ?? "";
-                Set<long> bad = new(MARKNAME.findall(@out).Select(x => int64(x)));
-                if (!on(bad)) {
-                    // error lines of the marked file -> the markers next to them
-                    var order = sorted(cand);
-                    Dict<long, long> at = new(enumerate(order).Select(q => (q.x + q.i, q.x)));          // marked line index -> candidate
-                    foreach (var m in ERRLINE.finditer(@out)) {
-                        long n = int64(m.g(1)) - 1;
-                        foreach (long x in range(n - 2, n + 3))
-                            if (at.Has(x)) bad.Add(at[x]);
-                    }
-                }
-                if (!on(bad)) throw new ValueError(Fmt.F("the marked source does not compile: %s", @out.Cut(-300)));
-                cand = new(cand.Where(i => !bad.Has(i)));
-            }
-            if (!compiled) throw new ValueError("the marked source does not compile after 6 rounds");
-            var (name, ev, nm, _) = rcalloc.records_named(msrc!, flags, fn);
-            if (!on(ev)) throw new ValueError("no allocation record for the marked source");
-            Dict<long, Lst<long>> places = new(() => []);
-            long k = 0; Set<long> live = []; Lst<(string, long, long, long)> rest = [];
-            foreach (var (i, (e, n)) in enumerate(zip(ev, nm))) {
-                var m = on(n) ? PMARK.match(n!) : null;
-                if (e.k == "A" && m is not null) {
-                    places[int64(m.g(1))].Add(i - k);
-                    live.Add(e.num);
-                    k += 1;
-                } else if (e.k == "F" && live.Has(e.num)) {
-                    live.Discard(e.num);
-                    k += 1;
-                } else {
-                    if (e.k == "A" && live.Has(e.num)) live.Discard(e.num);                       // the number went to another symbol
-                    rest.Add((e.k, e.cls, e.ph, e.n));
-                }
-            }
-            Lst<(string, long, long, long)> @base = new(this.ev.Select(e => (e.k, e.cls, e.ph, e.n)));
-            exact = rest == @base;
-            if (exact == false) {
-                long d = next(enumerate(zip(rest, @base)).Where(q => q.x.a != q.x.b).Select(q => q.i), min(rest.Count, @base.Count));
-                say(Fmt.F("note: the marked stream differs from the draft's at event %d (%d against %d events): places "
-                    + "are approximate after it", d, rest.Count, @base.Count));
-            }
-            this.places = new(places.Items.Select(q => (q.k, q.v)));
-            return this.places;
-        }
-
-        // ---- the wanted lists
-        /// <summary>the units rcflip found (single / gt) as final lists of both sorts -> ({(part, record)}, text)</summary>
-        // rcplace.py:237
-        public (Set<(long pi, long i)>, string) wanted(string? path = null) {
-            string p = on(path) ? path! : FLIPS + "/" + addr + ".json", pname = Path.GetFileName(p);
-            if (!File.Exists(p)) return ([], Fmt.F("no wanted lists (%s missing)", pname));
-            var d = Json.obj(p);
-            if (on(d.Get("src_sha")) && d["src_sha"] != sha(src)) return ([], Fmt.F("the wanted lists in %s are for another source", pname));
-            Set<(long pi, long i)> @out = []; long miss = 0;
-            Lst<Val> want = on(d.Get("want")) ? d.List("want") : [];
-            foreach (var w in want) {
-                string? unit = w.As<Obj>()!.StrOr("unit");
-                Lst<(long, long)> hit = unit is null ? [] : new(enumerate(parts).Where(q => q.x.unit.Has(unit)).Select(q => (q.i, q.x.unit[unit])));
-                if (on(hit)) @out.Update(hit);
-                else miss += 1;
-            }
-            return (@out, Fmt.F("%d wanted lists from %s (%d of its %d units have no movable final list)",
-                @out.Count, pname, miss, want.Count));
-        }
-
-        /// <summary>the forced-order sensitivity table (rcflip single) -> ({unit: rows forced alone - base rows}, text)</summary>
-        // rcplace.py:255
-        public (Dict<string, long>, string) gains(string? path = null) {
-            string p = on(path) ? path! : FLIPS + "/" + addr + ".json", pname = Path.GetFileName(p);
-            if (!File.Exists(p)) return (new(), Fmt.F("no sensitivity table (%s missing; rcflip %s single writes it)", pname, addr));
-            var d = Json.obj(p);
-            if (on(d.Get("src_sha")) && d["src_sha"] != sha(src)) return (new(), Fmt.F("the sensitivity table in %s is for another source", pname));
-            Lst<Val> table = on(d.Get("table")) ? d.List("table") : [];
-            Dict<string, long> g = new(table.Select(t => t.As<Obj>()!).Where(t => t.Opt("rows") is not null && on(t.StrOr("unit"))).Select(t => (t.Str("unit"), t.Long("rows") - d.Long("base_rows"))));
-            return (g, Fmt.F("%d units in the sensitivity table %s; %d lower the rows when forced alone",
-                g.Count, pname, count(g.Values, v => v < 0)));
-        }
-
-        /// <summary>first-order row change of a set of turned lists: the sum of their single effects; a list without a
-        /// measurement counts +1</summary>
-        // rcplace.py:268
-        public long predict(Set<(long pi, long i)> S, Dict<string, long> gain) => sum(S.Select(q => gain.Get(parts[q.pi].ids[q.i], 1)));
-
-        // ---- the search
-        /// <summary>the distinct allocation points; of points that renumber the watched symbols alike (probe counts) only
-        /// the first -> [(events, 0-based line)]</summary>
-        // rcplace.py:274
-        public Lst<(Lst<long> es, long ln)> points(Action<string>? say = null) {
-            say ??= this.say;
-            if (_points is null) {
-                var places = find_places();
-                Dict<string, (Lst<long> es, long ln)> byev = new();
-                foreach (long ln in sorted(places.Keys)) byev.SetDefault(str(places[ln]), (places[ln], ln));
-                Dict<string, (Lst<long> es, long ln)> sig = new();
-                foreach (var (es, ln) in byev.Values) {
-                    string k = "|".Join(PROBES.Select(d => " ".Join(sorted(F.numbers(es.Select(e => (4L, d, e)), want: sids).Items.Select(q => (q.k, q.v))).Select(q => $"{q.k}:{q.v}"))));
-                    sig.SetDefault(k, (es, ln));
-                }
-                _points = new(sig.Values);
-                say(Fmt.F("%d places, %d distinct allocation points, %d that renumber the watched symbols differently%s",
-                    places.Count, byev.Count, _points.Count, exact == true ? "" : " (places approximate)"));
-            }
-            return _points;
-        }
-
-        /// <summary>every setting of ONE more block of unused locals (allocation point x count) -> the final lists it turns,
-        /// grouped: {set of (part, record): (count, line)}, the smallest count of each set. A complete enumeration is
-        /// kept for the next call with the same arguments.</summary>
-        // rcplace.py:292
-        public Dict<Set<(long pi, long i)>, (long d, long ln)> outcomes(long nmax = 2048, Lst<(long cls, long count, long at)>? base_ins = null, IEnumerable<long>? skip_ = null, Action<string>? say = null, double? deadline = null) {
-            base_ins ??= [];
-            Set<long> skip = new(skip_ ?? []);
-            var memo = _outs ??= new();
-            var key = (nmax, str(base_ins), str(sorted(skip)));
-            if (memo.TryGet(key, out var known)) return known;
-            var allfin = sorted(enumerate(parts).SelectMany(q => q.x.final.Select(i => (q.i, i))));
-            var f = subset(allfin);
-            Dict<Set<(long pi, long i)>, (long d, long ln)> @out = new(); bool cut = false;
-            foreach (var (es, ln) in points(say)) {
-                if (skip.Has(ln)) continue;
-                if (deadline is double dl && dl != 0 && time() > dl) {
-                    cut = true;
-                    break;
-                }
-                foreach (long d in range(1, nmax + 1)) {
-                    var S = f(base_ins + new Lst<(long cls, long count, long at)>(es.Select(e => (4L, d, e))));
-                    if (on(S) && (!@out.TryGet(S, out var had) || d < had.d)) @out[S] = (d, ln);
-                }
-            }
-            if (!cut) memo[key] = @out;
-            return @out;
-        }
-
-        Lst<(Set<(long pi, long i)> S, (long d, long ln) at)> rank(Dict<Set<(long pi, long i)>, (long d, long ln)> outs, Dict<string, long> gain) =>
-            sorted(outs.Items.Select(q => (q.k, q.v)), kv => (predict(kv.k, gain), (long)kv.k.Count, kv.v.d));
-
-        /// <summary>equal-budget check of the ranking (2026-12-22): BUDGET outcomes best predicted first against BUDGET
-        /// outcomes drawn at random, once per seed -> (draft rows, best rows ranked, [best rows per random draw])</summary>
-        // rcplace.py:319
-        public (long, long, Lst<long>) control(Dict<string, long> gain, long nmax = 2048, long budget = 55, Lst<long>? seeds = null, Action<string>? say = null) {
-            seeds ??= [1, 2, 3];
-            say ??= this.say;
-            var r0 = rcblock.compile_rows(addr, src, flags).r!;
-            var outs = outcomes(nmax, say: say);
-            var ranked = rank(outs, gain);
-            Dict<Set<(long pi, long i)>, long?> cache = new();
-
-            long best_of(Lst<(Set<(long pi, long i)> S, (long d, long ln) at)> lst) {
-                long best = r0.rows;
-                foreach (var (S, (d, ln)) in lst) {
-                    if (!cache.Has(S)) cache[S] = rcblock.compile_rows(addr, pads_at(src, new([(ln, d)])), flags).r?.rows;
-                    if (cache[S] is long c && c < best) best = c;
-                }
-                return best;
-            }
-            long top = best_of(ranked.Cut(0, budget));
-            Lst<long> rnd = [];
-            foreach (long sd in seeds) {
-                Lst<(Set<(long pi, long i)> S, (long d, long ln) at)> lst = new(outs.Items.Select(q => (q.k, q.v)));
-                new Rand(sd).shuffle(lst);
-                rnd.Add(best_of(lst.Cut(0, budget)));
-            }
-            return (r0.rows, top, rnd);
-        }
-
-        /// <summary>-> (draft rows, best rows, best plan {0-based line: count}, tried [{"rows", "plan", "pred", "lists"}])</summary>
-        // rcplace.py:347
-        public (long? r0, long? rows, Dict<long, long> plan, Lst<Tried> tried) solve(Dict<string, long>? gain = null, long nmax = 2048, long depth = 2, long budget = 240, Action<string>? say = null, double? deadline = null) {
-            say ??= this.say;
-            gain ??= new();
-            var r0 = rcblock.compile_rows(addr, src, flags).r;
-            if (r0 is null) return (null, null, new(), []);
-            (long rows, Dict<long, long> plan) best = (r0.rows, new());
-            Lst<(long cls, long count, long at)> base_ins = []; Lst<Tried> tried = []; Set<Set<(long pi, long i)>> seen = [new()];
-            var places = find_places();
-            bool late() => deadline is double dl && dl != 0 && time() > dl;
-            foreach (long level in range(depth)) {
-                double t0 = time();
-                if (late()) break;
-                var outs = outcomes(nmax, base_ins, skip_: best.plan.Keys, say: say,
-                    deadline: deadline is double dl && dl != 0 ? t0 + 0.6 * (dl - t0) : null);
-                var ranked = rank(outs, gain);
-                say(Fmt.F("block %d: %d distinct outcomes of %d settings (%.0f s); compiling up to %d, best predicted first",
-                    level + 1, outs.Count, points().Count * nmax, time() - t0, budget));
-                t0 = time(); long n = 0; var cur = best;
-                foreach (var (S, (d, ln)) in ranked) {
-                    if (seen.Has(S)) continue;
-                    seen.Add(S);
-                    if (n >= budget || late()) break;
-                    n += 1;
-                    var plan = best.plan.Copy();
-                    plan[ln] = d;
-                    long? got = rcblock.compile_rows(addr, pads_at(src, plan), flags).r?.rows;
-                    long pred = predict(S, gain);
-                    tried.Add(new() { rows = got, plan = plan, pred = pred, lists = S.Count });
-                    if (got is long g && g < cur.rows) {
-                        cur = (g, plan);
-                        say(Fmt.F("  %3d rows: %s (compile %d, predicted %+d, %d lists turned)",
-                            g, ", ".Join(sorted(plan.Keys).Select(l => Fmt.F("%d before line %d", plan[l], l + 1))), n, pred, S.Count));
-                        if (g == 0) break;
-                    }
-                }
-                say(Fmt.F("block %d: %d compiles (%.0f s), %d -> %d rows", level + 1, n, time() - t0, best.rows, cur.rows));
-                if (cur.rows >= best.rows) break;
-                best = cur;
-                base_ins = new(sorted(best.plan.Keys).SelectMany(l => places[l].Select(e => (4L, best.plan[l], e))));
-                if (best.rows == 0) break;
-            }
-            Directory.CreateDirectory(PLACE);
-            save(PLACE + "/" + addr + ".json", Json.dumps(
-                new Obj([("addr", addr), ("src_sha", sha(src)), ("draft_rows", r0.rows), ("rows", best.rows),
-                    ("plan", Val.Of(planobj(best.plan))),
-                    ("tried", Val.Of(new Lst<Obj>(tried.Select(t => new Obj([("rows", t.rows), ("plan", Val.Of(planobj(t.plan))), ("pred", t.pred), ("lists", t.lists)])))))]), indent: 0));
-            return (r0.rows, best.rows, best.plan, tried);
         }
     }
-
-    /// <summary>the pipeline lane's step, inside SECS (2026-12-22):
-    ///   1. the placement model enumerates every outcome of one block of unused locals (no compile),
-    ///   2. only the lists some outcome turns are tested, and lists that always turn together as ONE bundle: each bundle
-    ///      forced in the running compiler (rcflip), one light compile,
-    ///   3. the outcomes are compiled best predicted first (Model.solve).
-    /// Lists no placement can turn are not tested here; `rcflip ADDR single` tests all of them (a list that repairs
-    /// rows there and is unreachable here names a lever the search lacks).
-    /// -> {"units", "outcomes", "reachable", "bundles", "tested", "lower", "base_rows", "rows", "plan", "tried",
-    ///     "text" (the best candidate, when it lowers the rows), "note"}</summary>
-    // rcplace.py:401
-    public static Obj lane_step(string addr, string? src = null, Lst<string>? flags = null, double secs = 600, Action<string>? say = null, long nmax = 2048) {
-        say ??= _ => { };
-        double t_end = time() + secs;
-        rcflip.Flip F_ = new(addr, src, flags);
-        var U = F_.units(true);
-        Obj @out = new([("units", U.Count), ("lower", 0)]);
-        if (!on(U)) {
-            @out["note"] = "no operand list is decided by symbol numbers";
-            return @out;
-        }
-        Model M = new(addr, F_.src, F_.flags, say: say);
-        var outs = M.outcomes(nmax, deadline: time() + 0.35 * secs, say: say);
-        Dict<string, Set<long>> member = new(() => []);                   // unit -> the outcomes that turn it
-        foreach (var (n, S) in enumerate(outs.Keys))
-            foreach (var (pi, i) in S) member[M.parts[pi].ids[i]].Add(n);
-        Dict<string, Lst<string>> bundles = new(() => []);                 // lists that always turn together: one forced compile
-        foreach (string u in sorted(member.Keys))
-            if (U.Has(u)) bundles[str(sorted(member[u]))].Add(u);
-        @out.Update([("outcomes", outs.Count), ("reachable", member.Count), ("bundles", bundles.Count)]);
-        if (!on(bundles)) {
-            @out["note"] = "no placement of unused locals turns a symbol-number-decided list";
-            return @out;
-        }
-        var b = F_.run([]);
-        if (b.rows is null) {
-            @out["note"] = F("base compile failed: %s", F("%s", b.error).Cut(0, 120));
-            return @out;
-        }
-        long @base = b.rows.Value; Dict<string, long> gain = new(); Lst<Obj> table = [];
-        foreach (var us in sorted(bundles.Values, us => (-(long)us.Count, us))) {
-            if (time() > t_end - 0.4 * secs) break;
-            var x = F_.run(us.SelectMany(u => U[u]));
-            if (x.rows is not long rows_) continue;
-            gain[us[0]] = rows_ - @base;                      // the bundle's effect counts once in an outcome's sum
-            foreach (string u in us.Cut(1)) gain[u] = 0;
-            table.Add(new([("units", Val.Of(us)), ("rows", rows_)]));
-        }
-        long lower = count(gain.Values, v => v < 0);
-        @out.Update([("base_rows", @base), ("tested", table.Count), ("lower", lower)]);
-        Directory.CreateDirectory(FLIPS);
-        save(FLIPS + "/" + addr + ".bundles.json", Json.dumps(
-            new Obj([("addr", addr), ("src_sha", sha(F_.src)), ("base_rows", @base), ("bundles", Val.Of(table))])));
-        if (lower == 0) {
-            @out["note"] = F("no reachable bundle lowers the rows when forced (%d tested)", table.Count);
-            return @out;
-        }
-        var (r0, rows, plan, tried) = M.solve(gain, nmax: nmax, deadline: t_end, say: say);
-        @out.Update([("rows", rows), ("plan", Val.Of(planobj(plan))), ("tried", tried.Count)]);
-        if (on(plan) && rows is not null && r0 is not null && rows < r0) @out["text"] = pads_at(M.src, plan);
-        return @out;
+    /// <summary>machine code with what it refers to: the same code has the same places</summary>
+    static ulong same(rccoff.Obj o, string name) { ulong h = 11; if (rcprint.codebytes(o, name) is not { } c) return 0; unchecked { foreach (byte b in c.code.b) h = (h ^ b) * 0x100000001b3; foreach (var q in c.rel) { h = (h ^ (ulong)q.o ^ (ulong)q.add) * 0x100000001b3; foreach (char k in q.y.at.IsStr ? (string)q.y.at : ((long)q.y.at).ToString()) h = (h ^ k) * 0x100000001b3; } } return h; }
+    static ulong hash(Lst<rccmp.GI> O) { ulong h = 7; unchecked { foreach (var g in O) { foreach (char c in g.mn) h = h * 131 + c; foreach (char c in g.key) h = h * 131 + c; } } return h; }
+    /// <summary>one change that was written in, and the others that removed the same places: which of them the source has only the registers, the frame and the order can tell</summary>
+    public sealed record Chosen(string name, Alt f, List<(string name, Alt f)> others);
+    /// <summary>what ended with an error, by place and kind: a question without an answer must not look like one that found nothing.  Stands at the end of the log of a function</summary>
+    static readonly SortedDictionary<string, int> lost = []; internal static void missed(string where, Exception e) { string k = where + " " + errname(e); lost[k] = lost.GetValueOrDefault(k) + 1; if (SAY) print($"  lost: {where}: {errname(e)}: {e.Message.Cut(0, 160)}"); } static string losses() => "lost: " + string.Join(", ", lost.Select(q => $"{q.Key} {q.Value}"));
+    internal static Src? apply(Src s, IEnumerable<Alt> F) { foreach (var f in F) { Src? v; try { v = f(s); } catch (Exception e) when (e is not SystemExit) { missed("step", e); return null; } if (v is null) return null; s = v; } return s; }
+    /// <summary>a step by the lines it takes out and puts in: the same step in the next round's text.  One that did nothing at any place waits until nothing else helps; then all are asked once more</summary>
+    static Func<string, string> differs(string at) {
+        var H = new Dictionary<string, int>(); foreach (var l in at.Split('\n')) H[l] = H.GetValueOrDefault(l) + 1; if (!LAZY) return _ => "";
+        return t => { var D = new Dictionary<string, int>(); var b = new System.Text.StringBuilder(); foreach (var l in t.Split('\n')) { int n = D[l] = D.GetValueOrDefault(l) + 1; if (n > H.GetValueOrDefault(l)) b.Append('+').Append(l).Append('\n'); } foreach (var (l, n) in H) for (int k = D.GetValueOrDefault(l); k < n; k++) b.Append('-').Append(l).Append('\n'); return b.ToString(); };
     }
+    /// <summary>places a change removes, and places it makes</summary>
+    static (int gone, int made) change(State a, State b) { int g = 0, m = 0; foreach (var (k, n) in a.cuts) g += Math.Max(0, n - b.cuts.GetValueOrDefault(k)); foreach (var (k, n) in b.cuts) m += Math.Max(0, n - a.cuts.GetValueOrDefault(k)); return (g, m); }
+    /// <summary>the text the walk begins with: the first text, and the lifter's own open choices tried against the bytes (rcread.lifted; among them the ways to cut the local area, StackPack::StackPacking 10091a70 backwards); the one with the fewest wrong calculations, then the fewest differing rows.  RC_BEGIN=0: always the first text; RC_BEGINSECS: seconds for the choices (60)</summary>
+    /// <summary>RC_SETTLEMAX: level 2 is only asked when at most this many wrong calculations are left (4): registers and order of a wrong calculation say nothing about the source</summary>
+    static readonly int SETTLEMAX = env("RC_SETTLEMAX") is { Length: > 0 } sm ? int.Parse(sm) : 4;
+    /// <summary>RC_EVERY=0: level 1 never asks steps away from the wrong calculations</summary>
+    static readonly bool EVERY = env("RC_EVERY") != "0";
+    /// <summary>RC_SETTLE=1: level 2 judged by lines (settle) instead of by the allocator (registers)</summary>
+    static readonly bool SETTLE = env("RC_SETTLE") == "1";
+    static readonly double BEGINSECS = env("RC_BEGINSECS") is { Length: > 0 } bs ? double.Parse(bs, System.Globalization.CultureInfo.InvariantCulture) : 60;
+    public static string begin(string addr, long va, long size, Lst<string> fl) {
+        string t = rcread.start(addr); if (env("RC_BEGIN") == "0") return t; var L = new List<(long r, string t)>(); try { L.AddRange(rcread.lifted(addr, 4, BEGINSECS).Item1.Select(v => (v.r, v.t))); } catch (Exception e) when (e is not SystemExit) { missed("open choices", e); return t; } if (L.Count == 0 || L[0].r >= 1 << 20) return t;
+        var W = new Work(va, size, fl, t); var T = new List<string> { t }; T.AddRange(L.Where(v => v.r <= L[0].r * 1.5 + 6).Select(v => new Src(v.t).text()).Distinct().Take(16)); W.judge(T); if (T.Where(x => W.known[x] is not null).OrderBy(x => W.known[x]!.all).ThenBy(x => W.known[x]!.rows).FirstOrDefault() is not { } b) return t;
+        // frame variables that hold several objects of the source, divided where neither the frame nor the lines get worse (rcplace.parts.cs)
+        if (DIVIDED && W.known[b]!.rows > 0) try { if (divided(new Src(b), va, size, fl, true) is { } d) { string u = d.s.text(); W.judge([u]); if (W.known[u] is { } k && k.all <= W.known[b]!.all && W.sound(u)) return u; } } catch (Exception e) when (e is not SystemExit) { missed("division", e); }
+        return b;
+    }
+    public static (Src s, State? first, State? last, List<string> log, int n) solve(Src s, long va, long size, Lst<string> fl, double secs, double more = 0) {
+        var clock = System.Diagnostics.Stopwatch.StartNew(); double until = secs; bool over() => clock.Elapsed.TotalSeconds > until; string at = s.text(); lost.Clear(); var W = new Work(va, size, fl, at); W.judge([at]); var log = new List<string>(); if (W.known[at] is not { } S0) return (s, null, null, log, W.n); var S = S0; var start = s; var way = new List<Chosen>(); var idle = new HashSet<string>(); var quiet = new HashSet<string>();
+        structure(); if (more > 0 && S.all <= SETTLEMAX && !SETTLE) { if (S.rows > 0) { var (u, z, l) = registers(s, va, size, fl, more); (s, at, S) = (u, u.text(), z); log.AddRange(l); } } else if (more > 0 && S.all <= SETTLEMAX) for (int turn = 0; turn < 6 && S.rows > 0; turn++) { double left = secs + more - clock.Elapsed.TotalSeconds; if (turn > 0 && left < 5) break; int was = S.all; long rows = S.rows; settle(Math.Max(left, turn == 0 ? more / 2 : 0)); if (S.all == 0 || S.all == was && S.rows == rows) break; until = secs + more; int then = S.all; structure(); if (S.all == then) break; }
+        if (SAY) print($"{W.n} texts ({W.again} with a code met before): compiler {W.cl.Elapsed.TotalSeconds:0.0} s, runs {W.run.Elapsed.TotalSeconds:0.0} s, lists of steps {W.list.Elapsed.TotalSeconds:0.0} s");
+        if (W.refused > 0) log.Add($"{W.refused} texts refused: they calculate something else"); if (lost.Count > 0) log.Add(losses()); if (S.rows > 0 && W.exact() is { } hit) { log.Add("exact among the texts judged"); return (new Src(hit), S0, W.known[hit]!, log, W.n); }
+        return (s, S0, S, log, W.n);
 
-    // rcplace.py:463
-    public static void main(Lst<string> argv) {
-        if (argv.Count < 1) {
-            print(DOC);
-            throw new SystemExit(2);
+        // Level 1: the calculations.  Level 2 may take a place away too (order, frame), then this one gets another turn
+        // the steps at the lines and variables of the wrong calculations first; when none of them helps every step there is, once: the type of a parameter, the width of the result, one form for all floats belong to no line of the place (scripts/filterloss.cs)
+        void structure() { bool inlined = false, full = false, every = false; for (int round = 0; round < 30 && S.all > 0 && !over(); round++) try {
+            W.list.Start(); var T = rcread.places(s, va, size, fl, W.ask, every, inlined); W.list.Stop(); var key = differs(at); var U = full ? T : T.Where(t => !idle.Contains(key(t.text))).ToList(); foreach (var part in U.Chunk(240)) { if (over()) break; W.judge(part.Select(t => t.text)); }
+            foreach (var t in U) if (W.known.TryGetValue(t.text, out var kq) && (kq is null || change(S, kq).gone == 0)) idle.Add(key(t.text)); if (!LAZY) idle.Clear();
+            var H = T.DistinctBy(t => t.name).Where(t => W.known.GetValueOrDefault(t.text) is not null).Select(t => (t, c: change(S, W.known[t.text]!))).Where(q => q.c.gone > q.c.made).OrderBy(q => q.c.made > 0).ThenByDescending(q => q.c.gone - q.c.made).ThenBy(q => Math.Abs(q.t.text.Length - at.Length)).ToList();
+            if (SAY) { print($"round {round}: {S.all} places, {S.rows} rows; {T.Count} steps, {U.Count} asked, {H.Count(q => q.c.made == 0)} remove places and make none, {H.Count(q => q.c.made > 0)} remove more than they make; {clock.Elapsed.TotalSeconds:0} s"); foreach (var q in H.Take(8)) print($"    -{q.c.gone} +{q.c.made} rows {W.known[q.t.text]!.rows}: {q.t.name}"); }
+            if (H.Count == 0) { if (!full && !every && U.Count < T.Count) { full = true; continue; } if (!inlined) { inlined = true; continue; } if (!every && EVERY) { (every, full) = (true, false); continue; } if (!DEEP) break; H = deeper(T); if (H.Count == 0) break; } inlined = full = every = false; bool any = false; var L = H.Select(q => (q.t.name, q.t.f)).ToList(); var gone = H.ToDictionary(q => q.t.name, q => string.Join(" ", S.cuts.Where(c => W.known[q.t.text]!.cuts.GetValueOrDefault(c.Key) < c.Value).Select(c => c.Key).Order()), StringComparer.Ordinal);
+            List<(string name, Alt f)> alike(string name) => H.Where(q => q.t.name != name && q.c.made == 0 && gone[q.t.name] == gone.GetValueOrDefault(name)).DistinctBy(q => W.known[q.t.text]!.code).Take(12).Select(q => (q.t.name, q.t.f)).ToList(); void took(IEnumerable<(string name, Alt f)> P) { foreach (var (name, f) in P) { log.Add(name); way.Add(new(name, f, alike(name))); } }
+            // all of them in one text, one after the other; a change stays when the text then has fewer places than before it.  What only helped because of a place that is gone by now falls out here
+            for (int wave = 0; wave < 3 && L.Count > 0 && !over(); wave++) {
+                var P = new List<(string name, Alt f, Src s, string t)>(); var u = s; string ut = at; foreach (var (name, f) in L.Take(60)) { Src? v; try { v = f(u); } catch (Exception e) when (e is not SystemExit) { missed("step", e); continue; } if (v is null || v.text() is var vt && vt == ut) continue; (u, ut) = (v, v.text()); P.Add((name, f, u, ut)); }
+                W.judge(P.Select(p => p.t)); var good = new List<(string, Alt)>(); int d = S.all; int best = -1; for (int i = 0; i < P.Count; i++) { int e = W.known[P[i].t]?.all ?? 1 << 20; if (e < d) good.Add((P[i].name, P[i].f)); d = e; if (e < (best < 0 ? S.all : W.known[P[best].t]!.all)) best = i; }
+                if (good.Count == L.Count || wave == 2 || good.Count == 0) { if (best >= 0 && W.sound(P[best].t)) { (s, at) = (P[best].s, P[best].t); S = W.known[at]!; took(P.Take(best + 1).Select(p => (p.name, p.f))); any = true; } break; }
+                if (best >= 0 && best == P.Count - 1 && good.Count == P.Count && W.sound(P[best].t)) { (s, at) = (P[best].s, P[best].t); S = W.known[at]!; took(P.Select(p => (p.name, p.f))); any = true; break; } L = good;
+            }
+            if (!any) { var q = H[0]; if (!W.sound(q.t.text)) continue; Src? v = q.t.f(s); if (v is null) break; (s, at) = (v, q.t.text); S = W.known[at]!; took([(q.t.name, q.t.f)]); }
+        } catch (Exception e) when (e is not SystemExit) { missed("level 1", e); break; } }
+
+        // The branches of each place kept side by side: a place that needs two or three facts at once is not removed by one step, which leaves it or makes others.  For every place the nearest texts that lack it stay open
+        // and get the steps at the places they made; a chain counts when it leaves fewer places than there were
+        List<((string name, Alt f, string text) t, (int gone, int made) c)> deeper(List<(string name, Alt f, string text)> T) {
+            var found = new List<((string name, Alt f, string text) t, (int gone, int made) c)>(); var done = new HashSet<string>(); var codes = new HashSet<ulong> { S.code }; var clock3 = System.Diagnostics.Stopwatch.StartNew();
+            var front = T.DistinctBy(t => t.name).Where(t => W.known.GetValueOrDefault(t.text) is { } q && q.code != S.code).DistinctBy(t => W.known[t.text]!.code).Select(t => (t, s: (Src?)null, from: S)).ToList();
+            for (int depth = 2; depth <= DEPTH && !over(); depth++) {
+                // the best few for each place, one place after the other
+                var by = S.cuts.Keys.Where(k => !done.Contains(k)).Select(k => front.Where(q => W.known[q.t.text]!.cuts.GetValueOrDefault(k) < S.cuts[k]).OrderBy(q => W.known[q.t.text]!.all).ThenBy(q => W.known[q.t.text]!.rows).Take(WIDTH).ToList()).Where(l => l.Count > 0).ToList();
+                var order = new List<((string name, Alt f, string text) t, Src? s, State from)>(); for (int i = 0; i < WIDTH; i++) foreach (var l in by) if (i < l.Count && codes.Add(W.known[l[i].t.text]!.code)) order.Add(l[i]); if (SAY) print($"  depth {depth}: {by.Count} places with a branch, {order.Count} branches; {clock3.Elapsed.TotalSeconds:0} s"); var next = new List<((string name, Alt f, string text) t, Src? s, State from)>();
+                foreach (var b in order) {
+                    if (over()) break; var B = W.known[b.t.text]!; var mine = S.cuts.Where(c => B.cuts.GetValueOrDefault(c.Key) < c.Value).Select(c => c.Key).ToList(); if (mine.All(done.Contains)) continue; var made = B.cuts.Where(c => c.Value > S.cuts.GetValueOrDefault(c.Key)).Select(c => c.Key).ToHashSet(); if (made.Count == 0) continue;
+                    if (apply(s, [b.t.f]) is not { } u || u.text() != b.t.text) continue; W.list.Start(); var N = rcread.places(u, va, size, fl, W.ask, false, false, made); W.list.Stop(); foreach (var part in N.Chunk(160)) { if (over()) break; W.judge(part.Select(t => t.text)); }
+                    var K = N.Where(t => W.known.GetValueOrDefault(t.text) is not null).Select(t => (t: (name: b.t.name + " + " + t.name, f: (Alt)(x => apply(x, [b.t.f, t.f])), t.text), c: change(S, W.known[t.text]!))).ToList(); var good = K.Where(q => q.c.gone > q.c.made).OrderBy(q => q.c.made > 0).ThenByDescending(q => q.c.gone - q.c.made).ThenBy(q => Math.Abs(q.t.text.Length - b.t.text.Length)).Take(4).ToList();
+                    if (good.Count > 0) { found.AddRange(good); foreach (var k in S.cuts.Keys.Where(k => W.known[good[0].t.text]!.cuts.GetValueOrDefault(k) < S.cuts[k])) done.Add(k); if (SAY) print($"    -{good[0].c.gone} +{good[0].c.made}: {good[0].t.name}"); continue; }
+                    next.AddRange(K.Where(q => W.known[q.t.text]!.all < B.all && q.c.gone > 0).DistinctBy(q => W.known[q.t.text]!.code).OrderBy(q => W.known[q.t.text]!.all).Take(6).Select(q => (q.t, (Src?)null, B)));
+                }
+                if (next.Count == 0) break; front = next;
+            }
+            if (SAY) print($"  {found.Count} chains for {done.Count} of {S.cuts.Count} places; {clock3.Elapsed.TotalSeconds:0} s"); return found.OrderBy(q => q.c.made > 0).ThenByDescending(q => q.c.gone - q.c.made).ToList();
         }
-        var a = argv;
-        string? opt(string k, string? d = null) => a.Contains(k) ? a[a.Index(k) + 1] : d;
-        string? src = a.Contains("--src") ? read(opt("--src")!) : null;
-        string cmd = next(a.Cut(1).Where(x => x is "pos" or "solve"), "pos");
-        Model M = new(a[0], src, fn: opt("--fn"));
-        if (cmd == "pos") {
-            var pl = M.find_places();
-            print(F("%d places; marked stream %s the draft's", pl.Count, M.exact == true ? "equals" : "DIFFERS from"));
-            var L = M.src.SplitBy("\n");
-            foreach (long ln in sorted(pl.Keys).Cut(0, int64(opt("--n", "60")!)))
-                print(F("  line %5d  events %-28s %s", ln + 1, " ".Join(pl[ln].Cut(0, 5).Select(e => str(e))) + (pl[ln].Count > 5 ? F(" .. (%d)", pl[ln].Count) : ""), L[ln].Strip().Cut(0, 90)));
-            return;
-        }
-        var (gain, note) = M.gains(opt("--table"));
-        print(note);
-        var (r0, rows, plan, tried) = M.solve(gain, int64(opt("--nmax", "2048")!), int64(opt("--depth", "2")!), int64(opt("--budget", "240")!));
-        if (r0 is null) {
-            print("the draft does not compile");
-            throw new SystemExit(1);
-        }
-        print(F("draft %d rows -> best %d rows%s (%d plans compiled)",
-            r0, rows, !on(plan) ? "" : " with " + ", ".Join(sorted(plan.Keys).Select(l => F("%d unused locals before line %d", plan[l], l + 1))), tried.Count));
-        if (a.Contains("--out") && on(plan)) {
-            save(opt("--out")!, pads_at(M.src, plan), crlf: false);
-            print("written", opt("--out"));
+        // Level 2: fewer places first (a right change can make more lines differ), then fewer lines; the other ways to remove a place are among them, and what the frame model proposes (FrameWhy: StackPack::StackPacking 10091a70 asked backwards)
+        void settle(double limit) {
+            var c2 = System.Diagnostics.Stopwatch.StartNew(); bool late() => c2.Elapsed.TotalSeconds > limit; bool full = false; static bool nearer(State q, State o) => q.all < o.all || q.all == o.all && q.rows < o.rows; for (int round = 0; round < 12 && S.rows > 0 && !late(); round++) try {
+                var T = rcread.places(s, va, size, fl, W.ask, true, false).Concat(FRAMES ? frames(s, va, size, fl) : []).Select(t => (t.name, f: (Func<Src?>)(() => apply(s, [t.f])), t.text, alt: (Alt?)t.f)).ToList(); var had = T.Select(t => t.text).Append(at).ToHashSet();
+                if (way.Count > 0 && apply(start, way.Select(w => w.f))?.text() == at) for (int i = 0; i < way.Count; i++) foreach (var o in way[i].others) { int k = i; var u = apply(start, way.Select((w, j) => j == k ? o.f : w.f)); if (u is not null && had.Add(u.text())) T.Add(("instead " + o.name, () => u, u.text(), null)); }
+                var key = differs(at); var U = full ? T : T.Where(t => !quiet.Contains(key(t.text))).ToList(); foreach (var part in U.OrderBy(t => !t.name.StartsWith("instead")).Chunk(240)) { if (late()) break; W.judge(part.Select(t => t.text)); }
+                foreach (var t in U) if (W.known.TryGetValue(t.text, out var kq) && (kq is null || kq.code == S.code && kq.all == S.all || kq.all > S.all)) quiet.Add(key(t.text)); if (!LAZY) quiet.Clear();
+                var N = T.Where(t => W.known.GetValueOrDefault(t.text) is { } q && q.all <= S.all && q.code != S.code).DistinctBy(t => W.known[t.text]!.code).OrderBy(t => W.known[t.text]!.rows).ToList(); if (!full && U.Count < T.Count && !N.Any(t => nearer(W.known[t.text]!, S))) { full = true; continue; } full = false; var B = N.Where(t => nearer(W.known[t.text]!, S)).OrderBy(t => W.known[t.text]!.all).ThenBy(t => W.known[t.text]!.rows).ToList();
+                if (SAY) { print($"level 2 round {round}: {S.all} places, {S.rows} rows, {S.elsewhere} values elsewhere; {T.Count} steps, {U.Count} asked, {N.Count} other codes without a new place, {B.Count} nearer; {c2.Elapsed.TotalSeconds:0} s"); foreach (var q in T.Where(t => t.name.StartsWith("frame"))) print($"    {q.name}: {(W.known.GetValueOrDefault(q.text) is { } z ? $"rows {z.rows}, places {z.all} {string.Join(" ", z.cuts.Keys.Where(k => !S.cuts.ContainsKey(k)).Take(4))}, {(z.code == S.code ? "same code" : "other code")}" : "no text")}"); foreach (var q in B.Take(6)) print($"    rows {W.known[q.text]!.rows} elsewhere {W.known[q.text]!.elsewhere}: {q.name}"); }
+                if (B.Count > 0) {
+                    var (bs, bt, bn) = (B[0].f()!, B[0].text, new List<(string, Alt?)> { (B[0].name, B[0].alt) }); var u = bs; string ut = bt; var P = new List<(Src s, string t, List<(string, Alt?)> n)>(); var names = bn.ToList(); foreach (var q in B.Skip(1).Where(q => q.alt is not null).Take(30)) if (apply(u, [q.alt!]) is { } v && v.text() != ut) { (u, ut) = (v, v.text()); names.Add((q.name, q.alt)); P.Add((u, ut, names.ToList())); }
+                    W.judge(P.Select(p => p.t)); foreach (var p in P) if (W.known[p.t] is { } q && nearer(q, W.known[bt]!)) (bs, bt, bn) = (p.s, p.t, p.n); if (W.sound(bt)) take(bs, bt, bn); continue;
+                }
+                // two changes at once: each alone leaves the lines as they are or makes them more
+                var K = N.Where(t => t.alt is not null).Take(28).ToList(); var D = new List<(Src s, string t, List<(string, Alt?)> n)>(); for (int i = 0; i < K.Count; i++) for (int j = 0; j < K.Count; j++) if (i != j && apply(s, [K[i].alt!, K[j].alt!]) is { } v && had.Add(v.text())) D.Add((v, v.text(), [(K[i].name, K[i].alt), (K[j].name, K[j].alt)]));
+                foreach (var part in D.Chunk(160)) { if (late()) break; W.judge(part.Select(d => d.t)); } var E = D.Where(d => W.known.GetValueOrDefault(d.t) is { } q && nearer(q, S)).OrderBy(d => W.known[d.t]!.all).ThenBy(d => W.known[d.t]!.rows).ToList(); if (SAY) print($"    {D.Count} pairs, {E.Count} nearer{(E.Count > 0 ? ", " + W.known[E[0].t]!.rows + ": " + string.Join(" + ", E[0].n.Select(x => x.Item1)) : "")}; {c2.Elapsed.TotalSeconds:0} s");
+                E = E.SkipWhile(d => !W.sound(d.t)).ToList(); if (E.Count == 0) break; take(E[0].s, E[0].t, E[0].n);
+            } catch (Exception e) when (e is not SystemExit) { missed("settle", e); break; }
+            void take(Src v, string t, List<(string name, Alt? f)> n) { (s, at) = (v, t); S = W.known[t]!; log.AddRange(n.Select(x => "2: " + x.name)); if (n.All(x => x.f is not null)) way.AddRange(n.Select(x => new Chosen(x.name, x.f!, []))); else way.Clear(); }
         }
     }
 }

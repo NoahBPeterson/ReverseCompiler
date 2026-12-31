@@ -413,6 +413,9 @@ public static partial class rcfn {
             static bool flow(Ins y) => on(y.bad) || y.mn is "call" or "ret" or "jmp" or "int3" || y.mn[0] == 'j' && CC.Has(y.mn.Cut(1));
             static bool writes(Ins y, string? reg) => on(y.ops) && y.ops[0].k == "r" && y.ops[0].reg == reg && y.mn is not ("cmp" or "test" or "push");
             bool within(long t) => lo <= t && t < hi;
+            // The base of the image is a constant for the register allocator (GrgIdentifyCandidates 100de7e0): when its register is needed for the entry, it is loaded a second time in front of the `add`
+            bool based(Ins y) => y.mn == "lea" && y.ops.Count == 2 && y.ops[1].k == "m" && y.ops[1].@base == "rip" && y.ops[1].target == im.@base;
+            bool holds(long k, string? reg) { for (k--; k >= 0 && reg is not null; k--) if (writes(ins[k], reg)) return based(ins[k]); return false; }
 
             foreach (var x in ins) {
                 if (on(x.bad) || x.mn != "jmp" || x.ops[0].k != "r" || x.rexw) continue;
@@ -429,9 +432,10 @@ public static partial class rcfn {
                         else if (writes(y, T)) break;
                     } else if (mov is null) {
                         var o = y.ops.Count == 2 ? y.ops[1] : null;
-                        if (y.mn == "mov" && y.ops[0].k == "r" && y.ops[0].reg == T && y.ops[0].w == 32 && o!.k == "m" && o.@base == R && on(o.index) && o.scale == 4 && within(im.@base + o.disp))
-                            (mov, I, D) = (k, o.index, o.disp);
-                        else if (writes(y, T) || writes(y, R)) break;
+                        if (y.mn == "mov" && y.ops[0].k == "r" && y.ops[0].reg == T && y.ops[0].w == 32 && o!.k == "m" && (R is null ? holds(k, o.@base) : o.@base == R) && on(o.index) && o.scale == 4 && within(im.@base + o.disp))
+                            (mov, I, D, R) = (k, o.index, o.disp, o.@base);
+                        else if (R is not null && writes(y, R) && based(y)) R = null;
+                        else if (writes(y, T) || R is not null && writes(y, R)) break;
                     } else {
                         var o = y.ops.Count == 2 ? y.ops[1] : null;
                         if (y.mn == "movzx" && y.ops[0].k == "r" && y.ops[0].reg == I && o!.k == "m" && o.w == 8 && on(o.index) && o.scale == 1 && (R == o.@base || R == o.index) && within(im.@base + o.disp)) {
@@ -551,7 +555,8 @@ public static partial class rcfn {
                 else if (mn is "ret" or "retf") {
                     kind[x.idx] = ("ret", 0, null);
                     heads.Add(x.idx + 1);
-                } else if (mn is "int3" or "ud2") {
+                } else if (mn == "int3" && x.idx > 0 && ins[x.idx - 1].mn != "call" && x.idx + 1 < n && ins[x.idx + 1].mn != "int3") {      // __debugbreak() of the source: control goes on behind it
+                } else if (mn is "int3" or "ud2") {                                                              // behind a call that does not come back the compiler writes one as well
                     kind[x.idx] = ("stop", 0, null);
                     heads.Add(x.idx + 1);
                 }

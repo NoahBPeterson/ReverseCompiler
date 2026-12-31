@@ -256,6 +256,7 @@ public static partial class rcmem {
         // rcmem.py:235
         public Set<string> behind(string b) {
             if (free is null) prepare();
+            if (b.Length == 0) return ["U"];               // a place whose base has no name: anything
             if (b[0] == 'L') return [b.Cut(1).Split('.')[0]];
             if (b == "G") return ["G"];
             return reach(pt.Get(b, b));
@@ -322,13 +323,13 @@ public static partial class rcmem {
     public static bool same((bool, string, long, long) p, (bool, string, long, long) q, Ctx? ctx = null) {
         ctx ??= NONE;
         if (p.Item2 == q.Item2) return p.Item3 < q.Item3 + q.Item4 && q.Item3 < p.Item3 + p.Item4;
-        if (p.Item2[0] == 'L' && q.Item2[0] == 'L') {         // parts of one object, or two objects
+        if (p.Item2.StartsWith('L') && q.Item2.StartsWith('L')) {         // parts of one object, or two objects
             var L = sorted(new Lst<Lst<string>> { p.Item2.Cut(1).SplitBy("."), q.Item2.Cut(1).SplitBy(".") }, x => x.Count);
             return L[1].Cut(0, L[0].Count) == L[0];
         }
         var (A, B) = (ctx.behind(p.Item2), ctx.behind(q.Item2));
         if (on((A & B).Count == 0 ? A - B : []) || !on(A) || !on(B)) {
-            if (!on(A) || !on(B)) return !(p.Item2[0] == 'L' || q.Item2[0] == 'L');                         // nothing known about one of them
+            if (!on(A) || !on(B)) return !(p.Item2.StartsWith('L') || q.Item2.StartsWith('L'));                         // nothing known about one of them
             return on(A & far) && on(B & far) || A.Has("U") && any(B, x => !far.Has(x) && ctx.leaves(x)) || B.Has("U") && any(A, x => !far.Has(x) && ctx.leaves(x));
         }
         return true;

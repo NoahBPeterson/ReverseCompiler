@@ -64,7 +64,7 @@ public static class first {
         foreach (var h in H.As<Lst<Val>>()!) {
             long va = (long)h[0], size = (long)h[1]; string a = hex(va);
             try {
-                string t = alt(bars(members(rcread.start(a))));
+                string t = env("RC_FROM") is { Length: > 0 } from && System.IO.Path.Combine(rcpath.in_project(from), a + ".cpp") is var file && System.IO.File.Exists(file) ? System.IO.File.ReadAllText(file) : text0(a);   // RC_FROM: go on from the texts of an earlier search
                 var fl = game.flags(a);
                 T.SetDefault(string.Join("\n", fl), (fl, [])).B.Add((a, t, va, size));
             }
@@ -84,6 +84,8 @@ public static class first {
         }
         return new Lst<object?> { o, SK };
     }
+    /// <summary>the first text of a function</summary>
+    public static string text0(string a) => alt(bars(members(rcread.start(a))));
     /// <summary>RC_SWEEP=SECONDS: every step tried and all that help put together (rcread.sweep); the texts go to the folder RC_SWEEPDIR, else runs/low/sweep</summary>
     static readonly double SWEEP = double.Parse(env("RC_SWEEP") ?? "0", System.Globalization.CultureInfo.InvariantCulture);
     static readonly bool INLINER = env("RC_INLW") is "1", COPIES = env("RC_COPYW") is "1";      // RC_COPYW=1: copies and repeated expressions asked, up to 3 times 8 s

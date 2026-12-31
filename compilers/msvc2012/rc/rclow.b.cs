@@ -14,7 +14,7 @@ public static partial class rclow {
         // integer
         // rclow.py:2044
         public void i_nop(rcfn.Ins x, long k) { }
-        public void i_int3(rcfn.Ins x, long k) => i_nop(x, k);
+        public void i_int3(rcfn.Ins x, long k) => hint(x, k, "__debugbreak");
         public void i_ud2(rcfn.Ins x, long k) => i_nop(x, k);
 
         // rclow.py:2049
@@ -99,7 +99,7 @@ public static partial class rclow {
                 long t0 = s.target!.Value;
                 return wr(d.reg, 8, new N(iscode(t0) ? "fn" : "ga", null, (1, 8), t0), k);
             }
-            if (off is not null && !Py.on(s.index)) return wr(d.reg, 8, new N("sa", null, (1, 8), off), k);
+            if (off is not null && !Py.on(s.index)) return wr(d.reg, 8, new N("sa", null, (1, 8), arrend.TryGet(k, out long lo) && walks.ToList().FindIndex(w => w.lo == lo) is >= 0 and var at ? off + BEHIND * (at + 1) : off), k);
             var m = mem(s, (1, 8), k);
             if (n == 8) return wr(d.reg, 8, address(new N("ea", m.a, (0, 8), m.x)), k);
             N? t = null;                                           // a 32-bit sum
@@ -772,8 +772,38 @@ public static partial class rclow {
                 if (_live.Has(k)) wr(d.reg, n, new N("in", [xval(s, k, n)], (5, 4), "s1r"), k);
                 return;
             }
-            if (d.k == "r") wr(d.reg, n, xval(s, k, n), k);
+            if (merges(k)) { var T = new Ty(n == 4 ? 12 : 13, 16); wr(d.reg, 16, new N("in", [rd(d.reg, 16, T.c), rd(s.reg, 16, T.c)], T, n == 4 ? "_mm_move_ss" : "_mm_move_sd"), k); }
+            else if (d.k == "r") wr(d.reg, n, xval(s, k, n), k);
             else put(d, n, n == 4 && splats.Has(k) ? new N("in", [rd(s.reg, n, 5)], (5, 4), "s1r") : rd(s.reg, n, 5), k, (5, n));
+        }
+
+        static readonly bool MERGE = env("RC_MERGE") != "0";
+        /// <summary>`movss a,b` between registers sets the lowest element of a and keeps the others: `_mm_move_ss(a, b)`.  A plain copy of a float is `movaps` (no copy for MscIsTupCopy 10067fe0), so this form comes from
+        /// the intrinsic, or it is the first half of `_mm_set_ss` (behind `xorps a,a`) and `_mm_set1_ps` (in front of `shufps a,a,0`), where the old elements do not matter.  True when a held a vector and an
+        /// instruction on whole vectors reads it afterwards.  Probe: runs/low/claude/mv1.cpp f1 to f3</summary>
+        bool merges(long k) {
+            var x = ins[k]; if (!MERGE || x.ops.Count != 2 || x.ops[0].k != "r" || x.ops[1].k != "r" || x.ops[0].reg == x.ops[1].reg) return false;
+            string r0 = x.ops[0].reg!; var D = arriving(r0, [], k);
+            bool same(rcfn.Ins y) => y.ops.Count > 1 && y.ops[0].k == "r" && y.ops[1].k == "r" && y.ops[0].reg == y.ops[1].reg;
+            bool empty(long d) => d < 0 || ins[d].mn is "xorps" or "xorpd" or "pxor" && same(ins[d]) || ins[d].mn is "movss" or "movsd" or "movd" or "movq" && ins[d].ops[1].k == "m";
+            if (D.Count == 0 || D.All(empty)) return false;
+            HashSet<(long, string)> seen = []; var W = new Stack<(long, string)>([(k + 1, r0)]);
+            while (W.Count > 0) {
+                var (j, r) = W.Pop(); if (j >= ins.Count || !blk.Has(j) || !seen.Add((j, r))) continue;
+                var y = ins[j]; bool stop = false, reads = y.ops.Any(o => o.k == "r" && o.reg == r);
+                if (y.mn is "ret" or "call" or "jmp" && y.ops.Count > 0 && y.ops[0].k != "i") continue;
+                if (reads) {
+                    bool to = y.ops[0].k == "r" && y.ops[0].reg == r, twin = same(y), copy = y.mn is "movaps" or "movapd" or "movdqa";
+                    if (copy && !to) { if (y.ops[0].k != "r") return true; W.Push((j + 1, y.ops[0].reg!)); }
+                    else if (copy || y.mn is "xorps" or "xorpd" or "pxor" && twin || y.mn is "movss" or "movsd" or "movd" or "movq" && y.ops[1].k == "m") stop = true;
+                    else if (y.mn is "shufps" && twin && y.ops[2].val == 0 || y.mn is "unpcklps" or "unpcklpd" or "movlhps" or "cvtps2pd" or "cvtpd2ps") stop = true;
+                    else if (y.mn.EndsWith("ps") || y.mn.EndsWith("pd") || y.mn.StartsWith("p")) return true;
+                    if (!stop && !to && y.mn is "cvtss2sd" or "cvtsd2ss") stop = false;
+                }
+                if (stop) continue;
+                var q = B0[blk[j]]; if (j + 1 < q.end) W.Push((j + 1, r)); else foreach (long t in q.succ) if (B0.Has(t)) W.Push((B0[t].start, r));
+            }
+            return false;
         }
 
         /// <summary>`movss a,b` between registers whose result nobody reads: what is left of `t = _mm_set1_ps(x); .. *(float*)&t`.  The intrinsic is expanded to `movss t,x; shufps t,t,0`; only the lowest
@@ -2459,17 +2489,20 @@ public static partial class rclow {
         // ---- copies, constants, values with one reader
         // rclow.py:3813
         public void scan() {
-            (use, dfn) = (new(), new());
-            foreach (long i in order)
-                foreach (var (p, s) in enumerate(B[i].S)) {
-                    if (s.kind == "def") dfn.SetDefault(s.dw, () => []).Add((i, p, s));
-                    foreach (var n in s.nodes())
+            (use, dfn) = (new(), new()); var V = new List<N>();
+            foreach (long i in order) {
+                var S = B[i].S; for (int p = 0; p < S.Count; p++) {
+                    var s = S[p]; if (s.kind == "def") dfn.SetDefault(s.dw, () => []).Add((i, p, s));
+                    V.Clear(); s.into(V); foreach (var n in V)
                         if (n.op == "r") use.SetDefault(n.i, () => []).Add((i, p, s, n));
                 }
+            }
         }
 
         // rclow.py:3824
-        public static bool effect(rclow.N e) => any(e.walk(), n => n.op is "call" or "vol" || n.op == "in" && any(SIDE, q => n.s.StartsWith(q)));
+        public static bool effect(rclow.N e) {
+            if (e.op is "call" or "vol" || e.op == "in" && any(SIDE, q => e.s.StartsWith(q, StringComparison.Ordinal))) return true; for (int i = 0; i < e.a.Count; i++) if (e.a[i] is { } c && effect(c)) return true; return false;
+        }
 
         /// <summary>statements nothing depends on</summary>
         // rclow.py:3827
@@ -2478,15 +2511,15 @@ public static partial class rclow {
             foreach (long i in order)
                 foreach (var s in B[i].S)
                     if (s.kind != "def" || effect(s.e!)) todo.Add(s);
-            var seen = set(todo.Select(s => new Id(s)));
+            long no = stamp(); foreach (var s in todo) s.mark = no; var V = new List<N>();           // marked: something depends on it
             while (Py.on(todo)) {
-                var s = todo.Pop();
-                foreach (var n in s.nodes())
+                var s = todo.Pop(); V.Clear(); s.into(V);
+                foreach (var n in V)
                     if (n.op == "r" && !live.Has(n.i)) {
                         live.Add(n.i);
                         foreach (var (_, _, q) in dfn.Get(n.i) ?? [])
-                            if (!seen.Has(new Id(q))) {
-                                seen.Add(new Id(q));
+                            if (q.mark != no) {
+                                q.mark = no;
                                 todo.Add(q);
                             }
                     }
@@ -2500,48 +2533,13 @@ public static partial class rclow {
                         if (s.e!.op == "call") s.e.T = (8, 0);
                         L.Add(new St("eff", default, s.e, s.k));
                         ch = true;
-                    } else if (s.kind == "def" && !seen.Has(new Id(s))) {
+                    } else if (s.kind == "def" && s.mark != no) {
                         ch = true;
                         if (s.e!.op == "m" && !Py.on(fn.sw_ins)) notes.Add($"dead load at {s.k}");
                     } else L.Add(s);
                 b.S = L;
             }
             return ch;
-        }
-
-        /// <summary>(block, position) pairs at whose start the value set by the statements gen still stands (ends: also behind the
-        /// last statement)</summary>
-        // rclow.py:3863
-        public Set<(long, long)> holds(Set<Id> gen, Set<Id> kill, bool ends = false) {
-            Dict<long, bool?> ev = new();
-            foreach (long i in order) {
-                bool? e = null;
-                foreach (var s in B[i].S)
-                    if (gen.Has(new Id(s))) e = true;
-                    else if (kill.Has(new Id(s))) e = false;
-                ev[i] = e;
-            }
-            var inn = order.ToDict(i => i, i => i != order[0]);
-            bool ch = true;
-            while (ch) {
-                ch = false;
-                foreach (long i in order) {
-                    var b = B[i];
-                    bool v = i != order[0] && all(b.pred.Where(p => inn.Has(p)), p => ev[p] ?? inn[p]);
-                    if (v != inn[i]) (inn[i], ch) = (v, true);
-                }
-            }
-            Set<(long, long)> ok = [];
-            foreach (long i in order) {
-                bool v = inn[i];
-                foreach (var (p, s) in enumerate(B[i].S)) {
-                    if (v) ok.Add((i, p));
-                    if (gen.Has(new Id(s))) v = true;
-                    else if (kill.Has(new Id(s))) v = false;
-                }
-                if (ends && v) ok.Add((i, B[i].S.Count));
-            }
-            return ok;
         }
 
         /// <summary>copies and constants put through to the readers</summary>
@@ -2556,9 +2554,8 @@ public static partial class rclow {
                 if (PLAIN.Contains(e.op) || e.op == "m" && e.a.Count == 2 && e.a[0] is null && e.a[1] is null && e.T.n == 8 && iat(e.mem.va)) { }
                 else if (e.op == "r" && e.x != w) {
                     var v = dfn.Get(e.i) ?? [];
-                    var kill = set(v.Select(q => new Id(q.Item3)));
                     if (v.Count + (pweb.Contains(e.i) ? 1 : 0) > 1 || inloop(D[0].Item1)) {
-                        var ok = holds([new Id(s)], kill);
+                        var ok = reaching([s], v.Select(q => q.Item3));
                         if (!all(U, u => ok.Has((u.Item1, u.Item2)))) continue;
                     }
                 } else continue;
@@ -2580,6 +2577,7 @@ public static partial class rclow {
         /// taken back)</summary>
         // rclow.py:3933
         public bool steady() {
+            if (!any(dfn.Values, D => any(D, d => d.Item3.e!.op is "tlsarr" or "tlsidx" or "tlsblk"))) return false;
             Dict<long, long> up = new();
 
             long top(long w) {
@@ -2621,8 +2619,7 @@ public static partial class rclow {
                 foreach (var (_, _, s) in D)
                     if (constant(s.e!)) G.SetDefault(repr(s.e), () => []).Add(s);
                 foreach (var L in G.Values) {
-                    var gen = set(L.Select(s => new Id(s)));
-                    var ok = holds(gen, set(D.Select(q => new Id(q.Item3)).Where(q => !gen.Has(q))));
+                    var ok = reaching(L, D.Select(q => q.Item3)); if (L.Count == 1 && !waitwebs.Contains(w) && plainagain(L[0], ok)) waitwebs.Add(w);
                     foreach (var (i, p, s, n) in use.Get(w) ?? []) {
                         if (s.kind is "def" or "ret" && s.e!.op == "cv" && ReferenceEquals(s.e.a[0], n) && B[i].S[-1].kind == "ret" && any(use[w],
                             u => u.Item1 != i && B[u.Item1].S[-1].kind == "ret" && repr(u.Item3.e) == repr(s.e)))
@@ -2638,6 +2635,18 @@ public static partial class rclow {
             return ch;
         }
 
+        /// <summary>is the constant of definition s written as a number somewhere although its register still holds it (ok: the places it reaches alone)?  With ONE definition that every later place knows, CleanSsaMdSubstConst 1013f7e0
+        /// puts the register into every `mov` and `cmp` unless PpSsaMdSubstWorthIt 10081ba0 finds it not worth it: so, as a rule, the variable did not get its constant there.  The refused case is not tested for.
+        /// Not for a definition of 1 or 2 bytes: the whole register is then a merge (0x52a) of the part and the old rest, and a merge has no value number (CleanSsaMdUpdateSets 100675b0)</summary>
+        bool plainagain(St s, Held ok) {
+            if (s.e is not { op: "c" } e || ins[s.k].ops.Count == 0 || ins[s.k].ops[0].k != "r") return false; long c = e.i, wide = ins[s.k].ops[0].w / 8; if (wide < 4) return false;
+            foreach (long i in order) foreach (var (p, q) in enumerate(B[i].S)) {
+                if (!ok.Has((i, p)) || q.k < 0 || q.k >= ins.Count || ReferenceEquals(q, s)) continue; var x = ins[q.k]; if (x.mn is not ("mov" or "cmp") || x.ops.Count != 2 || x.ops[1].k != "i") continue; long n = x.ops[0].w / 8;
+                if (n > wide && !(n == 8 && wide == 4 && c >= 0)) continue; long mask = n >= 8 ? -1 : (1L << (int)(8 * n)) - 1; if ((x.ops[1].val & mask) == (c & mask)) return true;
+            }
+            return false;
+        }
+
         /// <summary>an access at a variable that is itself a sum with an index: the compiler put the sum into the access</summary>
         // rclow.py:3987
         public bool readdress() {
@@ -2649,8 +2658,7 @@ public static partial class rclow {
                 var e = s.e!;
                 var rg = set(e.walk().Where(n => n.op == "r").Select(n => n.i));
                 if (any(e.walk(), n => n.op is not ("r" or "ea" or "b" or "cv" or "c"))) continue;
-                var kill = set(rg.SelectMany(r => dfn.Get(r) ?? []).Select(q => new Id(q.Item3)));
-                var ok = holds([new Id(s)], kill);
+                var ok = reaching([s], rg.SelectMany(r => dfn.Get(r) ?? []).Select(q => q.Item3));
                 foreach (long i in order)
                     foreach (var (p, q) in enumerate(B[i].S)) {
                         if (ReferenceEquals(q, s) || !ok.Has((i, p))) continue;
@@ -2668,6 +2676,7 @@ public static partial class rclow {
         /// <summary>a value copied into a variable as soon as it is made: whoever reads the value while the two are equal reads
         /// the variable (the compiler goes the other way: a copy is put through to the register it came from)</summary>
         // rclow.py:4012
+        readonly Set<(long, long)> wentback = []; static readonly bool TURN = env("RC_BACKTURN") != "0";
         public bool back() {
             Dict<Set<long>, Lst<St>> P_ = new();
             foreach (var (w, D) in dfn.Items)
@@ -2676,15 +2685,14 @@ public static partial class rclow {
             foreach (var (pr, G) in P_.Items)
                 foreach (long R in sorted(pr)) {
                     long W = next(pr.Where(x => x != R));
-                    if (own1.Contains(W)) continue;                       // the copy has readers of its own (rest())
+                    if (own1.Contains(W) || wentback.Has((W, R)) && TURN) continue;   // the copy has readers of its own (rest()); two variables copied to each other both ways: not back again
                     var gen = set(G.Select(s => new Id(s)));
                     Lst<(long, long, St, N)> U = new((use.Get(R) ?? []).Where(u => !gen.Has(new Id(u.Item3))));
                     if (pweb.Contains(R) || !Py.on(U) || !any(G, s => s.d == W)) continue;
-                    var kill = set(pr.SelectMany(x => dfn.Get(x) ?? []).Select(q => new Id(q.Item3)).Where(q => !gen.Has(q)));
-                    var ok = holds(gen, kill);
+                    var ok = reaching(G, pr.SelectMany(x => dfn.Get(x) ?? []).Select(q => q.Item3));
                     if (!all(U, u => ok.Has((u.Item1, u.Item2)))) continue;
                     foreach (var (_, _, _, n) in U) n.x = W;
-                    apart(R, G);
+                    wentback.Add((R, W)); apart(R, G);
                     return true;
                 }
             return false;
@@ -2694,7 +2702,7 @@ public static partial class rclow {
         // rclow.py:4037
         public void apart(long R, Lst<rclow.St> G) {
             foreach (long i in order) {
-                St? d = null;
+                St? d = null; bool own = false; foreach (var s in B[i].S) if (s.kind == "def" && s.d == R) { own = true; break; } if (!own) continue;
                 foreach (var s in B[i].S)
                     if (G.Contains(s) && s.e!.op == "r" && s.e.x == R && d is not null && (dfn.Get(R)?.Count ?? 0) > 1) {
                         long w = max(size.Keys) + 1;

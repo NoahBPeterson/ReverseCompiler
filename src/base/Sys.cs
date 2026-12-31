@@ -108,6 +108,8 @@ public static partial class Py {
 public static class Pool {
     /// <summary>the functions a worker can be asked for, by name; argument and result have to go through JSON</summary>
     public static readonly Dictionary<string, Func<Val, object?>> jobs = [];
+    /// <summary>RC_WORKERMB: memory in MB above which a worker is replaced by a new one between two jobs (1500).  RC_WORKERHEAP: a job that needs more than this many MB fails with an error (0: no limit)</summary>
+    static readonly long LARGEST = long.TryParse(Environment.GetEnvironmentVariable("RC_WORKERMB"), out long mb) ? mb : 1500, HEAP = long.TryParse(Environment.GetEnvironmentVariable("RC_WORKERHEAP"), out long hp) ? hp : 0;
     /// <summary>[job(x) for x in items] on n processes, in the order of the items; an error in a job is raised at its place.  job: "module.function", a static method with one Val parameter; argument and
     /// result go through JSON (a tuple becomes a list: read it with v[0], v[1] ..).  With a limit in seconds an item that takes longer, or that ends its worker, gives [item, "no result: .."] and a new worker goes on</summary>
     public static IEnumerable<Val> map(string job, IEnumerable<object?> items, long n, double limit = 0) {
@@ -116,10 +118,11 @@ public static class Pool {
         var bad = new string?[X.Length]; int next = -1; bool stop = false; var P = new List<Process>();
         for (int w = 0; w < n; w++) {
             var si = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, StandardOutputEncoding = new UTF8Encoding(false), StandardInputEncoding = new UTF8Encoding(false) };
-            si.ArgumentList.Add("worker"); var p = Process.Start(si)!; P.Add(p);
+            si.ArgumentList.Add("worker"); if (HEAP > 0) si.Environment["DOTNET_GCHeapHardLimit"] = (HEAP << 20).ToString("x");
+            var p = Process.Start(si)!; P.Add(p);
             void again() { try { p.Kill(true); } catch (InvalidOperationException) { } p = Process.Start(si)!; lock (P) P.Add(p); }
             new Thread(() => {
-                int i;
+                int i; var looked = Stopwatch.StartNew();
                 while (!stop && (i = Interlocked.Increment(ref next)) < X.Length) {
                     bool late = false; using var watch = limit <= 0 ? null : new Timer(_ => { late = true; try { p.Kill(true); } catch (InvalidOperationException) { } }, null, (long)(limit * 1000), Timeout.Infinite);
                     try {
@@ -134,6 +137,9 @@ public static class Pool {
                     catch (IOException e) when (limit > 0 && !stop) { R[i] = Val.Of(new Tup(Val.Of(X[i]), "no result: " + (late ? F("more than %.0f s", limit) : e.Message))); again(); }
                     catch (Exception e) { bad[i] = e.Message; }
                     ok[i].Set();
+                    if (looked.ElapsedMilliseconds > 1000) {                       // a worker keeps what it has read; one that has grown too big makes room for a new one
+                        looked.Restart(); try { p.Refresh(); if (p.PrivateMemorySize64 >> 20 > LARGEST) { p.StandardInput.Close(); if (!p.WaitForExit(5000)) p.Kill(true); again(); } } catch (Exception e) when (e is InvalidOperationException or IOException) { }
+                    }
                 }
                 try { p.StandardInput.Close(); } catch (IOException) { }
             }) { IsBackground = true }.Start();

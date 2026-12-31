@@ -89,6 +89,7 @@ public sealed class FrameWhy {
 
     public int baselineRows, baselineSkel, bestRows, bestSkel;
     public long wantFrame, haveFrame, wantPush, havePush, wantSub, haveSub, haveLocalArea;
+    public long? wantCookieEntryOff, haveCookieEntryOff;
     public long ncolorSaveDiff, stackPackAreaDiff;
     public int frameOffsetDiffs, frameElements, alignedInstrs, totalInstrs;
     public int simTested, candidates, backReplayed, changed, failed;
@@ -277,6 +278,27 @@ public sealed class FrameWhy {
         return (at, push, sub, savedXmm.Count * 16L);
     }
 
+    /// <summary>Locate the entry-relative stack offset of the GS security cookie (`xor rax, rsp/rbp -> mov [rsp/rbp+D], rax` or epilogue `mov rcx, [rsp/rbp+D] -> xor rcx, rsp/rbp`).</summary>
+    static long? findCookieEntryOff(Lst<rccmp.GI> I, long?[] places) {
+        for (int i = 0; i < Math.Min(I.Count, 48); i++) {
+            if (I[i].mn == "xor" && (I[i].ops == "rax, rsp" || I[i].ops == "rax, rbp")) {
+                for (int j = i + 1; j <= Math.Min(I.Count - 1, i + 4); j++) {
+                    if (I[j].mn == "mov" && I[j].ops.EndsWith(", rax") && places[j].HasValue)
+                        return places[j];
+                }
+            }
+        }
+        for (int i = I.Count - 1; i >= Math.Max(0, I.Count - 48); i--) {
+            if (I[i].mn == "xor" && (I[i].ops == "rcx, rsp" || I[i].ops == "rcx, rbp")) {
+                for (int j = i - 1; j >= Math.Max(0, i - 4); j--) {
+                    if (I[j].mn == "mov" && I[j].ops.StartsWith("rcx, ") && places[j].HasValue)
+                        return places[j];
+                }
+            }
+        }
+        return null;
+    }
+
     (int rows, int skel) scoreGIs(Lst<rccmp.GI> have) {
         var alike = new List<(int i, int j)>();
         var ops = rccmp.align(want, have, alike);
@@ -389,15 +411,22 @@ public sealed class FrameWhy {
         public required long baseLocalFloor;  // entry-relative offset of local-area 0 = -(push+sub) + argsArea
         public required long baseDd14;
         public required long baseTotalFrame;  // push + sub
+        public required long cookieSize;      // 8 when /GS cookie is allocated at end of dd14, else 0
+        public required long cookieAlign;     // 8 when /GS cookie is allocated, else 0
+        public required HashSet<long> homeSavedPlaces; // param places (8,16,24,32) currently holding saved GPRs
+        public long? haveCookieEntryOff;
+        public long? wantCookieEntryOff;
     }
 
     sealed class SimResult {
         public required List<SimColour> colours;
         public required long[] places;        // per elem index (or merged index)
         public required long[] entryOffs;     // entry-relative offset per elem
-        public required long dd14;
+        public required long dd14;            // pre-cookie dd14 (applySimToMem appends cookie)
         public required long totalFrame;      // push + sub
         public required long localFloor;
+        public long? cookieEntryOff;
+        public List<(long origOff, long origEnd, long place, long entryOff, bool inHome)>? isplitExtras;
         public required int score;            // lower is better: mismatched votes + frame penalty
         public required int offsetHits;
     }
@@ -410,7 +439,8 @@ public sealed class FrameWhy {
         public List<(int a, int b)>? forceConflict;
         public List<(int a, int b)>? orderSwaps;       // put b ahead of a in E when same size/uses
         public (int a, int b, long gap)? merge;        // merge b into a at offset sizeA + gap
-        public (int x, long splitOff, long loUses, long hiUses)? split; // split elem x at splitOff
+        public (int x, long splitOff, long loUses, long hiUses, long loSz, long hiSz, long loAl, long hiAl)? split; // split elem x at splitOff
+        public (int x, long padOff, long loSize, long loAlign, List<(long origOff, long origEnd, long sz, long al, long uses)> extras)? isplit;
         public (int keep, int drop)? reuse;            // fold elem drop into elem keep (same slot, combined uses)
     }
 
@@ -597,9 +627,18 @@ public sealed class FrameWhy {
         long baseLocalsRounded = (postDd14 + alignGran - 1) & ~(alignGran - 1);
         bool extraAl = (prePackMem.u8(F + 0x5c) & 1) != 0;
         long extraAlBytes = extraAl ? prePackMem.u32(F + 0x4c) : 0;
-        // Derive fixedLocalExtra (xmm saves + shrink-wrap saves) from actual baseline sub
+        // Derive exact fixedLocalExtra (xmm saves + shrink-wrap local GPR saves) from actual baseline sub
         long estNoExtra = baseLocalsRounded + argsArea + extraAlBytes;
-        long fixedExtra = Math.Max(0, ((postSub - estNoExtra) / 16) * 16);
+        long rawExtra = postSub - estNoExtra;
+        long fixedExtra = Math.Max(0, (rawExtra / 8) * 8);
+        if (fixedExtra >= 8 && (fixedExtra % 16) != 0 &&
+            ((baseLocalsRounded + (fixedExtra - 8) + argsArea + 8 + postSaved) % alignGran) != 0) {
+            long earlyMask = postFrameMem.u32(F + 0xac);
+            int earlyGprs = 0;
+            for (int b = 0; b < 16; b++) if ((earlyMask & (1L << b)) != 0) earlyGprs++;
+            long expectedMinLocal = postFrameMem.u8(F + 0x9d) < earlyGprs ? (earlyGprs - postFrameMem.u8(F + 0x9d)) * 8L : 0;
+            if (fixedExtra - 8 >= expectedMinLocal) fixedExtra -= 8;
+        }
 
         var elems = new List<Elem>(N);
         for (int i = 0; i < N; i++) {
@@ -631,6 +670,16 @@ public sealed class FrameWhy {
         bool partFlag = (prePackMem.u32(F + 0xe8) & 0x4000000) != 0 &&
             prePackMem.u32(F + 0x74) == 5 && prePackMem.u32(F + 0x78) == 5 && prePackMem.u32(F + 0x7c) == 5;
 
+        long ckSz = 0, ckAl = 0;
+        if ((postFrameMem.u8(postFrameMem.T(0x850) + 0x396) & 1) != 0 && postFrameMem.u32(F + 0x68) is var ck && ck != 0) {
+            ckSz = postFrameMem.u32(ck + 0x1c);
+            ckAl = 1L << (int)(postFrameMem.u8(ck + 0x40) >> 4);
+        }
+        var homeSavedPlaces = new HashSet<long>();
+        long hCnt = postFrameMem.u8(F + 0x9d);
+        for (int hi = 0; hi < hCnt && hi < 4; hi++)
+            homeSavedPlaces.Add(8 + postFrameMem.u8(F + 0x9e + hi) * 8);
+
         return new PackState {
             elems = elems,
             own = own,
@@ -648,6 +697,9 @@ public sealed class FrameWhy {
             baseLocalFloor = localFloor,
             baseDd14 = postDd14,
             baseTotalFrame = postPush + postSub,
+            cookieSize = ckSz,
+            cookieAlign = ckAl,
+            homeSavedPlaces = homeSavedPlaces,
         };
     }
 
@@ -699,11 +751,13 @@ public sealed class FrameWhy {
         var vOrig = new List<int>(N + 1); // original elem idx (-1 for split upper half)
         var origToVirt = new int[N];
         long mergeGapOffset = 0;
-        int mergeA = -1, mergeB = -1, splitX = -1, splitHiVirt = -1, reuseKeep = -1, reuseDrop = -1;
+        int mergeA = -1, mergeB = -1, splitX = -1, splitHiVirt = -1, isplitX = -1, reuseKeep = -1, reuseDrop = -1;
         long splitOff = 0;
+        var isplitExtraVirts = new List<int>();
 
         if (ov?.merge is var (ma, mb, mg)) { mergeA = ma; mergeB = mb; mergeGapOffset = mg; }
-        if (ov?.split is var (sx, so, slo, shi)) { splitX = sx; splitOff = so; }
+        if (ov?.split is { } sp0) { splitX = sp0.x; splitOff = sp0.splitOff; }
+        if (ov?.isplit is { } isp0) { isplitX = isp0.x; }
         if (ov?.reuse is var (rk, rd)) { reuseKeep = rk; reuseDrop = rd; }
 
         for (int i = 0; i < N; i++) {
@@ -729,9 +783,14 @@ public sealed class FrameWhy {
                 al = Math.Max(al, eb.align);
                 us += eb.uses;
             } else if (i == splitX && ov?.split is { } sp) {
-                sz = splitOff;
-                al = bySizeAlign(sz);
+                sz = sp.loSz > 0 ? sp.loSz : splitOff;
+                al = sp.loAl > 0 ? sp.loAl : bySizeAlign(sz);
                 us = Math.Max(1, sp.loUses);
+            } else if (i == isplitX && ov?.isplit is { } isp) {
+                sz = isp.loSize;
+                al = isp.loAlign > 0 ? isp.loAlign : bySizeAlign(sz);
+                long exUses = isp.extras.Sum(ex0 => ex0.uses);
+                us = Math.Max(1, e.uses - exUses);
             }
             vSize.Add(sz);
             vAlign.Add(al);
@@ -748,9 +807,10 @@ public sealed class FrameWhy {
         if (splitX >= 0 && ov?.split is { } sp2) {
             var ex = ps.elems[splitX];
             splitHiVirt = vSize.Count;
-            long hiSz = Math.Max(1, ex.size - splitOff);
+            long hiSz = sp2.hiSz > 0 ? sp2.hiSz : Math.Max(1, ex.size - splitOff);
+            long hiAl = sp2.hiAl > 0 ? sp2.hiAl : bySizeAlign(hiSz);
             vSize.Add(hiSz);
-            vAlign.Add(bySizeAlign(hiSz));
+            vAlign.Add(hiAl);
             vUses.Add(Math.Max(1, sp2.hiUses));
             vCls.Add(ex.cls);
             vBa.Add(ex.ba);
@@ -759,6 +819,23 @@ public sealed class FrameWhy {
             vLevel.Add(ex.gsLevel);
             vConf.Add([]);
             vOrig.Add(-1);
+        }
+
+        if (isplitX >= 0 && ov?.isplit is { } isp2) {
+            foreach (var ext in isp2.extras) {
+                int ev = vSize.Count;
+                isplitExtraVirts.Add(ev);
+                vSize.Add(ext.sz);
+                vAlign.Add(ext.al);
+                vUses.Add(Math.Max(1, ext.uses));
+                vCls.Add(4);
+                vBa.Add(0);
+                vPSize.Add(0);
+                vPPlace.Add(0);
+                vLevel.Add(0);
+                vConf.Add([]);
+                vOrig.Add(-1);
+            }
         }
 
         int VN = vSize.Count;
@@ -777,6 +854,9 @@ public sealed class FrameWhy {
                     vConf[vi].Add(vj);
                     if (i == splitX && splitHiVirt >= 0 && vj != splitHiVirt) vConf[splitHiVirt].Add(vj);
                     if (j == splitX && splitHiVirt >= 0 && vi != splitHiVirt) vConf[vi].Add(splitHiVirt);
+                    if (i == isplitX && isplitExtraVirts.Count > 0 && vCls[vj] != 5) {
+                        foreach (int ev in isplitExtraVirts) { vConf[ev].Add(vj); vConf[vj].Add(ev); }
+                    }
                 }
             }
         }
@@ -784,6 +864,19 @@ public sealed class FrameWhy {
             int vlo = origToVirt[splitX];
             vConf[vlo].Add(splitHiVirt);
             vConf[splitHiVirt].Add(vlo);
+        }
+        if (isplitX >= 0 && isplitExtraVirts.Count > 0) {
+            int vlo = origToVirt[isplitX];
+            for (int a = 0; a < isplitExtraVirts.Count; a++) {
+                int eva = isplitExtraVirts[a];
+                vConf[vlo].Add(eva);
+                vConf[eva].Add(vlo);
+                for (int b = a + 1; b < isplitExtraVirts.Count; b++) {
+                    int evb = isplitExtraVirts[b];
+                    vConf[eva].Add(evb);
+                    vConf[evb].Add(eva);
+                }
+            }
         }
         if (ov?.unconflict is not null) {
             foreach (var (a, b) in ov.unconflict) {
@@ -898,13 +991,46 @@ public sealed class FrameWhy {
             }
         }
 
-        // Compute resulting total frame size (MdmEstimateFrameInfo 1006b900)
-        long locRound = (dd14 + ps.alignGran - 1) & ~(ps.alignGran - 1);
-        long sub = locRound + ps.fixedLocalExtra + ps.argsArea;
+        // Compute resulting total frame size (MdmEstimateFrameInfo 1006b900) including GS cookie at end of dd14
+        // and any saved GPRs displaced out of parameter home slots by newly-homed variables (e.g. isplit)
+        long dd14AfterCookie = dd14;
+        long? cookiePlace = null;
+        if (ps.cookieSize > 0) cookiePlace = simPlace(ref dd14AfterCookie, ps.cookieSize, ps.cookieAlign, ps.alignGran);
+        long displacedHomeBytes = 0;
+        if (isplitX >= 0 && ps.homeSavedPlaces.Count > 0) {
+            var newlyOccupied = new HashSet<long>();
+            foreach (int ev in isplitExtraVirts)
+                if (vInHome[ev] && ps.homeSavedPlaces.Contains(vPlace[ev])) newlyOccupied.Add(vPlace[ev]);
+            if (newlyOccupied.Count > 0) {
+                // Count total free home slots still available across all own params
+                int stillFree = 0;
+                for (int k = 0; k < own; k++) {
+                    if (C[k].members.Count == 1) {
+                        int origIdx = vOrig[C[k].members.First()];
+                        if (origIdx >= 0 && ps.homeSavedPlaces.Contains(ps.elems[origIdx].paramPlace)) stillFree++;
+                    }
+                }
+                int displaced = Math.Max(0, ps.homeSavedPlaces.Count - stillFree);
+                displacedHomeBytes = displaced * 8L;
+            }
+        }
+        long locRound = (dd14AfterCookie + ps.alignGran - 1) & ~(ps.alignGran - 1);
+        long sub = locRound + ps.fixedLocalExtra + displacedHomeBytes + ps.argsArea;
         if (sub != 0 && (sub + 8 + ps.savedPushes) % ps.alignGran != 0) sub += 8;
         if (ps.extraAlignPad) sub += ps.extraAlignBytes;
         long totalFrame = ps.savedPushes + sub;
         long localFloor = -totalFrame + ps.argsArea;
+        long? cookieEntryOff = cookiePlace.HasValue ? localFloor + cookiePlace.Value : null;
+
+        List<(long origOff, long origEnd, long place, long entryOff, bool inHome)>? isplitExtrasRes = null;
+        if (isplitX >= 0 && ov?.isplit is { } isp3 && isplitExtraVirts.Count == isp3.extras.Count) {
+            isplitExtrasRes = new(isp3.extras.Count);
+            for (int k = 0; k < isp3.extras.Count; k++) {
+                int ev = isplitExtraVirts[k];
+                long ent = vInHome[ev] ? vPlace[ev] : localFloor + vPlace[ev];
+                isplitExtrasRes.Add((isp3.extras[k].origOff, isp3.extras[k].origEnd, vPlace[ev], ent, vInHome[ev]));
+            }
+        }
 
         var origPlaces = new long[N];
         var origEntry = new long[N];
@@ -945,6 +1071,19 @@ public sealed class FrameWhy {
                         else mis += cnt;
                     }
                 }
+            } else if (i == isplitX && isplitExtrasRes is not null && ov?.isplit is { } isp4) {
+                long loEnt = vInHome[origToVirt[isplitX]] ? vPlace[origToVirt[isplitX]] : localFloor + vPlace[origToVirt[isplitX]];
+                foreach (var (mOff, votes) in e.memberWantVotes) {
+                    long actual = loEnt + mOff;
+                    foreach (var ext in isplitExtrasRes) {
+                        if (mOff >= ext.origOff && mOff < ext.origEnd) { actual = ext.entryOff + (mOff - ext.origOff); break; }
+                    }
+                    long adjActual = actual < 0 ? actual - saveShift : actual;
+                    foreach (var (wOff, cnt) in votes) {
+                        if (actual == wOff || adjActual == wOff) hits += cnt;
+                        else mis += cnt;
+                    }
+                }
             } else if (e.wantEntryOff.HasValue) {
                 long adjEnt = origEntry[i] < 0 ? origEntry[i] - saveShift : origEntry[i];
                 foreach (var (wOff, cnt) in e.wantVotes) {
@@ -952,6 +1091,12 @@ public sealed class FrameWhy {
                     else mis += cnt;
                 }
             }
+        }
+        // Score GS cookie target offset (prologue store + epilogue check = 2 instructions)
+        if (ps.wantCookieEntryOff is long wantCk && cookieEntryOff is long haveCk) {
+            long adjCk = haveCk - saveShift;
+            if (haveCk == wantCk || adjCk == wantCk) hits += 2;
+            else mis += 2;
         }
         int framePen = totalFrame == expectedFrameAfterStackPack ? 0 : (int)Math.Min(12, Math.Abs(totalFrame - expectedFrameAfterStackPack) / 4 + 2);
         return new SimResult {
@@ -961,6 +1106,8 @@ public sealed class FrameWhy {
             dd14 = dd14,
             totalFrame = totalFrame,
             localFloor = localFloor,
+            cookieEntryOff = cookieEntryOff,
+            isplitExtras = isplitExtrasRes,
             score = mis * 3 + framePen,
             offsetHits = hits,
         };
@@ -1000,11 +1147,16 @@ public sealed class FrameWhy {
         cm.w32(cm.tls + 0x11500, 0);
 
         // Group elements by assigned place (home or local) to build overlay records T+0x11500
-        var byPlace = new Dictionary<(bool home, long place), (long size, List<int> elems)>();
+        var byPlace = new Dictionary<(bool home, long place), (long size, List<long> symPs)>();
         for (int i = 0; i < ps.elems.Count; i++) {
             var e = ps.elems[i];
             bool inHome = sim.entryOffs[i] >= 8;
             long pl = sim.places[i];
+            long sz = ov?.isplit is { } ispSz && ispSz.x == i ? ispSz.loSize : e.size;
+            if (ov?.isplit is { } ispSz2 && ispSz2.x == i) {
+                cm.sy(e.symP).size = sz;
+                if (e.feP != 0) cm.w32(e.feP + 0x1c, sz);
+            }
             if (e.cls == 4 && e.feP != 0) {
                 cm.w32(e.feP + 0x20, cm.u32(e.feP + 0x20) | 0x800);
                 cm.w32(e.feP + 0x18, pl);
@@ -1013,43 +1165,92 @@ public sealed class FrameWhy {
             }
             cm.sy(e.symP).b9 |= 0x20;
             var key = (inHome, pl);
-            if (!byPlace.TryGetValue(key, out var rec)) byPlace[key] = rec = (e.size, []);
-            rec.elems.Add(i);
-            if (e.size > rec.size) byPlace[key] = (e.size, rec.elems);
+            if (!byPlace.TryGetValue(key, out var rec)) byPlace[key] = rec = (sz, []);
+            rec.symPs.Add(e.symP);
+            if (sz > rec.size) byPlace[key] = (sz, rec.symPs);
         }
 
         // If split override: adjust upper-half member displacements on splitX so Encode emits exact split offsets
-        if (ov?.split is var (sx, splitOff, _, _)) {
-            var ex = ps.elems[sx];
-            // Find hiVirt's assigned place from sim.colours
+        if (ov?.split is { } spApply) {
+            var ex = ps.elems[spApply.x];
             long hiPlace = -1;
             foreach (var c in sim.colours) {
                 if (c.members.Contains(ps.elems.Count)) { hiPlace = c.place; break; }
             }
             if (hiPlace >= 0) {
-                long loPlace = sim.places[sx];
-                long delta = hiPlace - (loPlace + splitOff);
+                long loPlace = sim.places[spApply.x];
+                long delta = hiPlace - (loPlace + spApply.splitOff);
                 if (delta != 0) {
                     foreach (var t in cm.list()) {
                         if (!t.instr) continue;
                         foreach (var o in t.srcs().Concat(t.dsts())) {
-                            if (o.kind is 5 or 6 && !o.msym.no && o.msym.@base.p == ex.symP && o.disp >= splitOff)
+                            if (o.kind is 5 or 6 && !o.msym.no && o.msym.@base.p == ex.symP && o.disp >= spApply.splitOff)
                                 o.disp += delta;
                         }
                     }
                 }
             }
         }
+        // If isplit override: materialize genuine cls=4 symbols for each split-out trailing field,
+        // rebind their Tu operands, and register them in their assigned (home or local) overlay slot so MdmCalculateFrameInfo is 100% exact!
+        if (ov?.isplit is { } ispApply && sim.isplitExtras is not null) {
+            var ex = ps.elems[ispApply.x];
+            var extSyms = new List<(long origOff, long origEnd, Sy sym)>(sim.isplitExtras.Count);
+            foreach (var ext in sim.isplitExtras) {
+                long esz = Math.Max(1, ext.origEnd - ext.origOff);
+                long nfe = cm.alloc(0x70);
+                cm.w8(nfe + 0x34, 1);
+                cm.w8(nfe + 0x3f, 2);
+                cm.w32(nfe + 0x18, ext.place);
+                cm.w32(nfe + 0x1c, esz);
+                cm.w32(nfe + 0x20, 0x800);
+                var ns = cm.fresh(5);
+                ns.cls = 4;
+                ns.@base = ns;
+                ns.size = esz;
+                ns.align = esz >= 8 ? 4 : esz >= 4 ? 3 : 1;
+                ns.b9 |= 0x20;
+                cm.w32(ns.p + 4, nfe);
+                var key = (ext.inHome, ext.place);
+                if (!byPlace.TryGetValue(key, out var rec)) byPlace[key] = rec = (esz, []);
+                rec.symPs.Add(ns.p);
+                if (esz > rec.size) byPlace[key] = (esz, rec.symPs);
+                extSyms.Add((ext.origOff, ext.origEnd, ns));
+            }
+            foreach (var t in cm.list()) {
+                if (!t.instr) continue;
+                foreach (var o in t.srcs().Concat(t.dsts())) {
+                    if (o.kind is 5 or 6 && !o.msym.no && o.msym.@base.p == ex.symP) {
+                        long effOff = o.msym.off + o.disp;
+                        foreach (var (origOff, origEnd, ns) in extSyms) {
+                            if (effOff >= origOff && effOff < origEnd) {
+                                o.msym = ns;
+                                o.disp = effOff - origOff;
+                                break;
+                            }
+                        }
+                    } else if (o.kind is 2 or 3 && !o.sym.no && o.sym.@base.p == ex.symP) {
+                        long effOff = o.sym.off;
+                        foreach (var (origOff, origEnd, ns) in extSyms) {
+                            if (effOff >= origOff && effOff < origEnd) {
+                                o.sym = ns;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
-        foreach (var ((_, pl), (sz, els)) in byPlace) {
+        foreach (var ((_, pl), (sz, symPs)) in byPlace) {
             long r = cm.alloc(0x10);
             cm.w32(r, pl);
             cm.w32(r + 4, sz);
             cm.w32(r + 0xc, cm.T(0x11500));
             cm.w32(cm.tls + 0x11500, r);
-            foreach (int i in els) {
+            foreach (long sp0 in symPs) {
                 long eNode = cm.alloc(8);
-                cm.w32(eNode + 4, ps.elems[i].symP);
+                cm.w32(eNode + 4, sp0);
                 cm.w32(eNode, cm.u32(r + 8));
                 cm.w32(r + 8, eNode);
             }
@@ -1068,22 +1269,28 @@ public sealed class FrameWhy {
     sealed class DeclInfo {
         public required string varName;
         public required int declIdx;
+        public int declBodyIdx = -1;        // >=0 when declared on its own line inside a multi-line inner `{ ... }` block
         public required string rawDecl;
         public required string typeName;
         public required long explicitAlign; // 0 if none
         public required bool isVolatile;
         public required int arrCount;       // 0 if not array
-        public required string kind;        // "struct_u", "union_u", "wrap", "btype", "array", "scalar"
+        public required string kind;        // "struct_u", "union_u", "inline_struct", "wrap", "btype", "array", "scalar", "scoped"
         public string? headLine;
         public int headIdx = -1;
         public long curSize;
         public long minUsedSize;
         public List<(long off, long end, string type)> fields = [];
+        public List<(long off, long end, string type, string name, bool isPad, long arrCount, string rawPart)> inlineFields = [];
+        public List<(long trueOff, long end, string type, string rawMember, string accessName, long pad)> unionMembers = [];
+        public (long off, string accessName, string rawPart)? sentinelField;
         public int firstBodyIdx = -1, lastBodyIdx = -1;
         public int firstDepth = -1, lastDepth = -1;
         public bool addrOnly;
         public bool addrTaken;
         public bool inInnerScope;
+        public bool singleLineScope;
+        public bool isMutableDecl => !singleLineScope && (declIdx >= 0 || declBodyIdx >= 0);
     }
 
     static long typeSizeOf(string t) => t switch {
@@ -1095,107 +1302,200 @@ public sealed class FrameWhy {
         _ => BTYPE_RX.Match(t) is { Success: true } bm ? long.Parse(bm.Groups[1].Value) : 0,
     };
 
+    static long typeAlignOf(string t) => t switch {
+        "s1" or "u1" or "char" or "bool" => 1,
+        "s2" or "u2" or "short" => 2,
+        "s4" or "u4" or "f4" or "int" or "float" => 4,
+        "s8" or "u8" or "f8" or "P" or "PR" or "PC" or "PCR" or "PF" => 8,
+        "__m128" or "__m128i" or "__m128d" => 16,
+        _ => BTYPE_RX.Match(t) is { Success: true } bm ? Math.Min(8, Math.Max(1, bySizeAlign(long.Parse(bm.Groups[1].Value)))) : 8,
+    };
+
+    static (long size, long align) headStructMetrics(string line) {
+        if (STRUCT_U_RX.Match(line) is { Success: true } sm) {
+            long cur = 0, maxAl = 1;
+            foreach (string part in sm.Groups[2].Value.Split(';', StringSplitOptions.RemoveEmptyEntries)) {
+                string q = part.Trim();
+                if (Regex.Match(q, @"^char p(\d+)\[(\d+)\]$") is { Success: true } pm) {
+                    cur = Math.Max(cur, long.Parse(pm.Groups[1].Value) + long.Parse(pm.Groups[2].Value));
+                } else if (Regex.Match(q, @"^(?:__declspec\(align\((\d+)\)\) )*(?:volatile )?(\w+) o(\d+)(?:\[(\d+)\])?$") is { Success: true } fm) {
+                    string ft = fm.Groups[2].Value;
+                    long off = long.Parse(fm.Groups[3].Value);
+                    long cnt = fm.Groups[4].Success ? long.Parse(fm.Groups[4].Value) : 1;
+                    long fa = fm.Groups[1].Success ? Math.Max(long.Parse(fm.Groups[1].Value), typeAlignOf(ft)) : typeAlignOf(ft);
+                    maxAl = Math.Max(maxAl, fa);
+                    cur = Math.Max(cur, off + Math.Max(1, typeSizeOf(ft)) * cnt);
+                }
+            }
+            return (((cur + maxAl - 1) & ~(maxAl - 1)), maxAl);
+        }
+        if (UNION_U_RX.Match(line) is { Success: true } um) {
+            long sz = long.Parse(um.Groups[3].Value), maxAl = 1;
+            foreach (Match fm in UNION_MEM_RX.Matches(um.Groups[2].Value))
+                maxAl = Math.Max(maxAl, typeAlignOf(fm.Groups[2].Value));
+            return (((sz + maxAl - 1) & ~(maxAl - 1)), maxAl);
+        }
+        return (0, 1);
+    }
+
+    static DeclInfo? parseOneDecl(
+        string d, int declIdx, int declBodyIdx, bool inInnerScope,
+        Dictionary<string, (int idx, string line)> headStructs,
+        Dictionary<string, (long size, long align)> headInfo,
+        Dict<string, (long at, long n)> frameMap) {
+        var dm = DECL_RX.Match(d);
+        if (!dm.Success) return null;
+        string v = dm.Groups["var"].Value;
+        string ty = dm.Groups["type"].Value;
+        string alStr = dm.Groups["align"].Value;
+        long expAl = 0;
+        foreach (Match am in Regex.Matches(alStr, @"align\((\d+)\)"))
+            expAl = Math.Max(expAl, long.Parse(am.Groups[1].Value));
+        bool isVol = dm.Groups["vol"].Success;
+        int arrN = dm.Groups["arr"].Success ? int.Parse(dm.Groups["arr"].Value.Trim('[', ']')) : 0;
+
+        var info = new DeclInfo {
+            varName = v,
+            declIdx = declIdx,
+            declBodyIdx = declBodyIdx,
+            rawDecl = d,
+            typeName = ty,
+            explicitAlign = expAl,
+            isVolatile = isVol,
+            arrCount = arrN,
+            kind = "scalar",
+            inInnerScope = inInnerScope,
+        };
+
+        if (headStructs.TryGetValue(ty, out var hs)) {
+            info.headIdx = hs.idx;
+            info.headLine = hs.line;
+            if (STRUCT_U_RX.Match(hs.line) is { Success: true } sm) {
+                info.kind = "struct_u";
+                long cur = 0, maxReal = 0, maxAl = 1;
+                foreach (string part in sm.Groups[2].Value.Split(';', StringSplitOptions.RemoveEmptyEntries)) {
+                    string q = part.Trim();
+                    var pm = Regex.Match(q, @"^char p(\d+)\[(\d+)\]$");
+                    if (pm.Success) {
+                        long off = long.Parse(pm.Groups[1].Value), len = long.Parse(pm.Groups[2].Value);
+                        cur = Math.Max(cur, off + len);
+                        continue;
+                    }
+                    var fm = Regex.Match(q, @"^(?:__declspec\(align\(\d+\)\) )*(?:volatile )?(\w+) o(\d+)(?:\[(\d+)\])?$");
+                    if (fm.Success) {
+                        string ft = fm.Groups[1].Value;
+                        long off = long.Parse(fm.Groups[2].Value);
+                        long cnt = fm.Groups[3].Success ? long.Parse(fm.Groups[3].Value) : 1;
+                        long fsz = Math.Max(1, typeSizeOf(ft)) * cnt;
+                        maxAl = Math.Max(maxAl, typeAlignOf(ft));
+                        info.fields.Add((off, off + fsz, ft));
+                        cur = Math.Max(cur, off + fsz);
+                        maxReal = Math.Max(maxReal, off + fsz);
+                    }
+                }
+                cur = (cur + maxAl - 1) & ~(maxAl - 1);
+                info.curSize = frameMap.TryGet(v, out var fr) ? fr.n : cur;
+                if (cur > info.curSize) info.curSize = cur;
+                info.minUsedSize = maxReal > 0 ? maxReal : 1;
+            } else if (UNION_U_RX.Match(hs.line) is { Success: true } um) {
+                info.kind = "union_u";
+                info.curSize = long.Parse(um.Groups[3].Value);
+                long maxReal = 0;
+                foreach (Match fm in UNION_MEM_RX.Matches(um.Groups[2].Value)) {
+                    long pad = fm.Groups[1].Success ? long.Parse(fm.Groups[1].Value) : 0;
+                    string ft = fm.Groups[2].Value;
+                    long fAl = typeAlignOf(ft);
+                    long trueOff = (pad + fAl - 1) & ~(fAl - 1);
+                    long sz = Math.Max(1, typeSizeOf(ft));
+                    string acc = $"m{fm.Groups[3].Value}_{fm.Groups[4].Value}_{fm.Groups[5].Value}.f";
+                    maxReal = Math.Max(maxReal, trueOff + sz);
+                    info.fields.Add((trueOff, trueOff + sz, ft));
+                    info.unionMembers.Add((trueOff, trueOff + sz, ft, fm.Value, acc, pad));
+                }
+                info.minUsedSize = maxReal > 0 ? maxReal : 1;
+            }
+        } else if (STRUCT_WRAP_RX.Match(ty) is { Success: true } wm) {
+            info.kind = "wrap";
+            long innerSz = Math.Max(1, typeSizeOf(wm.Groups[1].Value));
+            long pad = wm.Groups[2].Success ? long.Parse(wm.Groups[2].Value) : 0;
+            info.curSize = innerSz + pad;
+            info.minUsedSize = innerSz;
+        } else if (ty.StartsWith("struct {") && ty.EndsWith('}')) {
+            info.kind = "inline_struct";
+            string inner = ty[8..^1].Trim();
+            long cur = 0, maxAl = 1, maxReal = 0;
+            foreach (string rawPart in inner.Split(';', StringSplitOptions.RemoveEmptyEntries)) {
+                string q = rawPart.Trim();
+                var fm = Regex.Match(q, @"^(?:__declspec\(align\((\d+)\)\) )*(?:volatile )?(\w+)\s+(\w+)(?:\[(\d+)\])?$");
+                if (!fm.Success) continue;
+                string ft = fm.Groups[2].Value;
+                string fn = fm.Groups[3].Value;
+                long cnt = fm.Groups[4].Success ? long.Parse(fm.Groups[4].Value) : 1;
+                long fsz, fal;
+                if (headInfo.TryGetValue(ft, out var hi)) { fsz = hi.size; fal = hi.align; }
+                else { fsz = Math.Max(1, typeSizeOf(ft)); fal = typeAlignOf(ft); }
+                if (fm.Groups[1].Success) fal = Math.Max(fal, long.Parse(fm.Groups[1].Value));
+                if (BTYPE_RX.Match(ft) is { Success: true } btm) {
+                    long bz = long.Parse(btm.Groups[1].Value);
+                    fsz = bz;
+                    fal = bz >= 8 && bz % 8 == 0 ? 8 : bz >= 4 && bz % 4 == 0 ? 4 : 1;
+                }
+                cur = (cur + fal - 1) & ~(fal - 1);
+                long totalFsz = fsz * cnt;
+                bool isPad = ft == "char" && Regex.IsMatch(fn, @"^[xp]\d*$") && cnt > 1;
+                info.inlineFields.Add((cur, cur + totalFsz, ft, fn, isPad, cnt, q));
+                if (!isPad) {
+                    info.fields.Add((cur, cur + totalFsz, ft));
+                    maxReal = Math.Max(maxReal, cur + totalFsz);
+                }
+                cur += totalFsz;
+                maxAl = Math.Max(maxAl, fal);
+            }
+            info.curSize = (cur + maxAl - 1) & ~(maxAl - 1);
+            info.minUsedSize = maxReal > 0 ? maxReal : 1;
+        } else if (BTYPE_RX.Match(ty) is { Success: true } bm) {
+            info.kind = "btype";
+            info.curSize = long.Parse(bm.Groups[1].Value);
+            info.minUsedSize = 1;
+        } else if (arrN > 0) {
+            info.kind = "array";
+            long esz = Math.Max(1, typeSizeOf(ty));
+            info.curSize = esz * arrN;
+            info.minUsedSize = esz;
+        } else {
+            info.curSize = typeSizeOf(ty);
+            info.minUsedSize = info.curSize;
+        }
+        return info;
+    }
+
     static Dictionary<string, DeclInfo> parseDecls(rcread.Src src) {
         var res = new Dictionary<string, DeclInfo>();
         var headStructs = new Dictionary<string, (int idx, string line)>();
+        var headInfo = new Dictionary<string, (long size, long align)>();
         for (int i = 0; i < src.head.Count; i++) {
             string h = src.head[i].Trim();
-            if (STRUCT_U_RX.Match(h) is { Success: true } sm) headStructs[sm.Groups[1].Value] = (i, h);
-            else if (UNION_U_RX.Match(h) is { Success: true } um) headStructs[um.Groups[1].Value] = (i, h);
+            if (STRUCT_U_RX.Match(h) is { Success: true } sm) {
+                headStructs[sm.Groups[1].Value] = (i, h);
+                headInfo[sm.Groups[1].Value] = headStructMetrics(h);
+            } else if (UNION_U_RX.Match(h) is { Success: true } um) {
+                headStructs[um.Groups[1].Value] = (i, h);
+                headInfo[um.Groups[1].Value] = headStructMetrics(h);
+            }
         }
 
         var frameMap = rcread.frame(src);
         for (int di = 0; di < src.decl.Count; di++) {
-            string d = src.decl[di].Trim();
-            var dm = DECL_RX.Match(d);
-            if (!dm.Success) continue;
-            string v = dm.Groups["var"].Value;
-            string ty = dm.Groups["type"].Value;
-            string alStr = dm.Groups["align"].Value;
-            long expAl = 0;
-            foreach (Match am in Regex.Matches(alStr, @"align\((\d+)\)"))
-                expAl = Math.Max(expAl, long.Parse(am.Groups[1].Value));
-            bool isVol = dm.Groups["vol"].Success;
-            int arrN = dm.Groups["arr"].Success ? int.Parse(dm.Groups["arr"].Value.Trim('[', ']')) : 0;
-
-            var info = new DeclInfo {
-                varName = v,
-                declIdx = di,
-                rawDecl = d,
-                typeName = ty,
-                explicitAlign = expAl,
-                isVolatile = isVol,
-                arrCount = arrN,
-                kind = "scalar",
-            };
-
-            if (headStructs.TryGetValue(ty, out var hs)) {
-                info.headIdx = hs.idx;
-                info.headLine = hs.line;
-                if (STRUCT_U_RX.Match(hs.line) is { Success: true } sm) {
-                    info.kind = "struct_u";
-                    long cur = 0, maxReal = 0;
-                    foreach (string part in sm.Groups[2].Value.Split(';', StringSplitOptions.RemoveEmptyEntries)) {
-                        string q = part.Trim();
-                        var pm = Regex.Match(q, @"^char p(\d+)\[(\d+)\]$");
-                        if (pm.Success) {
-                            long off = long.Parse(pm.Groups[1].Value), len = long.Parse(pm.Groups[2].Value);
-                            cur = Math.Max(cur, off + len);
-                            continue;
-                        }
-                        var fm = Regex.Match(q, @"^(?:__declspec\(align\(\d+\)\) )*(?:volatile )?(\w+) o(\d+)(?:\[(\d+)\])?$");
-                        if (fm.Success) {
-                            string ft = fm.Groups[1].Value;
-                            long off = long.Parse(fm.Groups[2].Value);
-                            long cnt = fm.Groups[3].Success ? long.Parse(fm.Groups[3].Value) : 1;
-                            long fsz = Math.Max(1, typeSizeOf(ft)) * cnt;
-                            info.fields.Add((off, off + fsz, ft));
-                            cur = Math.Max(cur, off + fsz);
-                            maxReal = Math.Max(maxReal, off + fsz);
-                        }
-                    }
-                    info.curSize = frameMap.TryGet(v, out var fr) ? fr.n : cur;
-                    if (cur > info.curSize) info.curSize = cur;
-                    info.minUsedSize = maxReal > 0 ? maxReal : 1;
-                } else if (UNION_U_RX.Match(hs.line) is { Success: true } um) {
-                    info.kind = "union_u";
-                    info.curSize = long.Parse(um.Groups[3].Value);
-                    long maxReal = 0;
-                    foreach (Match fm in UNION_MEM_RX.Matches(um.Groups[2].Value)) {
-                        long off = long.Parse(fm.Groups[3].Value);
-                        long sz = Math.Max(1, long.Parse(fm.Groups[5].Value));
-                        maxReal = Math.Max(maxReal, off + sz);
-                        info.fields.Add((off, off + sz, fm.Groups[2].Value));
-                    }
-                    info.minUsedSize = maxReal > 0 ? maxReal : 1;
-                }
-            } else if (STRUCT_WRAP_RX.Match(ty) is { Success: true } wm) {
-                info.kind = "wrap";
-                long innerSz = Math.Max(1, typeSizeOf(wm.Groups[1].Value));
-                long pad = wm.Groups[2].Success ? long.Parse(wm.Groups[2].Value) : 0;
-                info.curSize = innerSz + pad;
-                info.minUsedSize = innerSz;
-            } else if (BTYPE_RX.Match(ty) is { Success: true } bm) {
-                info.kind = "btype";
-                info.curSize = long.Parse(bm.Groups[1].Value);
-                info.minUsedSize = 1;
-            } else if (arrN > 0) {
-                info.kind = "array";
-                long esz = Math.Max(1, typeSizeOf(ty));
-                info.curSize = esz * arrN;
-                info.minUsedSize = esz;
-            } else {
-                info.curSize = typeSizeOf(ty);
-                info.minUsedSize = info.curSize;
-            }
-            res[v] = info;
+            if (parseOneDecl(src.decl[di].Trim(), di, -1, false, headStructs, headInfo, frameMap) is { } info)
+                res[info.varName] = info;
         }
 
-        // Scan body for live spans, brace depths, addrTaken, addrOnly, and inner-scope declarations
+        // Scan body for live spans, brace depths, addrTaken, addrOnly, and inner-scope declarations (both `{ T v;` and multi-line block decls!)
         int depth = 0;
         var depths = new int[src.body.Count];
         for (int bi = 0; bi < src.body.Count; bi++) {
             string ln = src.body[bi];
+            string trimmed = ln.Trim();
             if (ln.StartsWith('}') && !ln.EndsWith('{')) depth = Math.Max(0, depth - 1);
             depths[bi] = depth;
             if (ln.StartsWith('{') && ln.Contains(';') && Regex.Match(ln, @"^\{ .*?\b(v\d+)(?:\[\d+\])?;") is { Success: true } ism) {
@@ -1203,10 +1503,14 @@ public sealed class FrameWhy {
                 if (!res.ContainsKey(iv)) {
                     res[iv] = new DeclInfo {
                         varName = iv, declIdx = -1, rawDecl = ln, typeName = "", explicitAlign = 0,
-                        isVolatile = false, arrCount = 0, kind = "scoped", inInnerScope = true,
+                        isVolatile = false, arrCount = 0, kind = "scoped", inInnerScope = true, singleLineScope = true,
                         firstBodyIdx = bi, lastBodyIdx = bi, firstDepth = depth, lastDepth = depth,
                     };
                 }
+            } else if (depth > 0 && !trimmed.Contains('=') && !trimmed.Contains('(') &&
+                       parseOneDecl(trimmed, -1, bi, true, headStructs, headInfo, frameMap) is { } binfo &&
+                       !res.ContainsKey(binfo.varName)) {
+                res[binfo.varName] = binfo;
             }
             if ((rcread.opens(ln) || ln.StartsWith('{')) && !ln.StartsWith('}')) depth++;
         }
@@ -1218,6 +1522,7 @@ public sealed class FrameWhy {
             long maxPtrOff = info.minUsedSize;
             var ptrOffRx = new Regex($@"\*\(\s*(?:volatile\s+)?(\w+)\*\s*\)\(\s*\(s8\)&{v}(?:\s*\+\s*(\d+)i64)?\s*\)");
             for (int bi = 0; bi < src.body.Count; bi++) {
+                if (bi == info.declBodyIdx) continue;
                 string ln = src.body[bi];
                 if (!rxAny.IsMatch(ln)) continue;
                 if (info.firstBodyIdx < 0) { info.firstBodyIdx = bi; info.firstDepth = depths[bi]; }
@@ -1234,6 +1539,44 @@ public sealed class FrameWhy {
             info.addrTaken = anyAddr;
             info.addrOnly = anyAddr && !anyNonAddr;
             if (maxPtrOff > info.minUsedSize) info.minUsedSize = maxPtrOff;
+
+            // Detect trailing 1-byte past-the-end sentinel char field (only ever used via `&v.oK` or `&v.mK_6_0.f`)
+            if (info.kind == "struct_u" && info.fields.Count >= 1) {
+                var lastF = info.fields.OrderBy(f => f.end).Last();
+                if (lastF.type == "char" && lastF.end - lastF.off == 1) {
+                    string acc = $"o{lastF.off}";
+                    var rxVal = new Regex($@"(?<!&)\b{v}\.{acc}\b");
+                    var rxAddr = new Regex($@"&{v}\.{acc}\b");
+                    bool usedByAddr = false, usedByVal = false;
+                    for (int bi = 0; bi < src.body.Count; bi++) {
+                        if (bi == info.declBodyIdx) continue;
+                        if (rxAddr.IsMatch(src.body[bi])) usedByAddr = true;
+                        if (rxVal.IsMatch(src.body[bi])) { usedByVal = true; break; }
+                    }
+                    if (usedByAddr && !usedByVal) {
+                        info.sentinelField = (lastF.off, acc, $"char {acc}");
+                        long prevMax = info.fields.Where(f => f.off != lastF.off).Select(f => f.end).DefaultIfEmpty(0).Max();
+                        info.minUsedSize = Math.Max(1, Math.Min(lastF.off, Math.Max(prevMax, 1)));
+                    }
+                }
+            } else if (info.kind == "union_u" && info.unionMembers.Count >= 2) {
+                var lastM = info.unionMembers.OrderBy(m => m.end).Last();
+                long prevMax = info.unionMembers.Where(m => m.accessName != lastM.accessName).Select(m => m.end).DefaultIfEmpty(0).Max();
+                if (lastM.type == "char" && lastM.end - lastM.trueOff == 1 && prevMax <= lastM.trueOff) {
+                    var rxVal = new Regex($@"(?<!&)\b{v}\.{Regex.Escape(lastM.accessName)}\b");
+                    var rxAddr = new Regex($@"&{v}\.{Regex.Escape(lastM.accessName)}\b");
+                    bool usedByAddr = false, usedByVal = false;
+                    for (int bi = 0; bi < src.body.Count; bi++) {
+                        if (bi == info.declBodyIdx) continue;
+                        if (rxAddr.IsMatch(src.body[bi])) usedByAddr = true;
+                        if (rxVal.IsMatch(src.body[bi])) { usedByVal = true; break; }
+                    }
+                    if (usedByAddr && !usedByVal) {
+                        info.sentinelField = (lastM.trueOff, lastM.accessName, lastM.rawMember);
+                        info.minUsedSize = Math.Max(1, prevMax);
+                    }
+                }
+            }
         }
         return res;
     }
@@ -1368,11 +1711,13 @@ public sealed class FrameWhy {
         bestSkel = baselineSkel;
         if (baselineRows == 0) { totalMs = totalSw.ElapsedMilliseconds; return; }
 
-        // 2. Extract target & baseline frame places and StackPack state
+        // 2. Extract target & baseline frame places (including GS cookie) and StackPack state
         var (gPlaces, gPush, gSub, gXmm) = framePlaces(want);
         var (oPlaces, oPush, oSub, oXmm) = framePlaces(baseGIs);
         wantPush = gPush; wantSub = gSub; wantFrame = gPush + gSub;
         havePush = oPush; haveSub = oSub; haveFrame = oPush + oSub;
+        wantCookieEntryOff = findCookieEntryOff(want, gPlaces);
+        haveCookieEntryOff = findCookieEntryOff(baseGIs, oPlaces);
         // Separate NColor callee-saved register diff (xmm6..15 + push parity) from StackPack local-area diff!
         long pushRoundDelta = ((gPush + 8) & ~15L) - ((oPush + 8) & ~15L);
         ncolorSaveDiff = (gXmm - oXmm) + pushRoundDelta;
@@ -1383,9 +1728,11 @@ public sealed class FrameWhy {
         var ps = extractPackState(prePackMem, bm, oPush, oSub);
         prePackMem.deadlineTicks = 0;
         if (ps is null) { totalMs = totalSw.ElapsedMilliseconds; return; }
+        ps.haveCookieEntryOff = haveCookieEntryOff;
+        ps.wantCookieEntryOff = wantCookieEntryOff;
         // prePackMem only READ process pages during extractPackState (zero writes), so warming prePackSnap from it is 100% clean!
         warmProcessPages(prePackSnap!, prePackMem);
-        log($"extractPackState ok elems={ps.elems.Count} own={ps.own}");
+        log($"extractPackState ok elems={ps.elems.Count} own={ps.own} ckHave={haveCookieEntryOff} ckWant={wantCookieEntryOff}");
         haveLocalArea = ps.baseDd14;
         frameElements = ps.elems.Count;
 
@@ -1436,17 +1783,17 @@ public sealed class FrameWhy {
                     if (want[gi].mn == baseGIs[oj].mn) votePair(gi, oj);
                 }
             } else if (tag == "replace") {
-                // Match same-mnemonic frame instructions inside small replace hunks
+                // Match same-mnemonic frame instructions inside replace hunks (ordered greedy match up to 24 instrs)
                 int lenG = (int)(i2 - i1), lenO = (int)(j2 - j1);
-                if (lenG <= 6 && lenO <= 6) {
-                    var usedO = new HashSet<int>();
+                if (lenG <= 24 && lenO <= 24) {
+                    int nextO = (int)j1;
                     for (int gi = (int)i1; gi < i2; gi++) {
                         if (gPlaces[gi] is null) continue;
-                        for (int oj = (int)j1; oj < j2; oj++) {
-                            if (usedO.Contains(oj) || oPlaces[oj] is null) continue;
+                        for (int oj = nextO; oj < j2; oj++) {
+                            if (oPlaces[oj] is null) continue;
                             if (want[gi].mn == baseGIs[oj].mn) {
                                 votePair(gi, oj);
-                                usedO.Add(oj);
+                                nextO = oj + 1;
                                 break;
                             }
                         }
@@ -1466,7 +1813,8 @@ public sealed class FrameWhy {
         baseSim = simStackPack(ps);
         wrongPlaces = [];
         frameChanges = [];
-        bool hasFrameProblem = (wantFrame != haveFrame) || frameOffsetDiffs > 0 || ps.elems.Any(e => e.mismatchCount > 0);
+        bool cookieMismatch = wantCookieEntryOff.HasValue && haveCookieEntryOff.HasValue && wantCookieEntryOff.Value != haveCookieEntryOff.Value;
+        bool hasFrameProblem = (wantFrame != haveFrame) || frameOffsetDiffs > 0 || cookieMismatch || ps.elems.Any(e => e.mismatchCount > 0);
         if (!hasFrameProblem) { totalMs = totalSw.ElapsedMilliseconds; return; }
 
         rcread.Src? src = null;
@@ -1492,11 +1840,16 @@ public sealed class FrameWhy {
             wrongPlaces.Add(new WrongPlace(el.name, el.cls, el.size, el.align, el.uses,
                 el.haveEntryOff, wo, el.havePlace, el.wantVoteCount, el.mismatchCount, reason));
         }
+        if (cookieMismatch) {
+            long ckPlace = baseSim.cookieEntryOff.HasValue ? baseSim.cookieEntryOff.Value - baseSim.localFloor : ps.baseDd14;
+            wrongPlaces.Add(new WrongPlace("__security_cookie", 4, ps.cookieSize, ps.cookieAlign, 2,
+                haveCookieEntryOff!.Value, wantCookieEntryOff!.Value, ckPlace, 2, 2, "cookie_offset"));
+        }
 
         var simSw = Stopwatch.StartNew();
 
         if (Environment.GetEnvironmentVariable("FRW_DBG") == "1") {
-            Console.Error.WriteLine($"[FRW_DBG] frame have={haveFrame}(p={havePush}+s={haveSub},dd14={haveLocalArea},args={ps.argsArea}) want={wantFrame}(p={wantPush}+s={wantSub}) offDiffs={frameOffsetDiffs} baseSimScore={baseSim.score}");
+            Console.Error.WriteLine($"[FRW_DBG] frame have={haveFrame}(p={havePush}+s={haveSub},dd14={haveLocalArea},args={ps.argsArea}) want={wantFrame}(p={wantPush}+s={wantSub}) offDiffs={frameOffsetDiffs} ck={haveCookieEntryOff}->{wantCookieEntryOff} baseSimScore={baseSim.score}");
             foreach (var el in ps.elems) {
                 if (el.cls == 5 && el.wantVoteCount == 0) continue;
                 Console.Error.WriteLine($"  elem[{el.idx}] {el.name} cls={el.cls} sz={el.size} al={el.align} u={el.uses} have={el.haveEntryOff}({el.havePlace}) want={el.wantEntryOff?.ToString() ?? "-"} (v={el.wantVoteCount},mis={el.mismatchCount})");
@@ -1515,7 +1868,14 @@ public sealed class FrameWhy {
             if (res.score < baseSim.score || (allowNeutral && res.score <= baseSim.score && res.totalFrame == wantFrame)) {
                 simWinners.Add(new(spec, gate, res.score, ov));
             }
-            if (res.score <= baseSim.score + 6) {
+            bool helpfulForCombo = res.score <= baseSim.score + 6 || res.dd14 < baseSim.dd14;
+            if (!helpfulForCombo && (ov.sizes is not null || ov.aligns is not null)) {
+                // Include grow/align moves that fix a mismatched local's relative place even if totalFrame temporarily overshoots!
+                for (int i = 0; i < ps.elems.Count; i++) {
+                    if (ps.elems[i].mismatchCount > 0 && res.places[i] != baseSim.places[i]) { helpfulForCombo = true; break; }
+                }
+            }
+            if (helpfulForCombo) {
                 singlePool.Add((spec, gate, ov, res.score));
             }
         }
@@ -1530,15 +1890,20 @@ public sealed class FrameWhy {
 
         // ---- Family 1 & 2: Object sizes (shrink / grow) — ONLY on C++-realizable (addr-taken or aggregate) locals ----
         var allSizes = ps.elems.Where(e => e.cls != 5).Select(e => e.size).Distinct().Order().ToList();
+        long cookieDelta = cookieMismatch ? wantCookieEntryOff!.Value - haveCookieEntryOff!.Value : 0;
         foreach (var el in ps.elems) {
-            if (el.cls != 4 || !decls.TryGetValue(el.name, out var di) || di.inInnerScope) continue;
+            if (el.cls != 4 || !decls.TryGetValue(el.name, out var di) || !di.isMutableDecl) continue;
             // C++-realizability rule: plain scalars whose address is never taken get scalarized by GlobalOptimize,
             // so wrapping them in `struct { T o; char x[D]; }` is dropped before StackPack!
             if (di.kind == "scalar" && !di.addrTaken) continue;
             var candSizes = new HashSet<long>();
             long minSz = Math.Max(1, di.minUsedSize);
 
-            // Shrink candidates
+            // Shrink candidates (including trailing past-the-end sentinel field shrink!)
+            if (di.sentinelField is { } sf) {
+                candSizes.Add(sf.off);
+                if (minSz < sf.off) candSizes.Add(minSz);
+            }
             if (di.curSize > minSz) {
                 candSizes.Add(minSz);
                 candSizes.Add((minSz + 3) & ~3L);
@@ -1569,6 +1934,11 @@ public sealed class FrameWhy {
                 candSizes.Add(exactShrink);
                 if (exactShrink % 8 != 0) candSizes.Add((exactShrink + 7) & ~7L);
             }
+            // GS cookie offset delta: grow/shrink local by exact cookieDelta
+            if (cookieDelta != 0 && el.size + cookieDelta >= minSz && el.size + cookieDelta <= 8192) {
+                candSizes.Add(el.size + cookieDelta);
+                if (cookieDelta > 0) candSizes.Add(el.size + cookieDelta + 8);
+            }
             // Gap-derived exact target size (supports up to 8192 B buffers!)
             if (el.wantEntryOff is long wo && wo < 0) {
                 var nextTgt = targetOrdered.FirstOrDefault(o => o.idx != el.idx && o.wantEntryOff!.Value > wo);
@@ -1594,6 +1964,10 @@ public sealed class FrameWhy {
                 bool isShrink = nsz < el.size;
                 if (isShrink && di.kind == "scalar" && !di.addrOnly) continue;
                 long newAl = di.explicitAlign > 0 ? Math.Max(di.explicitAlign, bySizeAlign(nsz)) : bySizeAlign(nsz);
+                if (di.kind is "struct_u" or "union_u" && di.headLine is not null) {
+                    long headAl = headStructMetrics(di.headLine).align;
+                    if (headAl > newAl) newAl = headAl;
+                }
                 string spec = isShrink ? $"shrink {el.name} {nsz}" : $"grow {el.name} {nsz}";
                 string gate = isShrink
                     ? "frame_shrink[StackPack::colorElemental 10052ec0 / MdmCalculateFrameInfo 1006c4c0]"
@@ -1607,7 +1981,7 @@ public sealed class FrameWhy {
 
         // ---- Family 3: Alignment changes (align 16 / align 8 / unalign) ----
         foreach (var el in ps.elems) {
-            if (el.cls != 4 || !decls.TryGetValue(el.name, out var di) || di.inInnerScope) continue;
+            if (el.cls != 4 || !decls.TryGetValue(el.name, out var di) || !di.isMutableDecl) continue;
             if (di.kind == "scalar" && !di.addrTaken) continue;
             long natural = bySizeAlign(el.size);
             if (di.explicitAlign > natural) {
@@ -1624,7 +1998,22 @@ public sealed class FrameWhy {
             }
         }
 
-        // ---- Family 4 & 5: Variable reuse (`reuse`) & targeted scoping (`unscope` / `bscope` / `bscope2` ONLY on proven shared target slot) ----
+        // ---- Family 4 & 5: Variable reuse (`reuse`) & scoping (`unscope` / single-object `bscope` / pair `bscope2`) ----
+        var labelPosMap = new Dictionary<string, int>();
+        for (int bi = 0; bi < src.body.Count; bi++) {
+            if (Regex.Match(src.body[bi], @"^(L\d+): ;$") is { Success: true } lm) labelPosMap[lm.Groups[1].Value] = bi;
+        }
+        bool disjointNoBackEdge(DeclInfo a0, DeclInfo b0) {
+            if (a0.firstBodyIdx < 0 || b0.firstBodyIdx < 0) return false;
+            var (lo, hi) = a0.firstBodyIdx < b0.firstBodyIdx ? (a0, b0) : (b0, a0);
+            if (lo.lastBodyIdx >= hi.firstBodyIdx) return false;
+            for (int bi = hi.firstBodyIdx; bi < src.body.Count; bi++) {
+                if (Regex.Match(src.body[bi], @"\bgoto (L\d+);") is { Success: true } gm &&
+                    labelPosMap.TryGetValue(gm.Groups[1].Value, out int lp) && lp <= lo.lastBodyIdx)
+                    return false;
+            }
+            return true;
+        }
         var localElems = ps.elems.Where(e => e.cls == 4 && decls.ContainsKey(e.name)).ToList();
         for (int a = 0; a < localElems.Count; a++) {
             var ea = localElems[a];
@@ -1637,22 +2026,52 @@ public sealed class FrameWhy {
                 }
                 continue;
             }
+            // Single-object `bscope vA`: wrap a top-level local in `{ T vA; ... }` so StackPack drops conflicts with disjoint locals!
+            // Guard: don't narrow scope if `&vA` is stored into another variable/memory (`= ...&vA`), as its pointer may outlive vA's last syntactic mention.
+            bool aAddrStored = da.addrTaken && src.body.Any(ln => Regex.IsMatch(ln, $@"=\s*(?:\([^)]*\)\s*)*&{ea.name}\b"));
+            bool aCanScope = da.declIdx >= 0 && !da.isVolatile && !aAddrStored && canBlockScope(src, da.firstBodyIdx, da.lastBodyIdx);
+            if (aCanScope) {
+                var unconf = new List<(int a, int b)>();
+                foreach (var eb in localElems) {
+                    if (eb.idx == ea.idx) continue;
+                    var db = decls[eb.name];
+                    if (ea.size <= eb.size * 2 && eb.size <= ea.size * 2 &&
+                        (ea.conflicts.Contains(eb.idx) || eb.conflicts.Contains(ea.idx)) &&
+                        disjointNoBackEdge(da, db)) {
+                        unconf.Add((ea.idx, eb.idx));
+                    }
+                }
+                if (unconf.Count > 0) {
+                    trySim($"bscope {ea.name}",
+                        "frame_scope[StackPack::colorElemental 10052ec0 / StackPack::ComputeLocalLiveness 100d4540]",
+                        new PackOverride { unconflict = unconf });
+                }
+            }
             for (int b = a + 1; b < localElems.Count; b++) {
                 var eb = localElems[b];
                 var db = decls[eb.name];
                 if (db.inInnerScope) continue;
-                bool disjoint = da.firstBodyIdx >= 0 && db.firstBodyIdx >= 0 &&
-                    (da.lastBodyIdx < db.firstBodyIdx || db.lastBodyIdx < da.firstBodyIdx);
-                if (!disjoint) continue;
+                if (!disjointNoBackEdge(da, db)) continue;
                 bool sameTargetSlot = ea.wantEntryOff.HasValue && eb.wantEntryOff.HasValue && ea.wantEntryOff.Value == eb.wantEntryOff.Value;
                 if (sameTargetSlot && canReuse(src, da, db)) {
                     trySim($"reuse {ea.name} {eb.name}",
                         "frame_reuse[StackPack::colorElemental 10052ec0 / StackPack::ComputeLocalLiveness 100d4540]",
                         new PackOverride { reuse = (ea.idx, eb.idx) });
-                } else if (stackPackAreaDiff < 0 && canReuse(src, da, db) && (da.addrTaken || db.addrTaken)) {
+                } else if (stackPackAreaDiff < 0 && canReuse(src, da, db)) {
                     trySim($"reuse {ea.name} {eb.name}",
                         "frame_reuse[StackPack::colorElemental 10052ec0 / StackPack::ComputeLocalLiveness 100d4540]",
                         new PackOverride { reuse = (ea.idx, eb.idx) });
+                }
+                // Pair `bscope2 vA vB`: scope two disjoint conflicting locals of ANY compatible size (even different types!)
+                bool bAddrStored = db.addrTaken && src.body.Any(ln => Regex.IsMatch(ln, $@"=\s*(?:\([^)]*\)\s*)*&{eb.name}\b"));
+                if (aCanScope && db.declIdx >= 0 && !db.isVolatile && !bAddrStored &&
+                    (ea.conflicts.Contains(eb.idx) || eb.conflicts.Contains(ea.idx)) &&
+                    ea.size <= eb.size * 2 && eb.size <= ea.size * 2 &&
+                    (sameTargetSlot || stackPackAreaDiff < 0 || ea.mismatchCount > 0 || eb.mismatchCount > 0) &&
+                    canBlockScope(src, db.firstBodyIdx, db.lastBodyIdx)) {
+                    trySim($"bscope2 {ea.name} {eb.name}",
+                        "frame_scope[StackPack::colorElemental 10052ec0 / StackPack::ComputeLocalLiveness 100d4540]",
+                        new PackOverride { unconflict = [(ea.idx, eb.idx)] });
                 }
             }
         }
@@ -1676,29 +2095,123 @@ public sealed class FrameWhy {
             }
         }
 
-        // ---- Family 7: Split a struct whose members map to non-contiguous target offsets (`split vX@off`) ----
+        // ---- Family 7: Split struct_u / union_u / inline_struct (`split vX@off`, `split vX@off:hiSz`, `isplit vX@padIdx:loSz`) ----
         foreach (var el in localElems) {
-            if (!decls.TryGetValue(el.name, out var di) || di.kind != "struct_u" || di.fields.Count < 2) continue;
-            // Check if member target offsets disagree with struct contiguity, or if frame is oversized
-            var splitOffsets = new HashSet<long>();
-            if (el.memberWantVotes.Count >= 2) {
-                var orderedM = el.memberWantVotes
-                    .Select(kv => (mOff: kv.Key, wOff: kv.Value.OrderByDescending(p => p.Value).First().Key))
-                    .OrderBy(p => p.mOff).ToList();
-                for (int k = 1; k < orderedM.Count; k++) {
-                    if (orderedM[k].wOff - orderedM[k - 1].wOff != orderedM[k].mOff - orderedM[k - 1].mOff)
-                        splitOffsets.Add(orderedM[k].mOff);
+            if (!decls.TryGetValue(el.name, out var di) || !di.isMutableDecl) continue;
+            if (di.kind == "inline_struct" && di.inlineFields.Count >= 2) {
+                // Split inline merged structs at any large padding hole (`char xK[P]`, P >= 48) that separates local fields from trailing (e.g. home-slot!) fields
+                for (int fi = 1; fi + 1 < di.inlineFields.Count; fi++) {
+                    var padF = di.inlineFields[fi];
+                    if (!padF.isPad || (padF.end - padF.off) < 48) continue;
+                    var loReal = di.inlineFields.Take(fi).Where(f => !f.isPad).ToList();
+                    var hiReal = di.inlineFields.Skip(fi + 1).Where(f => !f.isPad).ToList();
+                    if (loReal.Count == 0 || hiReal.Count == 0) continue;
+                    long loEnd = loReal[^1].end;
+                    long loAlign = Math.Min(16, Math.Max(bySizeAlign(loEnd), loReal.Max(f => typeAlignOf(f.type))));
+                    var extras = new List<(long origOff, long origEnd, long sz, long al, long uses)>();
+                    foreach (var hf in hiReal) {
+                        var hrx = new Regex($@"\b{el.name}\.{hf.name}\b");
+                        long hu = Math.Max(1, src.body.Count(ln => hrx.IsMatch(ln)));
+                        long hsz = hf.end - hf.off;
+                        long hal = Math.Min(8, typeAlignOf(hf.type));
+                        extras.Add((hf.off, hf.end, hsz, hal, hu));
+                    }
+                    var candLoSizes = new HashSet<long> { loEnd };
+                    if (stackPackAreaDiff < 0) {
+                        long s0 = el.size + stackPackAreaDiff;
+                        if (s0 >= loEnd) { candLoSizes.Add(s0); candLoSizes.Add((s0 + 15) & ~15L); }
+                        long s1 = s0 - 16;
+                        if (s1 >= loEnd) { candLoSizes.Add(s1); candLoSizes.Add((s1 + 15) & ~15L); }
+                        long s2 = s0 - 8;
+                        if (s2 >= loEnd) candLoSizes.Add(s2);
+                    }
+                    // Also inspect call buffer length arguments next to `&v.lastField` (e.g. `FUN(..., &v18.mv16, 260u)` or `FUN(&v21.mv12, 1024, ...)`)
+                    var lastLo = loReal[^1];
+                    var bufRx = new Regex($@"&{el.name}\.{lastLo.name}\b[^;\n]{{0,40}},\s*(\d+)u?\b");
+                    foreach (string bln in src.body) {
+                        if (bufRx.Match(bln) is { Success: true } bufm2 && long.TryParse(bufm2.Groups[1].Value, out long bsz) && bsz > 0 && bsz <= 8192) {
+                            long tot = lastLo.off + bsz;
+                            if (tot >= loEnd && tot < el.size) {
+                                candLoSizes.Add(tot);
+                                candLoSizes.Add((tot + 7) & ~7L);
+                                candLoSizes.Add((tot + 15) & ~15L);
+                            }
+                        }
+                    }
+                    foreach (long lsz in candLoSizes.Order()) {
+                        if (lsz < loEnd || lsz >= el.size) continue;
+                        long lAl = Math.Max(loAlign, bySizeAlign(lsz));
+                        trySim($"isplit {el.name}@{fi}:{lsz}", "frame_split[StackPack::colorElemental 10052ec0 / MdmCalculateFrameInfo 1006c4c0]",
+                            new PackOverride { isplit = (el.idx, padF.off, lsz, lAl, extras) });
+                    }
                 }
+                continue;
             }
-            if (wantFrame < haveFrame || el.mismatchCount > 0) {
-                foreach (var f in di.fields.Skip(1).Take(6)) splitOffsets.Add(f.off);
-            }
-            foreach (long spOff in splitOffsets) {
-                if (spOff <= 0 || spOff >= el.size) continue;
-                if (!di.fields.Any(f => f.off == spOff)) continue;
-                long loU = Math.Max(1, el.uses / 2), hiU = Math.Max(1, el.uses - loU);
-                trySim($"split {el.name}@{spOff}", "frame_split[StackPack::colorElemental 10052ec0]",
-                    new PackOverride { split = (el.idx, spOff, loU, hiU) });
+            if (di.kind == "struct_u" && di.fields.Count >= 2) {
+                var splitOffsets = new HashSet<long>();
+                if (el.memberWantVotes.Count >= 2) {
+                    var orderedM = el.memberWantVotes
+                        .Select(kv => (mOff: kv.Key, wOff: kv.Value.OrderByDescending(p => p.Value).First().Key))
+                        .OrderBy(p => p.mOff).ToList();
+                    for (int k = 1; k < orderedM.Count; k++) {
+                        if (orderedM[k].wOff - orderedM[k - 1].wOff != orderedM[k].mOff - orderedM[k - 1].mOff)
+                            splitOffsets.Add(orderedM[k].mOff);
+                    }
+                }
+                if (wantFrame < haveFrame || el.mismatchCount > 0 || cookieMismatch) {
+                    foreach (var f in di.fields.Skip(1).Take(6)) splitOffsets.Add(f.off);
+                }
+                foreach (long spOff in splitOffsets) {
+                    if (spOff <= 0 || spOff >= el.size) continue;
+                    if (!di.fields.Any(f => f.off == spOff)) continue;
+                    long loU = Math.Max(1, el.uses / 2), hiU = Math.Max(1, el.uses - loU);
+                    trySim($"split {el.name}@{spOff}", "frame_split[StackPack::colorElemental 10052ec0]",
+                        new PackOverride { split = (el.idx, spOff, loU, hiU, 0, 0, 0, 0) });
+                    if (cookieDelta > 0) {
+                        long hiBase = el.size - spOff;
+                        long hiGrow = hiBase + cookieDelta;
+                        if (hiGrow < 64) {
+                            trySim($"split {el.name}@{spOff}:{hiGrow}", "frame_split[StackPack::colorElemental 10052ec0 / GS cookie]",
+                                new PackOverride { split = (el.idx, spOff, loU, hiU, spOff, hiGrow, bySizeAlign(spOff), bySizeAlign(hiGrow)) });
+                        }
+                    }
+                }
+            } else if (di.kind == "union_u" && di.unionMembers.Count >= 2) {
+                // Clean split boundaries where no member straddles spOff; require non-contiguity mismatch or frame shrink
+                // (never split inside a sub-object whose base `&v.mK_6_0.f` is passed to a callee when all offsets match!)
+                bool hasSplitMismatch = el.memberWantVotes.Count >= 2 &&
+                    el.memberWantVotes.OrderBy(kv => kv.Key).Select(kv => (m: kv.Key, w: kv.Value.OrderByDescending(p => p.Value).First().Key))
+                       .Zip(el.memberWantVotes.OrderBy(kv => kv.Key).Select(kv => (m: kv.Key, w: kv.Value.OrderByDescending(p => p.Value).First().Key)).Skip(1))
+                       .Any(p => p.Second.w - p.First.w != p.Second.m - p.First.m);
+                var splitOffsets = new HashSet<long>();
+                foreach (var um in di.unionMembers) {
+                    if (um.trueOff > 0 && um.trueOff < el.size &&
+                        di.unionMembers.All(m => m.end <= um.trueOff || m.trueOff >= um.trueOff))
+                        splitOffsets.Add(um.trueOff);
+                }
+                foreach (long spOff in splitOffsets) {
+                    var loM = di.unionMembers.Where(m => m.trueOff < spOff).ToList();
+                    var hiM = di.unionMembers.Where(m => m.trueOff >= spOff).ToList();
+                    if (loM.Count == 0 || hiM.Count == 0) continue;
+                    long loMax = loM.Max(m => m.end);
+                    long hiMax = hiM.Max(m => m.end) - spOff;
+                    long loAl = Math.Max(bySizeAlign(loMax), loM.Max(m => typeAlignOf(m.type)));
+                    long hiAl = Math.Max(bySizeAlign(hiMax), hiM.Max(m => typeAlignOf(m.type)));
+                    long loU = Math.Max(1, loM.Sum(m => (long)src.body.Count(ln => ln.Contains($"{el.name}.{m.accessName}"))));
+                    long hiU = Math.Max(1, hiM.Sum(m => (long)src.body.Count(ln => ln.Contains($"{el.name}.{m.accessName}"))));
+                    if (hasSplitMismatch || wantFrame < haveFrame || el.mismatchCount > 0) {
+                        trySim($"split {el.name}@{spOff}", "frame_split[StackPack::colorElemental 10052ec0]",
+                            new PackOverride { split = (el.idx, spOff, loU, hiU, loMax, hiMax, loAl, hiAl) });
+                    }
+                    if (cookieDelta > 0 && hiM.Any(m => m.trueOff == spOff && m.type == "char")) {
+                        long hiGrow = (el.size - spOff) + cookieDelta;
+                        if (hiGrow >= hiMax && hiGrow < 64) {
+                            long hiGrowAl = Math.Max(bySizeAlign(hiGrow), hiM.Max(m => typeAlignOf(m.type)));
+                            trySim($"split {el.name}@{spOff}:{hiGrow}", "frame_split[StackPack::colorElemental 10052ec0 / GS cookie]",
+                                new PackOverride { split = (el.idx, spOff, loU, hiU, spOff, hiGrow, Math.Max(bySizeAlign(spOff), loAl), hiGrowAl) });
+                        }
+                    }
+                }
             }
         }
 
@@ -1749,9 +2262,10 @@ public sealed class FrameWhy {
         // ---- Family 10: Coupled 2-change combinations (shrink+shrink, grow+shrink, align+shrink, etc.) ----
         // Pick top distinct single size/align/scope moves touching mismatched locals and test pairs in < 2 ms!
         var topSingles = singlePool
-            .Where(x => x.ov.merge is null && x.ov.split is null && x.ov.reuse is null)
-            .OrderBy(x => x.simScore)
-            .Take(16)
+            .Where(x => x.ov.merge is null && x.ov.split is null && x.ov.isplit is null && x.ov.reuse is null)
+            .OrderBy(x => x.name.StartsWith("shrink ") ? 0 : 1)
+            .ThenBy(x => x.simScore)
+            .Take(24)
             .ToList();
         int bestSingleSim = simWinners.Count > 0 ? simWinners.Min(w => w.simScore) : baseSim.score;
         for (int i = 0; i < topSingles.Count; i++) {
@@ -1798,6 +2312,8 @@ public sealed class FrameWhy {
 
         if (dbg) {
             Console.Error.WriteLine($"[FRW_DBG] simTested={simTested} ({simMs}ms, {simUsPerTrial:0.0}us/trial) simWinners={simWinners.Count} applicable={verifiedCands.Count}");
+            foreach (var c in simWinners.Take(8))
+                Console.Error.WriteLine($"  win  simScore={c.simScore} (base {baseSim.score}) {c.name}");
             foreach (var (c, _) in verifiedCands.Take(12))
                 Console.Error.WriteLine($"  cand simScore={c.simScore} (base {baseSim.score}) {c.name} [{c.gate}]");
         }
@@ -1982,6 +2498,7 @@ public sealed class FrameWhy {
             "reuse" when parts.Length == 3 => reuseAlt(parts[1], parts[2]),
             "merge" when parts.Length == 3 => mergeAlt(parts[1], parts[2]),
             "split" when parts.Length == 2 && parts[1].Contains('@') => splitAlt(parts[1]),
+            "isplit" when parts.Length == 2 && parts[1].Contains('@') && parts[1].Contains(':') => isplitAlt(parts[1]),
             "param_wide" when parts.Length == 2 => paramWidthAlt(parts[1], wide: true),
             "param_narrow" when parts.Length == 2 => paramWidthAlt(parts[1], wide: false),
             "use_swap" when parts.Length == 3 && int.TryParse(parts[1], out int l1) && int.TryParse(parts[2], out int l2) => useSwapAlt(l1, l2),
@@ -1990,9 +2507,19 @@ public sealed class FrameWhy {
         };
     }
 
+    static void setDeclLine(rcread.Src o, DeclInfo di, string newLine) {
+        if (di.declIdx >= 0) o.decl[di.declIdx] = newLine;
+        else if (di.declBodyIdx >= 0) o.body[di.declBodyIdx] = newLine;
+    }
+
+    static void insertDeclAfter(rcread.Src o, DeclInfo di, string newLine) {
+        if (di.declIdx >= 0) o.decl.Insert(di.declIdx + 1, newLine);
+        else if (di.declBodyIdx >= 0) o.body.Insert(di.declBodyIdx + 1, newLine);
+    }
+
     static Alt resizeAlt(string v, long nsz, bool shrink) => s => {
         var decls = parseDecls(s);
-        if (!decls.TryGetValue(v, out var di) || di.inInnerScope || di.declIdx < 0) return null;
+        if (!decls.TryGetValue(v, out var di) || !di.isMutableDecl) return null;
         if (nsz < di.minUsedSize || nsz == di.curSize) return null;
         var o = s.copy();
         o.head = s.head.Copy();
@@ -2002,22 +2529,27 @@ public sealed class FrameWhy {
         if (di.kind == "struct_u" && di.headIdx >= 0 && di.headLine is not null) {
             var sm = STRUCT_U_RX.Match(di.headLine);
             if (!sm.Success) return null;
-            // Rebuild struct body without trailing padding, then add exact padding to reach nsz
+            // Rebuild struct body without trailing padding (and without trailing past-the-end sentinel char field if shrinking past it)
             var kept = new List<string>();
-            long curEnd = 0;
             var rawParts = sm.Groups[2].Value.Split(';', StringSplitOptions.RemoveEmptyEntries).Select(p => p.Trim()).ToList();
+            bool dropSentinel = shrink && di.sentinelField is { } sf0 && nsz <= sf0.off;
+            if (dropSentinel && di.sentinelField is { } sf1) {
+                rawParts.RemoveAll(p => p == sf1.rawPart);
+            }
             // Drop trailing char pK[M] entries
             while (rawParts.Count > 0 && Regex.IsMatch(rawParts[^1], @"^char p\d+\[\d+\]$")) rawParts.RemoveAt(rawParts.Count - 1);
             if (rawParts.Count == 0) return null;
             foreach (string p in rawParts) kept.Add(p + ";");
-            curEnd = di.minUsedSize;
+            long curEnd = dropSentinel
+                ? di.fields.Where(f => f.off != di.sentinelField!.Value.off).Select(f => f.end).DefaultIfEmpty(0).Max()
+                : di.fields.Select(f => f.end).DefaultIfEmpty(0).Max();
             if (nsz < curEnd) return null;
             // Special case: 1-field struct at offset 0 shrunk to exact scalar size -> unwrap to plain scalar!
-            if (shrink && di.fields.Count == 1 && di.fields[0].off == 0 && nsz == di.fields[0].end &&
+            if (shrink && !dropSentinel && di.fields.Count == 1 && di.fields[0].off == 0 && nsz == di.fields[0].end &&
                 !o.head.Any(h => h != di.headLine && Regex.IsMatch(h, $@"\b{di.typeName}\b"))) {
                 string ft = di.fields[0].type;
                 if (typeSizeOf(ft) == nsz) {
-                    o.decl[di.declIdx] = $"{alignPre}{volPre}{ft} {v};";
+                    setDeclLine(o, di, $"{alignPre}{volPre}{ft} {v};");
                     var fldRx = new Regex($@"\b{v}\.o0\b");
                     o.body = new(o.body.Select(ln => fldRx.Replace(ln, v)));
                     updateFrameComment(o, v, nsz);
@@ -2026,14 +2558,27 @@ public sealed class FrameWhy {
             }
             if (nsz > curEnd) kept.Add($"char p{curEnd}[{nsz - curEnd}];");
             o.head[di.headIdx] = $"struct {di.typeName} {{ {string.Join(" ", kept)} }};";
+            if (dropSentinel && di.sentinelField is { } sf2) {
+                var senRx = new Regex($@"&{v}\.{Regex.Escape(sf2.accessName)}\b");
+                o.body = new(o.body.Select(ln => senRx.Replace(ln, $"((char*)&{v} + {sf2.off})")));
+            }
             updateFrameComment(o, v, nsz);
             return o;
         }
         if (di.kind == "union_u" && di.headIdx >= 0 && di.headLine is not null) {
             if (nsz < di.minUsedSize) return null;
-            string nh = di.headLine.Replace($"char all[{di.curSize}];", $"char all[{nsz}];");
+            string nh = di.headLine;
+            bool dropSentinel = shrink && di.sentinelField is { } sf0 && nsz <= sf0.off;
+            if (dropSentinel && di.sentinelField is { } sf1) {
+                nh = nh.Replace(sf1.rawPart + " ", "").Replace(sf1.rawPart, "");
+            }
+            nh = nh.Replace($"char all[{di.curSize}];", $"char all[{nsz}];");
             if (nh == di.headLine) return null;
             o.head[di.headIdx] = nh;
+            if (dropSentinel && di.sentinelField is { } sf2) {
+                var senRx = new Regex($@"&{v}\.{Regex.Escape(sf2.accessName)}\b");
+                o.body = new(o.body.Select(ln => senRx.Replace(ln, $"((char*)&{v} + {sf2.off})")));
+            }
             updateFrameComment(o, v, nsz);
             return o;
         }
@@ -2044,10 +2589,10 @@ public sealed class FrameWhy {
             long innerSz = Math.Max(1, typeSizeOf(innerT));
             if (nsz < innerSz) return null;
             if (nsz == innerSz) {
-                o.decl[di.declIdx] = $"{alignPre}{volPre}{innerT} {v};";
-                o.body = new(o.body.Select(ln => Regex.Replace(ln, $@"\b{v}\.o\b", v)));
+                setDeclLine(o, di, $"{alignPre}{volPre}{innerT} {v};");
+                o.body = new(o.body.Select((ln, idx) => idx == di.declBodyIdx ? ln : Regex.Replace(ln, $@"\b{v}\.o\b", v)));
             } else {
-                o.decl[di.declIdx] = $"{alignPre}{volPre}struct {{ {innerT} o; char x[{nsz - innerSz}]; }} {v};";
+                setDeclLine(o, di, $"{alignPre}{volPre}struct {{ {innerT} o; char x[{nsz - innerSz}]; }} {v};");
             }
             updateFrameComment(o, v, nsz);
             return o;
@@ -2058,7 +2603,7 @@ public sealed class FrameWhy {
                 int ins = findStructInsertPos(o.head);
                 o.head.Insert(ins, $"struct {nt} {{ char b[{nsz}]; }};");
             }
-            o.decl[di.declIdx] = $"{alignPre}{volPre}{nt} {v};";
+            setDeclLine(o, di, $"{alignPre}{volPre}{nt} {v};");
             updateFrameComment(o, v, nsz);
             return o;
         }
@@ -2067,20 +2612,20 @@ public sealed class FrameWhy {
             if (nsz % esz != 0) return null;
             long cnt = nsz / esz;
             if (cnt <= 0) return null;
-            o.decl[di.declIdx] = $"{alignPre}{volPre}{di.typeName} {v}[{cnt}];";
+            setDeclLine(o, di, $"{alignPre}{volPre}{di.typeName} {v}[{cnt}];");
             updateFrameComment(o, v, nsz);
             return o;
         }
         if (di.kind == "scalar") {
             if (di.addrOnly) {
                 long z = nsz % 8 == 0 ? 8 : nsz % 4 == 0 ? 4 : 1;
-                o.decl[di.declIdx] = $"{alignPre}{volPre}struct {{ s{z} q[{nsz / z}]; }} {v};";
+                setDeclLine(o, di, $"{alignPre}{volPre}struct {{ s{z} q[{nsz / z}]; }} {v};");
                 updateFrameComment(o, v, nsz);
                 return o;
             }
             if (!shrink && nsz > di.curSize) {
-                o.decl[di.declIdx] = $"{alignPre}{volPre}struct {{ {di.typeName} o; char x[{nsz - di.curSize}]; }} {v};";
-                o.body = new(o.body.Select(ln => Regex.Replace(ln, $@"\b{v}\b", $"{v}.o")));
+                setDeclLine(o, di, $"{alignPre}{volPre}struct {{ {di.typeName} o; char x[{nsz - di.curSize}]; }} {v};");
+                o.body = new(o.body.Select((ln, idx) => idx == di.declBodyIdx ? ln : Regex.Replace(ln, $@"\b{v}\b", $"{v}.o")));
                 updateFrameComment(o, v, nsz);
                 return o;
             }
@@ -2090,12 +2635,12 @@ public sealed class FrameWhy {
 
     static Alt alignAlt(string v, long nal) => s => {
         var decls = parseDecls(s);
-        if (!decls.TryGetValue(v, out var di) || di.inInnerScope || di.declIdx < 0) return null;
+        if (!decls.TryGetValue(v, out var di) || !di.isMutableDecl) return null;
         string stripped = Regex.Replace(di.rawDecl, @"(?:__declspec\(align\(\d+\)\) )+", "");
         string next = nal > 0 ? $"__declspec(align({nal})) {stripped}" : stripped;
         if (next == di.rawDecl) return null;
         var o = s.copy();
-        o.decl[di.declIdx] = next;
+        setDeclLine(o, di, next);
         return o;
     };
 
@@ -2131,23 +2676,32 @@ public sealed class FrameWhy {
         for (int i = 0; i < s.body.Count; i++) {
             if (rx.Match(s.body[i]) is { Success: true } m) { openIdx = i; declText = m.Groups[1].Value; break; }
         }
-        if (openIdx < 0 || declText is null) return null;
-        int depth = 1, closeIdx = -1;
-        for (int i = openIdx + 1; i < s.body.Count; i++) {
-            string ln = s.body[i];
-            if (ln.StartsWith('}') && ln.EndsWith('{')) continue;
-            if (rcread.opens(ln) || ln.StartsWith('{')) depth++;
-            else if (ln.StartsWith('}')) {
-                depth--;
-                if (depth == 0) { closeIdx = i; break; }
+        if (openIdx >= 0 && declText is not null) {
+            int depth = 1, closeIdx = -1;
+            for (int i = openIdx + 1; i < s.body.Count; i++) {
+                string ln = s.body[i];
+                if (ln.StartsWith('}') && ln.EndsWith('{')) continue;
+                if (rcread.opens(ln) || ln.StartsWith('{')) depth++;
+                else if (ln.StartsWith('}')) {
+                    depth--;
+                    if (depth == 0) { closeIdx = i; break; }
+                }
             }
+            if (closeIdx < 0) return null;
+            var o = s.copy();
+            o.decl.Add(declText);
+            o.body.RemoveAt(closeIdx);
+            o.body.RemoveAt(openIdx);
+            return o;
         }
-        if (closeIdx < 0) return null;
-        var o = s.copy();
-        o.decl.Add(declText);
-        o.body.RemoveAt(closeIdx);
-        o.body.RemoveAt(openIdx);
-        return o;
+        // Multi-line block declaration: hoist `o.body[declBodyIdx]` to `o.decl`
+        var decls = parseDecls(s);
+        if (!decls.TryGetValue(v, out var di) || di.declBodyIdx < 0) return null;
+        if (s.decl.Any(d => Regex.IsMatch(d, $@"\b{v}\b"))) return null;
+        var o2 = s.copy();
+        o2.decl.Add(di.rawDecl);
+        o2.body.RemoveAt(di.declBodyIdx);
+        return o2;
     };
 
     static Alt reuseAlt(string vKeep, string vDrop) => s => {
@@ -2196,55 +2750,158 @@ public sealed class FrameWhy {
 
     static Alt splitAlt(string vOffSpec) => s => {
         int at = vOffSpec.IndexOf('@');
-        if (at <= 0 || !long.TryParse(vOffSpec[(at + 1)..], out long splitOff)) return null;
+        if (at <= 0) return null;
         string v = vOffSpec[..at];
-        // Delegate directly to rcalt.grouped's proven struct split when available, else custom split
+        string rest = vOffSpec[(at + 1)..];
+        long hiSzOverride = 0;
+        int col = rest.IndexOf(':');
+        if (col > 0) {
+            if (!long.TryParse(rest[(col + 1)..], out hiSzOverride) || hiSzOverride <= 0) return null;
+            rest = rest[..col];
+        }
+        if (!long.TryParse(rest, out long splitOff)) return null;
         var decls = parseDecls(s);
-        if (!decls.TryGetValue(v, out var di) || di.kind != "struct_u" || di.headIdx < 0 || di.declIdx < 0) return null;
-        // Guard: no whole-object reference to v or whole-object address `&v` (only v.oK or &v.oK)
-        if (s.body.Any(ln => Regex.IsMatch(ln, $@"(?<![\w.]){v}\b(?!\.o\d)"))) return null;
-        var loFields = di.fields.Where(f => f.off < splitOff).ToList();
-        var hiFields = di.fields.Where(f => f.off >= splitOff).ToList();
-        if (loFields.Count == 0 || hiFields.Count == 0) return null;
+        if (!decls.TryGetValue(v, out var di) || di.headIdx < 0 || !di.isMutableDecl) return null;
 
-        var o = s.copy();
-        o.head = s.head.Copy();
-        string vHi = o.@new();
-        string alPre = di.explicitAlign > 0 ? $"__declspec(align({di.explicitAlign})) " : "";
+        if (di.kind == "struct_u") {
+            // Guard: no whole-object reference to v or whole-object address `&v` (only v.oK or &v.oK)
+            if (s.body.Where((_, idx) => idx != di.declBodyIdx).Any(ln => Regex.IsMatch(ln, $@"(?<![\w.]){v}\b(?!\.o\d)"))) return null;
+            var loFields = di.fields.Where(f => f.off < splitOff).ToList();
+            var hiFields = di.fields.Where(f => f.off >= splitOff).ToList();
+            if (loFields.Count == 0 || hiFields.Count == 0) return null;
 
-        string makeSubStruct(string name, List<(long off, long end, string type)> flds, long baseOff, long totalSz, Dictionary<string, string> map, out string decl) {
-            if (flds.Count == 1 && flds[0].off == baseOff && flds[0].end - flds[0].off == totalSz) {
-                map[$"o{flds[0].off}"] = name;
-                decl = $"{alPre}{flds[0].type} {name};";
-                return "";
+            var o = s.copy();
+            o.head = s.head.Copy();
+            string vHi = o.@new();
+            string alPre = di.explicitAlign > 0 ? $"__declspec(align({di.explicitAlign})) " : "";
+
+            string makeSubStruct(string name, List<(long off, long end, string type)> flds, long baseOff, long totalSz, Dictionary<string, string> map, out string decl) {
+                if (flds.Count == 1 && flds[0].off == baseOff && flds[0].end - flds[0].off == totalSz) {
+                    map[$"o{flds[0].off}"] = name;
+                    decl = $"{alPre}{flds[0].type} {name};";
+                    return "";
+                }
+                var parts = new List<string>();
+                long cur = baseOff;
+                foreach (var f in flds) {
+                    if (f.off > cur) parts.Add($"char p{cur - baseOff}[{f.off - cur}];");
+                    long sz = f.end - f.off;
+                    long ts = Math.Max(1, typeSizeOf(f.type));
+                    string dims = sz > ts && sz % ts == 0 ? $"[{sz / ts}]" : "";
+                    parts.Add($"{f.type} o{f.off - baseOff}{dims};");
+                    map[$"o{f.off}"] = $"{name}.o{f.off - baseOff}";
+                    cur = f.end;
+                }
+                if (totalSz > cur - baseOff) parts.Add($"char p{cur - baseOff}[{totalSz - (cur - baseOff)}];");
+                decl = $"{alPre}U_{name} {name};";
+                return $"struct U_{name} {{ {string.Join(" ", parts)} }};";
             }
-            var parts = new List<string>();
-            long cur = baseOff;
-            foreach (var f in flds) {
-                if (f.off > cur) parts.Add($"char p{cur - baseOff}[{f.off - cur}];");
-                long sz = f.end - f.off;
-                long ts = Math.Max(1, typeSizeOf(f.type));
-                string dims = sz > ts && sz % ts == 0 ? $"[{sz / ts}]" : "";
-                parts.Add($"{f.type} o{f.off - baseOff}{dims};");
-                map[$"o{f.off}"] = $"{name}.o{f.off - baseOff}";
-                cur = f.end;
-            }
-            if (totalSz > cur - baseOff) parts.Add($"char p{cur - baseOff}[{totalSz - (cur - baseOff)}];");
-            decl = $"{alPre}U_{name} {name};";
-            return $"struct U_{name} {{ {string.Join(" ", parts)} }};";
+
+            var map = new Dictionary<string, string>();
+            string sLo = makeSubStruct(v, loFields, 0, splitOff, map, out string dLo);
+            long hiTotal = hiSzOverride > 0 ? hiSzOverride : di.curSize - splitOff;
+            string sHi = makeSubStruct(vHi, hiFields, splitOff, hiTotal, map, out string dHi);
+            o.head.RemoveAt(di.headIdx);
+            int ins = di.headIdx;
+            if (sLo != "") o.head.Insert(ins++, sLo);
+            if (sHi != "") o.head.Insert(ins++, sHi);
+            setDeclLine(o, di, dLo);
+            insertDeclAfter(o, di, dHi);
+            var rx = new Regex($@"(?<![\w.]){v}\.(o\d+)\b");
+            o.body = new(o.body.Select(ln => rx.Replace(ln, m => map.TryGetValue(m.Groups[1].Value, out var rep) ? rep : m.Value)));
+            return o;
         }
 
-        var map = new Dictionary<string, string>();
-        string sLo = makeSubStruct(v, loFields, 0, splitOff, map, out string dLo);
-        string sHi = makeSubStruct(vHi, hiFields, splitOff, di.curSize - splitOff, map, out string dHi);
-        o.head.RemoveAt(di.headIdx);
-        int ins = di.headIdx;
-        if (sLo != "") o.head.Insert(ins++, sLo);
-        if (sHi != "") o.head.Insert(ins++, sHi);
-        o.decl[di.declIdx] = dLo;
-        o.decl.Insert(di.declIdx + 1, dHi);
-        var rx = new Regex($@"(?<![\w.]){v}\.(o\d+)\b");
-        o.body = new(o.body.Select(ln => rx.Replace(ln, m => map.TryGetValue(m.Groups[1].Value, out var rep) ? rep : m.Value)));
+        if (di.kind == "union_u") {
+            // Guard: no whole-object reference to v or whole-object address `&v` (only v.m... or &v.m...)
+            if (s.body.Where((_, idx) => idx != di.declBodyIdx).Any(ln => Regex.IsMatch(ln, $@"(?<![\w.]){v}\b(?!\.m\d)"))) return null;
+            var loM = di.unionMembers.Where(m => m.trueOff < splitOff).ToList();
+            var hiM = di.unionMembers.Where(m => m.trueOff >= splitOff).ToList();
+            if (loM.Count == 0 || hiM.Count == 0) return null;
+            if (di.unionMembers.Any(m => m.trueOff < splitOff && m.end > splitOff)) return null;
+
+            var o = s.copy();
+            o.head = s.head.Copy();
+            string vHi = o.@new();
+            string alPre = di.explicitAlign > 0 ? $"__declspec(align({di.explicitAlign})) " : "";
+            var map = new Dictionary<string, string>();
+
+            string makeSubUnion(string name, List<(long trueOff, long end, string type, string rawMember, string accessName, long pad)> mems, long baseOff, long totalSz, out string decl) {
+                // Check if all members are a single scalar at baseOff (optionally plus a 1-byte char alias at baseOff)
+                var nonChar = mems.Where(m => !(m.type == "char" && m.end - m.trueOff == 1 && m.trueOff == baseOff)).ToList();
+                if (nonChar.Count == 1 && nonChar[0].trueOff == baseOff && nonChar[0].end - nonChar[0].trueOff == totalSz &&
+                    mems.All(m => m.trueOff == baseOff)) {
+                    foreach (var m in mems) map[m.accessName] = name;
+                    decl = $"{alPre}{nonChar[0].type} {name};";
+                    return "";
+                }
+                var parts = new List<string>();
+                foreach (var m in mems) {
+                    long relOff = m.trueOff - baseOff;
+                    string padStr = relOff > 0 ? $"char p[{relOff}]; " : "";
+                    string mName = m.accessName[..^2]; // strip `.f`
+                    parts.Add($"struct {{ {padStr}{m.type} f; }} {mName};");
+                    map[m.accessName] = $"{name}.{m.accessName}";
+                }
+                parts.Add($"char all[{totalSz}];");
+                decl = $"{alPre}U_{name} {name};";
+                return $"union U_{name} {{ {string.Join(" ", parts)} }};";
+            }
+
+            long loSz = loM.Max(m => m.end);
+            long hiSz = hiSzOverride > 0 ? hiSzOverride : Math.Max(hiM.Max(m => m.end) - splitOff, 1);
+            string uLo = makeSubUnion(v, loM, 0, loSz, out string dLo);
+            string uHi = makeSubUnion(vHi, hiM, splitOff, hiSz, out string dHi);
+            o.head.RemoveAt(di.headIdx);
+            int ins = di.headIdx;
+            if (uLo != "") o.head.Insert(ins++, uLo);
+            if (uHi != "") o.head.Insert(ins++, uHi);
+            setDeclLine(o, di, dLo);
+            insertDeclAfter(o, di, dHi);
+            var rx = new Regex($@"(?<![\w.]){v}\.(m\d+_\d+_\d+\.f)\b");
+            o.body = new(o.body.Select(ln => rx.Replace(ln, m => map.TryGetValue(m.Groups[1].Value, out var rep) ? rep : m.Value)));
+            return o;
+        }
+        return null;
+    };
+
+    static Alt isplitAlt(string spec) => s => {
+        int at = spec.IndexOf('@'), col = spec.IndexOf(':');
+        if (at <= 0 || col <= at + 1) return null;
+        string v = spec[..at];
+        if (!int.TryParse(spec[(at + 1)..col], out int padIdx) || !long.TryParse(spec[(col + 1)..], out long loSz)) return null;
+        var decls = parseDecls(s);
+        if (!decls.TryGetValue(v, out var di) || di.kind != "inline_struct" || !di.isMutableDecl) return null;
+        if (padIdx <= 0 || padIdx + 1 >= di.inlineFields.Count || !di.inlineFields[padIdx].isPad) return null;
+        // Guard: no whole-object reference to v without `.field`
+        if (s.body.Where((_, idx) => idx != di.declBodyIdx).Any(ln => Regex.IsMatch(ln, $@"(?<![\w.]){v}\b(?!\.\w)"))) return null;
+
+        var loFields = di.inlineFields.Take(padIdx).ToList();
+        var hiReal = di.inlineFields.Skip(padIdx + 1).Where(f => !f.isPad).ToList();
+        if (loFields.Count == 0 || hiReal.Count == 0) return null;
+        long loEnd = loFields[^1].end;
+        if (loSz < loEnd) return null;
+
+        var o = s.copy();
+        string alignPre = di.explicitAlign > 0 ? $"__declspec(align({di.explicitAlign})) " : "";
+        string volPre = di.isVolatile ? "volatile " : "";
+        var loParts = loFields.Select(f => f.rawPart + ";").ToList();
+        if (loSz > loEnd) loParts.Add($"char xpad[{loSz - loEnd}];");
+        string newLoDecl = $"{alignPre}{volPre}struct {{ {string.Join(" ", loParts)} }} {v};";
+        setDeclLine(o, di, newLoDecl);
+
+        var fieldMap = new Dictionary<string, string>();
+        int insOff = 1;
+        foreach (var hf in hiReal) {
+            string nv = o.@new();
+            string arr = hf.arrCount > 1 ? $"[{hf.arrCount}]" : "";
+            string hDecl = $"{hf.type} {nv}{arr};";
+            if (di.declIdx >= 0) o.decl.Insert(di.declIdx + insOff++, hDecl);
+            else if (di.declBodyIdx >= 0) o.body.Insert(di.declBodyIdx + insOff++, hDecl);
+            fieldMap[hf.name] = nv;
+        }
+        var rx = new Regex($@"(?<![\w.]){v}\.(\w+)\b");
+        o.body = new(o.body.Select(ln => rx.Replace(ln, m => fieldMap.TryGetValue(m.Groups[1].Value, out var rep) ? rep : m.Value)));
         return o;
     };
 

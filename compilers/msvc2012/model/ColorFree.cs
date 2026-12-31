@@ -28,13 +28,28 @@ public static class Free {
     public static List<long[]> list(Mem m, long id) => [.. NColBuildInfo.chain(m, m.T(0xf658) + id * 4).Select(c => new[] { m.u32(c + 8), m.u32(c + 0xc) })];
     /// <summary>the list anew, and for every block the last stretch that starts in an earlier block</summary>
     public static void write(Mem m, long id, List<long[]> W) { Life.write(m, m.T(0xf658) + id * 4, W); long c = m.u32(m.T(0xf658) + id * 4); for (long n = m.u32(c); n != 0; c = n, n = m.u32(n)) for (long b = Life.block(m, m.u32(c + 8)) + 1; b <= Life.block(m, m.u32(n + 8)); b++) m.w32(m.T(0xf65c) + (b * REGS + id) * 4, c); }
+    [ThreadStatic] static List<(long c, long from, long to)>? old; [ThreadStatic] static List<(long from, long to)>? made;
+    /// <summary>like `write`, but only the stretches that changed get new records, and only the blocks between the last one in front of them and the first one behind them another place to begin</summary>
+    static void replace(Mem m, long id, List<(long c, long from, long to)> O, List<(long from, long to)> G) {
+        int p = 0, n = O.Count, e = G.Count; while (p < n && p < e && O[p].from == G[p].from && O[p].to == G[p].to) p++; while (n > p && e > p && O[n - 1].from == G[e - 1].from && O[n - 1].to == G[e - 1].to) { n--; e--; } if (n == p && e == p) return;
+        long head = m.T(0xf658) + id * 4, was = p > 0 ? O[p - 1].c : 0, start = was, end = n < O.Count ? O[n].c : 0; for (int i = p; i < e; i++) { long c = m.alloc(0x10); m.w32(c + 4, was); m.w32(c + 8, G[i].from); m.w32(c + 0xc, G[i].to); m.w32(was == 0 ? head : was, c); was = c; if (start == 0) start = c; }
+        m.w32(was == 0 ? head : was, end); if (end != 0) m.w32(end + 4, was); if (start == 0) start = end; if (start == 0) return; long index = m.T(0xf65c) + id * 4;
+        for (long c = start, x = m.u32(c); x != 0 && c != end; c = x, x = m.u32(x)) for (long b = Life.block(m, m.u32(c + 8)) + 1, z = Life.block(m, m.u32(x + 8)); b <= z; b++) m.w32(index + b * REGS * 4, c);
+    }
     /// <summary>NColUpdatePhysregAvail 1006b120 (ch16b 16.109): the region takes the register. The first and the last instruction can still be shared with another value: with one that is read for the last time where this one is made, and with one that is made where this one is read for the last time. With `shut` nothing is shared at the start</summary>
     public static void use(Sy r, Region R, Life L, bool shut) {
         var m = r.m; long sum = m.T(0xf6d0) + Pick.whole(r).id * 4; if (Pick.saved(r) && m.u32(sum) != 0x7fffffff) m.w32(sum, R.gain == 0x7fffffff ? 0x7fffffff : m.u32(sum) + R.gain); var W = R.life; var at = R.loads.Where(f => !f.way).Select(f => f.at).ToHashSet(); var v = L.sym;
         long left(long a) { var x = Life.at(m, a); return shut || !x.instr || !Life.find(x.srcs(), v).no || x.kind is 0x11 or 0x13 || !Life.find(x.dsts(), v).no && !L.sets(a) || at.Contains(a) ? a - 1 : a; }
         long right(long b, long next) { var x = Life.at(m, b); return !x.instr || !Life.find(x.dsts(), v).no || x.kind is 0x11 or 0x13 || next != 0 && next <= b + 1 && Cover.head(m, Life.block(m, b + 1)) == b + 1 ? b + 1 : b; }
+        bool rising = true; for (int k = 1; k < W.Count; k++) rising &= W[k - 1][1] < W[k][0];
         foreach (var s in parts(r).ToList()) {
-            var F = list(m, s.id); for (int k = 0; k < W.Count; k++) { long a = W[k][0], b = W[k][1]; var N = new List<long[]>(); foreach (var w in F) { if (w[1] < a || w[0] > b) { N.Add(w); continue; } if (w[0] < a) N.Add([w[0], left(a)]); if (b < w[1]) N.Add([right(b, k + 1 < W.Count ? W[k + 1][0] : 0), w[1]]); } F = N; } write(m, s.id, F);
+            if (!rising) { var F = list(m, s.id); for (int k = 0; k < W.Count; k++) { long a = W[k][0], b = W[k][1]; var N = new List<long[]>(); foreach (var w in F) { if (w[1] < a || w[0] > b) { N.Add(w); continue; } if (w[0] < a) N.Add([w[0], left(a)]); if (b < w[1]) N.Add([right(b, k + 1 < W.Count ? W[k + 1][0] : 0), w[1]]); } F = N; } write(m, s.id, F); continue; }
+            // both lists rise, so one walk along them does it
+            var O = old ??= []; var G = made ??= []; O.Clear(); G.Clear(); for (long c = m.u32(m.T(0xf658) + s.id * 4); c != 0; c = m.u32(c)) O.Add((c, m.u32(c + 8), m.u32(c + 0xc))); int q = 0;
+            foreach (var (_, f0, t0) in O) {
+                long f = f0; bool open = true; while (q > 0 && W[q - 1][1] >= f0) q--; while (open) { while (q < W.Count && W[q][1] < f) q++; if (q == W.Count || W[q][0] > t0) break; long a = W[q][0], b = W[q][1]; if (f < a) G.Add((f, left(a))); if (b < t0) { f = right(b, q + 1 < W.Count ? W[q + 1][0] : 0); q++; } else open = false; } if (open) G.Add((f, t0));
+            }
+            replace(m, s.id, O, G);
         }
     }
     /// <summary>what each register brings that has to be saved</summary>

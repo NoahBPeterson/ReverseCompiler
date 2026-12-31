@@ -4,11 +4,12 @@ namespace scripts;
 public static class modlist {
     static readonly Lst<(string, string)> GROUPS = [
         ("The reader", "rcread rclow rcsem rcflow rcfn rcvar rckeep rcloop rcmem rcsub rcszo rcvec rcun rcil2c rcprint rcalt rcsched rctype rcways rccall rcwhole rcbatch"),
+        ("The search in two levels, and the questions to the model", "rcplace rcrun rcuninl rcvars rcobjs rchidden rcback rccopy2 rcinl2 rcflow2 rcstruct2 rctriple rccallee"),
         ("Functions with exception tables", "rceh rcobj rcscope rcdtor rcjoin"),
         ("Game, compiler and comparison", "rcpath rcbase rcpe rccl rccmp rccoff rcintrin rcsig rctruth rcext extbuild cppprobe pdbfull devcalls"),
         ("Looking into the real compiler", "c2read c2asm rctrace rcil rcil0 rcforce rcfire rcprov rcfork rcfix rcncol rcstack rcwrap rcreg rcord rcframe rcfold rcfact rcsymids rcalloc rcpool rcchain rclw_scan"),
         ("Tests and working copies", "rcbench rcopen rccopy"),
-        ("Older reader v14f and its analysis tools (still used by the tests, not developed further)", "rcdec rcemit rcsearch rcpairs rccat rcdefects rcstage rcwhy rcblock rcnum rcplace rcflip rcconst"),
+        ("Older reader v14f and its analysis tools (still used by the tests, not developed further)", "rcdec rcemit rcsearch rcpairs rccat rcdefects rcstage rcwhy rcblock rcnum rcflip rcconst"),
     ];
     /// <summary>the names of the files of a folder below src/ without the parts of a module (rclow.b.cs) and its types</summary>
     static Lst<string> files(string dir) => listdir(rcpath.in_compiler(dir)).Where(p => p.EndsWith(".cs") && p.CountOf(".") == 1).Select(p => p.Cut(null, -3)).ToLst();

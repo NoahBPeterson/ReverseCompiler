@@ -112,9 +112,10 @@ public static partial class rcprint {
         var old = !force ? stored<Cap>(p) : null;
         if (old is not null && (old.F is null || old.F.scopes is not null && old.F.cfg is not null)) return old;
         var v = Val.Of(rctruth.verified(addr)).As<Obj>();
+        if (!on(v) && rctruth.whole(addr) is { } W) v = new([("text", File.ReadAllText(W.file)), ("name", W.name), ("flags", Val.Of(W.flags))]);      // a whole source file with headers of its own
         if (!on(v)) return null;
         Lst<string> fl = [.. texts(v!["flags"]).Where(x => x != "/w"), "/w"];
-        var c = rcil0.capture(v.Str("text"), fl);
+        var c = rcil0.capture(v.Str("text"), fl, only: n => n == v.Str("name"));
         var F = c.funcs.Get(v.Str("name"));
         var (ins, err) = instrs(v.Str("text"), fl, v.Str("name"));
         var d = new Cap { addr = addr, flags = fl, name = v.Str("name"), F = F, ins = ins, text = v.Str("text"), err = ins is null ? err : "" };

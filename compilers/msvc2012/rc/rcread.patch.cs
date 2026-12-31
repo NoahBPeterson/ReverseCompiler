@@ -26,7 +26,7 @@ public static partial class rcread {
         return new(o);
     }
     /// <summary>the step that leads from text a to text b, for other texts too; variables it brings in get new numbers there</summary>
-    static Alt change(string a, string b) {
+    internal static Alt change(string a, string b) {
         var (A, B) = (new Src(a), new Src(b)); var (hh, dd, bb) = (hunks(A.head, B.head), hunks(A.decl, B.decl), hunks(A.body, B.body)); var known = NAMED.Matches(a).Select(m => m.Value).ToHashSet(); var fresh = NAMED.Matches(b).Select(m => m.Value).Where(v => !known.Contains(v)).Distinct().ToList();
         return s => {
             var to = new Dictionary<string, string>(); if (fresh.Count > 0) { string t = s.text(); long top = NAMED.Matches(t).Select(m => int64(m.Groups[1].Value)).Concat(fresh.Select(v => int64(v[1..]))).DefaultIfEmpty(0).Max(); foreach (string v in fresh) if (System.Text.RegularExpressions.Regex.IsMatch(t, $@"\b(?:U_)?{v}\b")) to[v] = "v" + ++top; }

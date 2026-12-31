@@ -217,7 +217,19 @@ public static partial class rcil0 {
                         try {                                                         // a function: the front end's record, name at +4
                             string nm2 = t.cstr(t.u32(to + 4), 400);
                             o.callee = nm2 != "" && all(nm2, ch => 32 < ch && ch < 127) ? nm2 : "?" + x(to);
-                            if ((t.u32(to + 0x20) & 0xc000000) is var vow and not 0) o.vow = vow;
+                            long vow = t.u32(to + 0x20) & 0xc000000;
+                            try {
+                                // Tuple::QueryCallSideEffect 1010ab20 / Tuple::QueryCallSsrSideEffect 1010ad40:
+                                // same-TU callee with empty mod-set -> GoptCanonicalize 10110030 drops void calls
+                                if (t.u8(to + 0x34) == 4 && (t.u32(to + 0x3b) & 0x8000) != 0 && (t.u32(to + 0x5c) & 0x20000) == 0) {
+                                    long cg = t.u32(to + 0x58);
+                                    if (cg != 0 && (t.u8(cg + 0x89) & 0x80) != 0 && (t.u8(cg + 0x8b) & 2) == 0 && (t.u32(cg + 0xfc) & 0x100) == 0) {
+                                        long mod = t.u32(cg + 0x6c);
+                                        if (mod != 0 && t.u32(mod) == 0) vow |= 1;
+                                    }
+                                }
+                            } catch (MemoryError) { }
+                            if (vow != 0) o.vow = vow;
                         } catch (MemoryError) {
                             o.callee = "?" + x(to);
                         }

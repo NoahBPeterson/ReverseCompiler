@@ -49,7 +49,16 @@ public static partial class rclow {
         /// <summary>takes over everything of o, the list of its children itself too</summary>
         public void set(N o) { op = o.op; a = o.a; T = o.T; x = o.x; d = o.d; }
         public N copy() => new(op, a.Select(c => c?.copy()), T, x) { d = d };
-        public IEnumerable<N> walk() { yield return this; foreach (var c in a) if (c is not null) foreach (var n in c.walk()) yield return n; }
+        public IEnumerable<N> walk() {
+            yield return this; if (a.Count == 0) yield break; var free = spare ??= new(); var L = free.Count > 0 ? free.Pop() : new N[16]; int k = 0;
+            try {
+                for (int i = a.Count - 1; i >= 0; i--) if (a[i] is { } c) { if (k == L.Length) Array.Resize(ref L, 2 * k); L[k++] = c; }
+                while (k > 0) { var n = L[--k]; yield return n; for (int i = n.a.Count - 1; i >= 0; i--) if (n.a[i] is { } c) { if (k == L.Length) Array.Resize(ref L, 2 * k); L[k++] = c; } }
+            } finally { if (free.Count < 64) free.Push(L); }
+        }
+        [ThreadStatic] static Stack<N[]>? spare;
+        /// <summary>the nodes of the tree into a list, in the order of walk()</summary>
+        internal void into(List<N> L) { L.Add(this); for (int i = 0; i < a.Count; i++) a[i]?.into(L); }
         // the kinds of x under their own names
         public Mem mem => x.As<Mem>()!;
         public Call call => x.As<Call>()!;
@@ -98,7 +107,7 @@ public static partial class rclow {
         public string kind;
         /// <summary>def: Def, after webs() the number of the web; store: the N of the place</summary>
         public Val d;
-        public N? e; public long k;
+        public N? e; public long k; internal long mark;
         /// <summary>br: long, the target block; def: Set&lt;Def>, what a partial write leaves standing (sx); sw: Tup; store: string ("vol")</summary>
         [As(typeof(Set<Def>))] public Val x;
         /// <summary>x of a def as set of definitions</summary>
@@ -114,7 +123,8 @@ public static partial class rclow {
         /// <summary>d as a web (after webs())</summary>
         public long dw => (long)d;
         public Lst<N> trees() { var t = new Lst<N>(); if (e is not null) t.Add(e); if (kind == "store") t.Add(dn); return t; }
-        public IEnumerable<N> nodes() { foreach (var t in trees()) foreach (var n in t.walk()) yield return n; }
+        internal void into(List<N> L) { e?.into(L); if (kind == "store") dn.into(L); }
+        public IEnumerable<N> nodes() { var (t, u) = (e, kind == "store" ? dn : null); if (t is not null) foreach (var n in t.walk()) yield return n; if (u is not null) foreach (var n in u.walk()) yield return n; }
         // rclow.py:199
         public string Repr() {
             string t = d.IsNone ? "" : (d.IsInt || d.IsBool ? $"w{(long)d}" : dd is Def f ? str(f.loc) : str(d)) + " = ";
@@ -125,7 +135,7 @@ public static partial class rclow {
 
     // rclow.py:205
     public sealed class Blk {
-        public long id; public Lst<St> S = []; public Lst<long> succ = [], pred = []; public string? term; public long? next;
+        public long id; public Lst<St> S = []; public Lst<long> succ = [], pred = []; public string? term; public long? next; internal int at; internal long mark;
         public Blk(long i) { id = i; }
     }
 }

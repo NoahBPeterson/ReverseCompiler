@@ -282,7 +282,7 @@ public static partial class rcbatch {
                 foreach (var (k, name) in nm.Items) {
                     var (_, _, va, size) = by[k]; rccmp.Res r;
                     try {
-                        r = judge(o, name, va, size);
+                        r = judge(o, name, va, size); (r.obj, r.name) = (o, name);
                     } catch (Exception e) {                                                                            // one text must not stop the others
                         r = new rccmp.Res { ok = false, err = $"compare: {errname(e)} {e.Message.Cut(null, 120)}" };
                     }

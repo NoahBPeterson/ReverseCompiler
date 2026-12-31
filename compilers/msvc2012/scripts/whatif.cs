@@ -17,6 +17,14 @@ public static class whatif {
     }
     static long pas(Mem m, Cell c) => c.what == 'o' ? c.kind == 6 ? m.u32(c.p + 0x28) : c.kind == 0xb ? m.u32(c.p + 0x24) : 0 : 0;
     static HashSet<long> touches(Mem m, long k) { long s = m.u32(m.T(0xebc8) + k * 4); return s == 0 ? [] : m.members(s).ToHashSet(); }
+    static readonly bool NAMES = env("WI_NAMES") == "1"; static readonly HashSet<string> told = [];
+    /// <summary>WI_NAMES=1: every variable that has a name on one side only: how often it is set and read, and by what it is set</summary>
+    static void named(Mem m, long sym, bool want) {
+        int sets = 0, reads = 0, at = 0, i = 0; string by = ""; long root = m.sy(sym).@base.p; bool mine(Tu o) => !o.no && (o.kind is 1 or 2 or 3 && o.sym.@base.p == root); 
+        int count(Tu o) => o.no ? 0 : mine(o) ? 1 : o.kind is 5 or 6 ? count(o.@base) + count(o.index) : 0;
+        foreach (var x in m.list()) { i++; if (!x.instr) continue; foreach (var o in x.srcs()) reads += count(o); foreach (var o in x.dsts()) if (mine(o)) { sets++; at = i; by = $"{x.op:x} <- " + string.Join(",", x.srcs().Select(o => o.kind switch { 1 => "tree", 2 => "variable", 3 => "address", 5 or 6 => "memory", 7 => "constant", _ => "k" + o.kind })); } else reads += count(o); }
+        var y = m.sy(sym); string line = $"    {(want ? "named in the source, nameless in the text" : "nameless in the source, named in the text")}: {y.cls} size {y.size}, set {sets} read {reads}, {by}"; if (told.Add(line + sym)) print(line);
+    }
     static long symbol(Mem m, Cell c) => c.what == 'o' ? c.kind is 1 or 2 or 3 ? m.u32(c.p + 0x24) : c.kind is 5 or 6 ? m.u32(c.p + 0x2c) : 0 : 0;
     /// <summary>which bytes of a record belong to a kind of fact</summary>
     static readonly (string name, char what, int[] at)[] KINDS = [
@@ -164,7 +172,7 @@ public static class whatif {
                     int d = 0; var seen = new HashSet<long>(); for (int i = 0; i < n; i++) {
                         var c = C[i]; long p; byte[]? w; if (k.what is 'o' or 'x') { if (c.what != k.what) continue; p = c.p; w = F.cell[i]; } else if (k.what == 'a') { if (c.what != 'o' || c.kind is not (5 or 6)) continue; p = c.p; w = F.cell[i]; }
                         else { long s = symbol(m, c); if (s == 0 || !F.sym.ContainsKey(i)) continue; if (k.what == 's') { p = s; w = F.sym[i]; } else { p = m.u32(m.u32(s + 0xc) + 4); if (p == 0 || !F.fe.TryGetValue(i, out w)) continue; } if (!seen.Add(p)) continue; }
-                        if (k.what == 'n') { bool want = BitConverter.ToUInt32(w!, 4) != 0; if (want != (m.u32(p + 4) != 0)) { d++; if (write) m.w32(p + 4, want ? m.u32(m.u32(m.func) + 4) : 0); } continue; }       // any name will do
+                        if (k.what == 'n') { bool want = BitConverter.ToUInt32(w!, 4) != 0; if (want != (m.u32(p + 4) != 0)) { d++; if (!write && NAMES) named(m, symbol(m, c), want); if (write) m.w32(p + 4, want ? m.u32(m.u32(m.func) + 4) : 0); } continue; }       // any name will do
                         foreach (int b in k.at) if (m.u8(p + b) != w![b]) { d++; if (write) m.w8(p + b, w[b]); } } return d; }
                 void number(Mem m, bool exact) {
                     foreach (long k in pages) try { m.u8(k << 12); } catch (MemoryError) { } var by = m.symbols().ToDictionary(s => s.id, s => s.p); long group(long p) => m.u8(p + 8) switch { 4 or 5 or 13 => 1, 7 or 8 => 2, _ => 3 }; var want = new Dictionary<long, long>();
@@ -232,6 +240,14 @@ public static class whatif {
                 if (argv.Contains("pairs")) {
                     var mp = anew(); var P = accesses(mp); if (P.Count == F.places.Count) { var S = meeting(mp, P); var W = new Dictionary<string, (int n, string at)>(); for (int a = 0; a < P.Count; a++) for (int b = a + 1; b < P.Count; b++) if (S.Contains((a, b)) is var y && y != F.meet.Contains((a, b))) { string k = $"{(y ? "touch only in the text" : "touch only in the truth")}: {P[a].what} / {P[b].what}"; W.TryGetValue(k, out var z); W[k] = (z.n + 1, z.n == 0 ? $"@{P[a].i} {P[b].i} numbers true {F.places[a].n} {F.places[b].n} text {P[a].n} {P[b].n}" : z.at); }
                         foreach (var (k, z) in W.OrderByDescending(z => z.Value.n).Take(9)) print($"    {z.n,4} {k}  {z.at}"); print($"    pairs that touch: true {F.meet.Count}, text {S.Count}"); } else print($"    accesses {F.places.Count} / {P.Count}");
+                }
+                if (argv.Contains("min")) {                                  // the smallest set of facts that makes the bytes right: one after the other is left out as long as they stay right
+                    bool right(IEnumerable<(string name, Action<Mem> act)> Z) => verdict(Z.Select(z => z.act)) == "RIGHT";
+                    if (right([])) { print("  needs: nothing"); return; }
+                    if (tests.FirstOrDefault(z => right([z])) is { name: not null } one) { print("  needs: " + one.name); return; }
+                    var keep = all.ToList(); if (!right(keep)) { var less = all.Select(z => all.Where(y => y.name != z.name).ToList()).FirstOrDefault(right); if (less is null) { print("  needs: something that is not copied"); return; } keep = less; }
+                    foreach (var z in keep.ToList()) if (keep.Where(y => y.name != z.name).ToList() is var L && right(L)) keep = L;
+                    print("  needs: " + string.Join(" + ", keep.Select(z => z.name))); return;
                 }
                 print("  everything as in the truth: " + verdict(all.Select(z => z.act))); foreach (var z in tests) if (!argv.Contains("quick") || z.name.StartsWith("the alias")) print($"  only {z.name}: {verdict([z.act])}"); foreach (var y in tests) if (argv.Contains("pairs") && !y.name.StartsWith("the alias")) print($"  the tables and {y.name}: {verdict([tests.First(z => z.name.StartsWith("the alias")).act, y.act])}"); if (all.Count > 1 && !argv.Contains("quick")) foreach (var z in all) print($"  all but {z.name}: {verdict(all.Where(y => y.name != z.name).Select(y => y.act))}");
             });

@@ -34,7 +34,7 @@ public static partial class rclow {
     public static readonly Dict<string, long> _TLS = new();
     public static (long, long)? _IAT;
     public static Dict<long, Lst<Val>>? _FVARS;
-    public static readonly Lst<string> SIDE = ["_Inter", "_mm_mfence", "_mm_pref", "_m_pref", "_mm_pause", "__rdtsc", "vupd"];
+    public static readonly Lst<string> SIDE = ["_Inter", "_mm_mfence", "_mm_pref", "_m_pref", "_mm_pause", "__debugbreak", "__rdtsc", "vupd"];
     public static readonly Dict<string, Lst<Obj>> _VEC = new();
     public static readonly Dict<string, long> _INTR = new();
     /// <summary>a statement of this number marks a loop that was not rotated</summary>
@@ -86,6 +86,7 @@ public static partial class rclow {
     public static rclow.N B(long op, rclow.N a, rclow.N b, long n, long cls = 0) => new("b", [a, b], (cls, n), op);
 
     // rclow.py:133
+    static readonly bool UZF = env("RC_UZF") != "0";
     public static rclow.N cv(Ty T, rclow.N a) => simp(new N("cv", [a], T));
 
     /// <summary>(multiplier, shift, whether the dividend is added) of a division by d (MsGetSignedMagic, MsGetUnsignedMagic)</summary>
@@ -210,6 +211,8 @@ public static partial class rclow {
                 return new N("cv", [x.a[0]], n.T);
             }
             if (x.op == "cv" && x.T == (1, 8) && x.a[0]!.T.c == 5 && n.T.n == 4 && n.T.c != 5) return new N("cv", [x.a[0]], (2, 4));
+            // `cvttss2si ecx, x; mov ecx, ecx`: the 4 bytes are widened with zeros.  A conversion widens by the sign of its source (the float gives a signed int), so the unsigned int in between belongs to the text
+            if (UZF && n.T == (2, 8) && x.op == "cv" && x.T == (1, 4) && x.a[0]!.T.c == 5) return new N("cv", [new N("cv", [x], (2, 4))], (2, 8));
             if (x.op == "c" && n.T.c != 5 && n.T.n == 2 && x.T.n == 4 && (Int)x.x is var h && 0x8000 <= h && h <= 0xffff) return new N("c", null, (2, 2), x.x);       // `mov r32, 0xffff`: an unsigned one; a signed one fills the upper half
             if (x.op == "c" && n.T.c != 5 && x.T.c != 5) {
                 Int v = x.T.c != 2 ? (Int)x.x : (Int)x.x & mask(8 * x.T.n);
@@ -463,6 +466,8 @@ public static partial class rclow {
         public Set<long> saves = null!;  // rclow.py:1400
         public Lst<string> np = null!;  // rclow.py:1410
         public long fits;  // rclow.py:1428
+        /// <summary>cells that hold the address of the thread's block: values the register allocator put on the stack, so they lie among the other elements (StackPack::StackPacking 10091a70) and do not end the local area</summary>
+        public Set<long> threads = [];
         public long nid;  // rclow.py:1652
         public long sinks;  // rclow.py:1660
         /// <summary>start values that both arms set for themselves (sunk, twolives)</summary>
@@ -628,6 +633,8 @@ public static partial class rclow {
             (udt, udtw, udtax, vanish) = (null, [], [], 0);
             ways();
             signature();
+            bias = new();
+            if (fn.eh is null && IXB) foreach (var b in fn.blocks) moved(range(b.start, b.end).ToLst());                    // build() does it again: the objects of the frame are divided by the places the accesses had
             stack();
             build();
             edges((string)this.opts.Get("edge", ""));
@@ -666,6 +673,7 @@ public static partial class rclow {
             copies |= any(new Counter<(string, Set<string>)>(R.Select(s => leave(s))).Values, n => n > 1) || sole(R);
             divs();
             vains = vain((string)this.opts.Get("vain", ""));
+            latefact();
             var thr = this.opts.Get("thr", "");
             known = unthread(thr == "1" ? true : thr == "0" ? false : (Val)"kept");
             copyjoin();
@@ -689,6 +697,7 @@ public static partial class rclow {
             lonely();
             filled();
             floatkin();
+            zeropairs();
             overwritten();
             unmerge();
             szo();
@@ -743,9 +752,17 @@ public static partial class rclow {
             copylate();
             inside();
             setabove();
+            slotarms();
+            botharms();
+            surviving();
+            viamember();
+            readagain();
             apart();
             ranked();
             quiet();
+            spent();
+            freshstart();
+            composed();
             numbers();
         }
 
@@ -1248,11 +1265,13 @@ public static partial class rclow {
         /// <summary>offset of a memory operand from the entry stack pointer, None when it is no frame address</summary>
         // rclow.py:929
         public long? soff(rcfn.Op o, long k) {
-            if (o.@base == "rsp") return fn.rsp.Get(k) is not null ? fn.rsp[k] + o.disp : null;
+            long step = bias is not null && o.index is not null && IXB ? o.scale * bias.Get((k, o.index), 0) : 0;      // the index was stepped between here and the place the access stood at (SchmdBreakDep 100e5fa0)
+            if (o.@base == "rsp") return fn.rsp.Get(k) is not null ? fn.rsp[k] + o.disp + step : null;
             if (!fr.Has(k)) return null;                          // in a loop that was read as one block operation
             var f = fr[k].Opt(o.@base!);
-            return f is not null ? f + o.disp : null;
+            return f is not null ? f + o.disp + step : null;
         }
+        static readonly bool IXB = env("RC_IXB") != "0";
         // rclow.py:936
         public Lst<string> written(rcfn.Ins x) {
             string mn = x.rep ? x.mn.Words()[-1] : x.mn;
@@ -1677,7 +1696,7 @@ public static partial class rclow {
             foreach (var b in fn.blocks)                      // the address of the thread's block put away: a cell of the compiler
                 foreach (var (k, x, T) in tlsregs(b.start, b.end))
                     if (x.mn == "mov" && x.ops[0].k == "m" && x.ops[1].k == "r" && T.Has(x.ops[1].reg!) && soff(x.ops[0], k) is not null)
-                        fn.wall.Add(soff(x.ops[0], k)!.Value);
+                        { fn.wall.Add(soff(x.ops[0], k)!.Value); threads.Add(soff(x.ops[0], k)!.Value); }
             pushed = [];
             var stacked = new Dict<long, Set<(long, long)?>>(@params.Where(q => q.Item1.IsTup && q.Item2 is null).Select(q => ((long)q.Item1[1], new Set<(long, long)?>())));
             foreach (var b in fn.blocks) {
@@ -1737,6 +1756,8 @@ public static partial class rclow {
             }
             bycell(esc, hwid, kept, wide);
             deadcells(esc, acc, saves);
+            walked(saves); walks = walks.Where(w => !saves.Any(q => w.lo <= q && q < w.hi) && !fn.wall.Any(q => w.lo <= q && q < w.hi) && (esc.Has(w.lo) || acc.Has(w.lo))).ToLst();
+            foreach (var (lo, hi) in walks) { esc.Drop(esc.Where(q => lo < q && q < hi).ToLst()); esc.Add(lo); }
             foreach (var i in range(@params.Count)) {         // a parameter on the stack only float instructions read
                 var (loc, t) = @params[i];
                 if (loc.IsTup && t is null && stacked[(long)loc[1]].Count == 1 && !stacked[(long)loc[1]].Has(null)) @params[i] = (loc, next(stacked[(long)loc[1]]));
@@ -1756,6 +1777,7 @@ public static partial class rclow {
             said = new();
             if (!opts.Has("types"))                           // what the callees' prototypes say about them
                 foreach (var (e, P) in points.Items) {
+                    if (!objs.Has(e)) continue;                     // an element of an array a loop runs over (walked)
                     var ((z, cls), w) = (max(P), objs[e]);
                     z = max(new Lst<long> { z } + list(acc.Where(a => e + z <= a && a < e + w && !got.Has(a)).Select(a => a + max(acc[a]) - e)));
                     if (z < w && (cls || w <= 8 || !any(acc, a => e + z <= a && a < e + w)))
@@ -1777,8 +1799,9 @@ public static partial class rclow {
             var size = opts.Get("objsize").As<Obj>() ?? new Obj();
             foreach (var (e, n) in size.Items)
                 if (objs.Has(int64(e))) objs[int64(e)] = (long)n;
+            foreach (var (lo, hi) in walks) if (objs.Has(lo)) objs[lo] = said[lo] = max(objs[lo], hi - lo);
             this.acc = acc;
-            odds = new();
+            odds = new(walks.Select(w => (w.lo, w.hi - w.lo)));
             var odd = sorted(wide.Items.Where(q => !saves.Has(q.k) && (q.k < 0 || Py.on(q.v.Item1) && q.k < 0x28) && Py.on(q.v.Item2) &&
                 (!Py.on(q.v.Item1) || q.v.Item1.Count > 1 || max(q.v.Item2) > min(q.v.Item1)) && inobj(q.k) is null).Select(q => q.k));
             while (Py.on(odd)) {                              // set in parts and read whole: a struct that is copied
@@ -1806,7 +1829,9 @@ public static partial class rclow {
             slots = set(acc.Where(o => inobj(o) is null));
             this.saves = saves;
             (fits, under) = (0, 0); algn.Clear(); byv.Clear(); split.Clear();
-            if (fn.eh is not null || opts.Get("fit") == "old" || !partition(Py.on(opts.Get("fit")) ? (string)opts["fit"] : "0")) members(@params.Count);
+            // exception states: the objects come from the cleanup code; a cut of the whole area is tried only as an open choice ("0" the cheapest one, not the default)
+            if (fn.eh is not null && !Py.on(opts.Get("fit"))) { members(@params.Count); if (!piece(addr)) { var (fl, ar, C) = rcframe.cells(this); if (C.Count > 1) fits = cuts(fl, ar, C, false).Count; } }
+            else if (opts.Get("fit") == "old" || !partition(Py.on(opts.Get("fit")) ? (string)opts["fit"] : "0")) members(@params.Count);
             // with exception states the objects come from the cleanup code; one that lies off the alignment of the size table (getsym 10123ee0 asks MdmSizeBasedAlignment 10197f60) was a nameless object
             // (`throw X(..)`, do_allotemp 10116630: the type's own alignment): the declaration says so
             if (fn.eh is not null && opts.Get("decal") != "0" && env("RC_EHAL") != "0")
@@ -1825,6 +1850,26 @@ public static partial class rclow {
             if (Py.on(np) && opts.Get("npf") != "0" && !any(ins, x => x.@lock && x.mn != "inc" || x.mn == "xchg"))
                 np.Reverse();                                 // nothing else in sight that could lie in front of it
         }
+        /// <summary>the ways to cut the local area, cheapest first: the first 5, or up to 60 (StackPack::StackPacking 10091a70 backwards; the bytes of the compiled text tell which one it was)</summary>
+        Lst<(double, Lst<(long, long, long, long, long)>)> cuts(long floor, long area, Lst<rcframe.Cell> C, bool many) {
+            var most = this.most(C);
+            var key = new Tup(va, floor, area, new Tup([.. C.Select(c => (Val)new Tup(c.off, c.w, c.n, c.at, c.esc, c.rd, c.wr, c.mix, c.hold))]),
+                new Tup([.. sorted(said.Items.Where(q => q.k < 0).Select(q => (q.k - floor, q.v))).Select(q => (Val)new Tup(q.Item1, q.v))]), opts.StrOr("altab", "")!, opts.StrOr("almore", "")!, opts.StrOr("shared", "")!, opts.StrOr("mult8", "")!, many ? 60 : 5, string.Join(" ", opts.Items.Where(q => q.k.StartsWith("c@") && q.v.IsStr && (string)q.v != "").Select(q => q.k + q.v)));
+            if (!FITS.Has(key)) FITS[key] = rcframe.fit(area, C, new Dict<long, long>(said.Items.Where(q => q.k < 0).Select(q => (q.k - floor, q.v))), best: many ? 60 : 5, table: opts.StrOr("altab", "") is { Length: > 0 } tb ? double.Parse(tb, System.Globalization.CultureInfo.InvariantCulture) : 4.0,
+                more: opts.Get("almore") == "0" ? 0 : 4.0, most: opts.Get("shared") == "0" ? null : most, whole8: opts.Get("mult8") != "0", border: opts.Items.Any(q => q.k.StartsWith("c@")) ? dict(opts.Items.Where(q => q.k.StartsWith("c@") && q.v.IsStr && (string)q.v != "").Select(q => (int64(q.k[2..]) - floor, (string)q.v == "1"))) : null);
+            return FITS[key];
+        }
+        /// <summary>how many ways there are to cut the local area, at most `top`; 0 where it was not cut that way</summary>
+        public long layouts(long top) {
+            if (fits < 5) return fits; var (floor, area, C) = rcframe.cells(this); if (opts.Get("nospill") == "0") foreach (var c in C) c.hold = false; return C.Count < 2 ? fits : min(top, max(fits, cuts(floor, area, C, true).Count));
+        }
+        /// <summary>every border between two cells of the local area as a choice of its own (option c@PLACE: "1" an object begins there, "0" none does), each with the other answer than the cheapest layout has; for frames with more layouts than can be listed.  Those first about which the first 60 layouts disagree</summary>
+        public Lst<(string, string)> borders(long top) {
+            if (fits == 0) return []; var (floor, area, C) = rcframe.cells(this); if (opts.Get("nospill") == "0") foreach (var c in C) c.hold = false; if (C.Count < 3) return []; var F = cuts(floor, area, C, true); if (F.Count < LISTED) return [];
+            var has = F.Select(f => f.Item2.Select(o => C[o.Item1].off).ToHashSet()).ToList(); return C.Skip(1).Select(c => c.off).Select(o => (o, has[0].Contains(o))).OrderByDescending(q => has.Count(h => h.Contains(q.o) != q.Item2)).Take((int)top).Select(q => ("c@" + (floor + q.o), q.Item2 ? "0" : "1")).ToLst();
+        }
+        /// <summary>with fewer layouts than this the list has them all and the borders need no choice of their own</summary>
+        const int LISTED = 25;
         /// <summary>the local area cut into objects StackPack lays out the way they lie in the game (rcframe): the order of the offsets
         /// is an order of sizes and reference counts, and no object leaves a hole behind it</summary>
         // rclow.py:1414
@@ -1847,12 +1892,8 @@ public static partial class rclow {
             if (byv.Count > 0 && C.Count < 2) { aside(); return true; }
             if (C.Count < 2) return false;
             var most = this.most(C);
-            var key = new Tup(va, floor, area, new Tup([.. C.Select(c => (Val)new Tup(c.off, c.w, c.n, c.at, c.esc, c.rd, c.wr, c.mix, c.hold))]),
-                new Tup([.. sorted(said.Items.Where(q => q.k < 0).Select(q => (q.k - floor, q.v))).Select(q => (Val)new Tup(q.Item1, q.v))]), opts.StrOr("altab", "")!, opts.StrOr("almore", "")!, opts.StrOr("shared", "")!, opts.StrOr("mult8", "")!);
-            if (!FITS.Has(key)) FITS[key] = rcframe.fit(area, C, new Dict<long, long>(said.Items.Where(q => q.k < 0).Select(q => (q.k - floor, q.v))), best: 5, table: opts.StrOr("altab", "") is { Length: > 0 } tb ? double.Parse(tb, System.Globalization.CultureInfo.InvariantCulture) : 4.0,
-                more: opts.Get("almore") == "0" ? 0 : 4.0, most: opts.Get("shared") == "0" ? null : most, whole8: opts.Get("mult8") != "0");
-            var F = FITS[key];
-            if (!Py.on(F)) return false;
+            var F = cuts(floor, area, C, int64(how) >= 5);
+            if (!Py.on(F)) { if (opts.Items.Any(q => q.k.StartsWith("c@") && q.v.IsStr && (string)q.v != "")) throw new rcfn.Unsupported("no layout with this border"); return false; }
             fits = F.Count;
             foreach (var e in list(objs.Where(e => floor <= e && e < 0))) {
                 objs.Del(e);
@@ -1947,6 +1988,7 @@ public static partial class rclow {
         /// the return address lies there</summary>
         // rclow.py:1472
         public long? atobj(long off) {
+            if (off >= BEHIND / 2) return inobj(walks[(int)((off + BEHIND / 2) / BEHIND - 1)].lo);
             var e = inobj(off);
             if (e is null && off <= 0 && (off == 0 || saves.Has(off) || fn.wall.Has(off)))
                 e = next(objs.Items.Where(q => q.k < off && off == q.k + q.v).Select(q => (long?)q.k), null);
@@ -2263,7 +2305,7 @@ public static partial class rclow {
                         S.Add(new St("eff", default, new N("call", null, (0, 8), new Call(0xe801, -1, [], 0)), k));
                     if (ins[k].mn.StartsWith("cmov") && ins[k].mn != "cmovo" && !(ins[k].mn == "cmovb" && cookie(k, true))) {
                         arms += 1;
-                        if (opts.Get("cond") != "sel" && !oftwo(k) && !nested(k) && !asked(k) && !bytearm(k)) {
+                        if (opts.Get("cond") != "sel" && !oftwo(k) && !nested(k) && !share(k) && !asked(k) && !bytearm(k)) {
                             q = arm(q, k);
                             S = q.S;
                             continue;
@@ -2801,7 +2843,7 @@ public static partial class rclow {
         /// <summary>the handler of a mnemonic (getattr(self, "i_" + mn), names that share one included); false: there is none</summary>
         bool hand(string mn, rcfn.Ins x, long k) {
             switch (mn) {
-                case "nop": case "int3": case "ud2": i_nop(x, k); break;
+                case "nop": case "ud2": i_nop(x, k); break; case "int3": i_int3(x, k); break;
                 case "mov": case "movabs": i_mov(x, k); break;
                 case "movzx": i_movzx(x, k); break;
                 case "movsx": case "movsxd": i_movsx(x, k); break;

@@ -37,7 +37,7 @@ Where it does not, the first pass whose results part names a routine that is not
         var b = rcprint.truth_cap(addr);
         if (b is null || b.F is null || !on(b.ins)) return null;
         if (!b.coded) (b.code, _) = rcprint.objcode(b.text, b.flags, b.name!);
-        var F = rcil0.capture(b.text, b.flags, point: pt).funcs.Get(b.name!);
+        var F = rcil0.capture(b.text, b.flags, point: pt, only: n => n == b.name).funcs.Get(b.name!);
         var r = new Truth { addr = addr, flags = b.flags, name = b.name!, code = b.code, ins = b.ins!, F = F };
         rcprint.store(p, r);
         return r.obj();
@@ -224,12 +224,16 @@ Where it does not, the first pass whose results part names a routine that is not
         var d = truth(addr, "opt");
         var r = Json.obj($"{where("opt").dir}/{addr}.json");
         if (!on(r.Get("text")) || on(r.Get("err"))) return [];
-        var want = new rcprint.Canon(d!["F"].As<rcil.Fun>()!).lines;
+        return passes(d!, r.Str("text"));
+    }
+    /// <summary>the same for any text (scripts/wayback.cs: the reader's own); extra: the lines the text ends with and the wanted list has not</summary>
+    internal static Lst<(string pass, string line, Lst<string> news)> passes(Obj d, string text, List<string>? extra = null) {
+        var want = new rcprint.Canon(d["F"].As<rcil.Fun>()!).lines;
         var (pts, names) = rcfork.callees("GlobalOptimize");
-        Lst<(string w, rcil.Fun F)> S = new(rcfork.steps(r.Str("text"), d["flags"].As<Lst<string>>()!, "rt_fn", list(pts.Where(x => !SKIP.Has(x)))).Select(q => (names.Get(q.Item1, q.Item1), q.Item2)));
+        Lst<(string w, rcil.Fun F)> S = new(rcfork.steps(text, d["flags"].As<Lst<string>>()!, "rt_fn", list(pts.Where(x => !SKIP.Has(x)))).Select(q => (names.Get(q.Item1, q.Item1), q.Item2)));
         Lst<Counter<string>> cnt = new(S.Select(q => new Counter<string>(new rcprint.Canon(q.F).lines.Select(bare))));
         if (!on(cnt)) return [];
-        Counter<string> need = new(want.Select(bare)); Lst<(string, string, Lst<string>)> @out = [];
+        Counter<string> need = new(want.Select(bare)); if (extra is not null) foreach (var (w, n) in (cnt[-1] - need).Items) for (long k = 0; k < n; k++) extra.Add(w); Lst<(string, string, Lst<string>)> @out = [];
         foreach (var (w, n) in need.Items) {
             if (cnt[-1][w] >= n) continue;
             long i = cnt.Count - 1;

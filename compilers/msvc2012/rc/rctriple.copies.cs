@@ -108,7 +108,7 @@ public static partial class rctriple {
 
     /// <summary>steps of the search, kind "vec"</summary>
     public static Lst<(string, string, Func<rcread.Src, rcread.Src?>)> alternatives(rcread.Src s) {
-        var M = opsteps(s); if (M.Count > 0) return M; var C = copies(s); bool neg = s.body.Any(x => x.Contains("- -v")); var K = C.Select(c => c.kind).ToHashSet();
+        var M = opsteps(s); if (s.head.Any(h => h.StartsWith("struct V3 {"))) return M; var C = copies(s); bool neg = s.body.Any(x => x.Contains("- -v")); var K = C.Select(c => c.kind).ToHashSet();
         if (K.Contains("load")) { M.Add(("vec", "vec all loads", t => { var u = negated(t); return every(u ?? t, "load") ?? u; })); if (K.Count > 1) M.Add(("vec", "vec all loads and stores", t => { var u = negated(t); return every(u ?? t, "load store set") ?? u; })); }
         if (C.Any(c => c.kind == "load" && again(s, c))) M.Add(("vec", "vec loads read twice", t => { var u = negated(t); return every(u ?? t, "load", true) ?? u; }));
         if (neg) M.Add(("vec", "vec negated", negated));

@@ -860,9 +860,13 @@ public static partial class rclow {
             return w;
         }
         // rclow.py:4552
+        /// <summary>the most rounds settle() needed to come to rest; 0 when it ran to its end without</summary>
+        internal long turnsmost;
         public void settle() {
             _loop = new();
-            for (long _ = 0; _ < 2000; _++) {
+            long top = max(2000, 4 * B.Values.Sum(b => (long)b.S.Count));       // every round removes or replaces something; 2000 is too few above 8 KB
+            for (long _ = 0; _ <= top; _++) {
+                if (_ == top) { if (env("RC_SETTLELOG") is { } to) lock (typeof(Lift)) System.IO.File.AppendAllText(to, $"0x{va:x} {top}\n"); break; }
                 scan();
                 if (dead()) continue;
                 if (through() || steady()) continue;
@@ -875,7 +879,7 @@ public static partial class rclow {
                 if (fold()) continue;
                 if (flagfold()) continue;
                 if (absolute()) continue;
-                break;
+                turnsmost = max(turnsmost, _); break;
             }
         }
         /// <summary>CgiAddPrefetchWForLockCmpXchg puts a prefetchw in front of a loop that loads a place and exchanges it</summary>

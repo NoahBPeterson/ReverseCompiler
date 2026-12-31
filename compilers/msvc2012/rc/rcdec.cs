@@ -1344,7 +1344,7 @@ public static partial class rcdec {
                     foreach (var i in range(n_sig, 16)) {
                         V? raw; string kind;
                         if (i < 4) {
-                            if (!(wr.Has(ARG_G[i]) || wr.Has(ARG_X[i]))) break;
+                            if (!(wr.Has(ARG_G[i]) || wr.Has(ARG_X[i]) || carried(c, ARG_G[i]))) break;
                             (raw, kind) = pick(i, "?");
                         } else (raw, kind) = _slot_for_call(c, i) ? (slot(i), "r") : (null, "r");
                         if (raw is null || is_undef(raw)) break;
@@ -1403,6 +1403,23 @@ public static partial class rcdec {
             foreach (var i in range(4, args.Count))
                 if (rsp is not null && wr.TryGet(new Tup("s", rsp + 0x20 + 8 * (i - 4)), out long k) && on(fn.ins[k].ops) && fn.ins[k].ops[0].k == "m") sw[i] = fn.ins[k].ops[0].w;
             c.call.sw = sw;
+        }
+
+        /// <summary>`f(buf, n, fmt, c ? a : b)` with `...`: the last argument is made in the blocks in front of the call.  On every way to the call the register is written by a move after the last call, and nothing reads it on the way: the compiler leaves no value that
+        /// nobody reads (LgoDeadCode 1007bb90, GdfRemoveDeadStores 1009ea20), so the call does.  RC_CARRIED=0 off</summary>
+        bool carried(V c, string reg) {
+            if (env("RC_CARRIED") == "0") return false; long at_ = (long)c.ins!; var by = fn.blocks.ToDict(b => b.idx, b => b); var b0 = next(fn.blocks.Where(b => b.start <= at_ && at_ < b.end)); Lst<(long, long)> work = [(b0.idx, at_ - 1)]; Set<long> met = new(); bool any = false;
+            while (work.Count > 0) {
+                var (i, k) = work.Pop(); var b = by[i]; bool made = false;
+                for (; k >= b.start; k--) {
+                    var x = fn.ins[k]; if (x.mn == "call") return false; if (!_mentions(x, reg)) continue;
+                    if (x.mn is "xor" && x.ops[0].k == "r" && x.ops[1].k == "r" && x.ops[0].reg == reg && x.ops[1].reg == reg) { made = any = true; break; }
+                    if (x.mn is "mov" or "lea" && x.ops[0].k == "r" && x.ops[0].reg == reg && !(x.ops[1].k == "r" ? x.ops[1].reg == reg : x.ops[1].k == "m" && (x.ops[1].@base == reg || x.ops[1].index == reg))) { made = any = true; break; }
+                    return false;
+                }
+                if (made) continue; if (b.pred.Count == 0) return false; foreach (long p in b.pred) if (!met.Has(p)) { met.Add(p); if (!by.Has(p)) return false; work.Add((p, by[p].end - 1)); }
+            }
+            return any;
         }
 
         /// <summary>`if (p->f) p->f(p->x)`: a function pointer and the value it is called with lie side by side in memory, x in front of f.

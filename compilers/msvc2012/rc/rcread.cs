@@ -460,8 +460,9 @@ public static partial class rcread {
         var st = new Lst<long>(); Lst<long>? best = null;
         foreach (var (i, ln) in enumerate(s.body)) {
             if (ln.StartsWith('}') && st.Count > 0) st.Pop();
+            bool bare = ln.StartsWith('{') && opens(ln); if (bare) st.Add(i);                 // `{ use(v); ..`: inside
             if (use.Has(i)) best = best is null ? st.Copy() : new(zip(best, st).Where(q => q.a == q.b).Select(q => q.a));
-            if (opens(ln)) st.Add(i);
+            if (opens(ln) && !bare) st.Add(i);
         }
         return on(best) ? best![-1L] : -1;
     }
@@ -486,7 +487,8 @@ public static partial class rcread {
     /// <summary>declarations of V go into the innermost block that holds their uses. Objects of similar size whose scopes do not
     /// meet share one place in the frame (ColorStackElements): two that have places of their own live side by side</summary>
     // rcread.py:486
-    public static Alt scope(Lst<string> V) => s => {
+    // own: every object in the block that holds its uses, also where two that could share a place have two (the optimizer moves a read behind the end of the block, then both live: probes pq1, pq2); else such two go to a common block
+    public static Alt scope(Lst<string> V, bool own = false) => s => {
         var o = s.copy();
         var ins = new Lst<(long k, string d)>();
         var F = frame(s); var use = new Dict<string, Set<long>>(); var at = new Dict<string, long>();
@@ -501,7 +503,7 @@ public static partial class rcread {
             if (!use.Has(v)) use[v] = uses(v);
             at[v] = block(s, use[v]);
         }
-        foreach (long _ in range(8)) {
+        if (!own) foreach (long _ in range(8)) {
             bool hit = false;
             foreach (string v in V)
                 foreach (string w in F) {
@@ -525,7 +527,7 @@ public static partial class rcread {
             o.decl.Remove(d!);
         }
         if (ins.Count == 0) return null;
-        foreach (var (k, d) in sorted(ins, x => -x.k)) o.body.Insert(k + 1, d);
+        foreach (var (k, d) in sorted(ins, x => -x.k)) if (o.body[k].StartsWith("{ ") && re.search(@"(\bv\d+)(\[[^\]]*\])?;$", d) is M w && word(w.g(1)).Has(o.body[k])) o.body[k] = "{ " + d.Strip() + o.body[k].Cut(1, null); else o.body.Insert(k + 1, d);
         return o;
     };
 
@@ -566,6 +568,21 @@ public static partial class rcread {
                 o.body[i] = $"*(f4*){m.g(1)} = {t};";
                 n++;
             }
+        }
+        return n != 0 ? o : null;
+    };
+
+    static readonly Rx FZERO = re.compile(@"^\*\(f4\*\)(.+) = 0\.0f;$"), FZEROM = re.compile(@"^(v\d+)\.o(\d+) = 0\.0f;$");
+    /// <summary>the other way round: a stored 0.0f is a whole number.  Where the function has another 0.0f in a register GrgAvoidFpConstantLoads 1016ad10 leaves the store with it, a whole 0 is stored from an integer register or as a number;
+    /// a member that is read as a float is a union then.  only: the lines meant</summary>
+    public static Alt wholes(Set<string>? only = null) => s => {
+        var (o, n) = (s.copy(), 0L); o.head = list(s.head);
+        foreach (long i in range(o.body.Count)) {
+            string ln = o.body[i]; if (only is not null && !only.Has(ln)) continue;
+            if (FZERO.match(ln) is M m) { o.body[i] = $"*(s4*){m.g(1)} = 0;"; n++; continue; }
+            if (FZEROM.match(ln) is not M q) continue; string v = q.g(1), c = q.g(2); long u = range(o.head.Count).Where(k => o.head[k].StartsWith($"struct U_{v} {{")).FirstOrDefault(-1); if (u < 0) continue;
+            if (!o.head[u].Contains($" s4 w{c};")) { string h = o.head[u], f = $" f4 o{c};"; if (!h.Contains(f)) continue; o.head[u] = h.Replace(f, $" union {{ f4 o{c}; s4 w{c}; }};"); }
+            o.body[i] = $"{v}.w{c} = 0;"; n++;
         }
         return n != 0 ? o : null;
     };
@@ -1096,6 +1113,8 @@ public static partial class rcread {
         M.Extend(rcalt.small(s));
         M.Extend(rcalt.grouped(s));
         M.Extend(rcalt.vectors(s));
+        M.Extend(rcalt.globsteps(s));
+        M.Extend(rcalt.rowsteps(s)); M.Extend(rcalt.againsteps(s));
         foreach (var (k, n, f) in rcalt.forms(s)) M.Add((k, n, f));      // forms that no step wrote before (rcalt.forms.cs)
         if (CALLS != "0") M.Extend(rccall.alternatives(s));
         M.Extend(rcagg.alternatives(s));
@@ -1113,9 +1132,12 @@ public static partial class rcread {
         var obj = s.decl.Select(d => OBJECT.search(d)).Where(m => m is not null).Select(m => m!.g(1)).ToLst();
         var fr = obj.Where(v => any(B, ln => ln.Takes(v))).ToLst();
         if (fr.Count > 0) {
-            M.Add(("scope", "scopes " + " ".Join(fr), scope(fr)));
-            if (fr.Count > 1) foreach (string v in fr) M.Add(("scope", "scope " + v, scope([v])));
+            M.Add(("scope", "scopes " + " ".Join(fr), scope(fr))); M.Add(("scope", "own scopes " + " ".Join(fr), scope(fr, true)));
+            var held = objects(s); if (held.Any(v => !fr.Contains(v))) M.Add(("scope", "own scopes of all objects", x => scope(held, true)(x)));
+            if (fr.Count > 1) foreach (string v in fr) { M.Add(("scope", "scope " + v, scope([v]))); M.Add(("scope", "own scope " + v, scope([v], true))); }
         }
+        foreach (var (name, g) in rcalt.stretches(s)) M.Add(("parts", name, g));
+        foreach (var (n, f) in rcalt.valuesteps(s)) M.Add(("value", n, f)); try { foreach (var (n, f) in rcloop.forced(s)) M.Add(("count", n, q => f(q))); } catch (Exception e) when (isValue(e) || e is KeyError or IndexError) { }
         foreach (string v in sorted(new Set<string>(B.SelectMany(ln => OWNED.finditer(ln)).Select(m => m.g(1))))) M.Add(("via", "via " + v, via(v)));
         var F = dict(frame(s).Items.Where(q => fr.Contains(q.k)));
         foreach (var (v, (o0, z)) in F.Items) {
@@ -1136,6 +1158,10 @@ public static partial class rcread {
             long n = had[ln] = had.Get(ln, -1) + 1;
             if (STORE.Is(ln)) M.Add(("reload", "reload " + ln.Cut(0, 50), reload(ln, n)));
             if (ln.StartsWith("if (") && ln.EndsWith(") {")) foreach (string how in new[] { "in", "out", "own" }) M.Add(("loop", $"loop {how} {ln.Cut(0, 40)}", pretest(ln, n, how)));
+        }
+        if (B.Where(ln => FZERO.Is(ln) || FZEROM.Is(ln)).Distinct().ToList() is { Count: > 0 } Z) {
+            M.Add(("float", "zeros whole", wholes()));
+            if (Z.Count > 1) foreach (string ln in Z.Take(40)) M.Add(("float", $"whole {ln.Cut(0, 60)}", wholes(new([ln]))));
         }
         if (any(B, ln => CST.Is(ln) || MEMBER4.Is(ln))) {
             M.Add(("float", "floats", floats(false)));
@@ -1352,6 +1378,12 @@ public static partial class rcread {
         bool over(double share = 1.0) => texts != 0 ? tried > texts * share : time() - t0 - Math.Min(asked, secs) > secs * share || time() - begun > secs * STRETCH;
         void again() { if (STRETCH > 1) (t0, asked) = (time(), 0); }
 
+        // a text nearer than all before it counts only when it still does what the program does (rcrun; rc_passes.md 89.3)
+        rcrun.Against? ask = null; long low = 1 << 20, few = 1 << 20;
+        Cost kept(string t, rccmp.Res r, Cost c) {
+            if (!KEEPS || rcoracle.on || r.obj is null || c.rows >= 1 << 20) return c; if (ask is null) { ask = new(va, size, t); ask.begin(r.obj, r.name!); (low, few) = (c.rows, c.skel); return c; }
+            if (c.rows >= low && c.skel >= few) return c; if (c.rows != 0 && !rcbatch.timed("keeps", () => ask.keeps(r.obj, r.name!))) return FAIL; (low, few) = (Math.Min(low, c.rows), Math.Min(few, c.skel)); return c;
+        }
         Lst<Cost> judge(IEnumerable<Src> L) {
             var T = new Lst<string>(); var todo = new Lst<(Val, string, long, long)>();
             foreach (var c in L) {
@@ -1364,14 +1396,14 @@ public static partial class rcread {
             tried += todo.Count;
             foreach (var (t, r) in rcbatch.timed("run", () => rcbatch.run(todo, flags)).Items) {
                 long d = dist(r);
-                cost[(string)t] = d < 1 << 20 ? rcbatch.timed("score", () => (d, rcoracle.on ? rcoracle.dist((string)t) : middle(r), skeleton(r))) : FAIL;
+                cost[(string)t] = d < 1 << 20 ? kept((string)t, r, rcbatch.timed("score", () => (Cost)(d, rcoracle.on ? rcoracle.dist((string)t) : middle(r), skeleton(r)))) : FAIL;
                 if (NEAR > 0 && d < 1 << 20) sig[(string)t] = code(r);
             }
             return new(T.Select(t => cost[t] ?? FAIL));
         }
         List<rccmp.Res?> bunch(List<Src> L) {                     // texts that hold several changes at once
             var T = L.Select(c => c.text()).ToList(); var todo = new Lst<(Val, string, long, long)>(T.Distinct().Select(t => ((Val)t, t, va, size))); tried += todo.Count; var R = rcbatch.run(todo, flags);
-            foreach (var (c, t) in L.Zip(T)) if (!cost.Has(t) && R.Get(t) is { } q) { long d = dist(q); cost[t] = d < 1 << 20 ? (d, rcoracle.on ? rcoracle.dist(t) : middle(q), skeleton(q)) : FAIL; text[t] = c; }
+            foreach (var (c, t) in L.Zip(T)) if (!cost.Has(t) && R.Get(t) is { } q) { long d = dist(q); cost[t] = d < 1 << 20 ? kept(t, q, (d, rcoracle.on ? rcoracle.dist(t) : middle(q), skeleton(q))) : FAIL; text[t] = c; }
             return T.Select(t => R.Get(t)).ToList();
         }
         if (GROUP && rounds == 6) rounds = 30;                    // the clock or two rounds without a gain end the search
@@ -1413,6 +1445,8 @@ public static partial class rcread {
                     double q0 = time(); if (r9 is not null && k == 0) foreach (var (nq, tq) in rcbatch.timed("objects", () => rcobjs.texts(stt, flags, r9))) X.Add(("object", "objects " + nq, _ => new Src(tq)));      // the allocator asked backwards
                     if (r9 is not null && k == 0 && !early) foreach (var (nq, tq) in rcbatch.timed("scheduler", () => rcback.steps(stt, flags, va, r9))) X.Add(("order", nq, _ => new Src(tq)));      // the scheduler asked backwards
                     if (r9 is not null && k == 0 && (rd == 0 || stale > 0)) X.AddRange(rcbatch.timed("inliner", () => rcinl2.steps(stt, flags, r9)));      // the inliner asked backwards
+                    if (r9 is not null && k == 0) X.AddRange(rcbatch.timed("flow", () => rcflow2.steps(stt, flags, r9)));      // block order, shared ends and jump-free choices asked backwards
+                    if (r9 is not null && k == 0) X.AddRange(rcbatch.timed("address", () => rcflow2.addresses(stt, flags, r9)));      // the address of a member kept in a variable or not, asked backwards
                     if (r9 is not null && k == 0) X.AddRange(rcbatch.timed("copies", () => rccopy2.steps(stt, flags, r9)));      // copies and repeated expressions asked backwards
                     asked += time() - q0;
                     foreach (var (kind, nam, f) in X + rcbatch.timed("alternatives", () => alternatives(st)) + (rcvars.ON ? rcvars.alternatives(st) : []) + (rcname.STEPS ? rcname.alternatives(st, alternatives(st) + rcvars.alternatives(st)) : []) + (!early && (top.c.rows <= MUT || rcoracle.on) ? rcmut.alternatives(st) : [])) {
@@ -1663,6 +1697,7 @@ public static partial class rcread {
     static readonly Rx ARG = re.compile(@"a\d+$"), RESULT = re.compile(@"^(?:extern ""C"" )?([us]\d) rt_fn\("), TAKEN = re.compile(@"&v\d+\b");
     /// <summary>the text for the choices q (A: all axes, L0: the lifter's object without any), its struct copies put together</summary>
     // rcread.py:1469
+    static readonly string WAITS = env("RC_WAITS") ?? "1";
     public static string made(string addr, Dict<string, string> q, Dict<string, Lst<string>> A, rclow.Lift L0, Obj? opts = null) {
         Obj O = opts ?? new();
         var p = new Obj(q.Items.Where(x => x.v is not (null or "")).Select(x => (x.k, (Val)x.v)));
@@ -1703,6 +1738,7 @@ public static partial class rcread {
             var o = m is not null ? rcalt.result($"({m.g(1)}){early}")(s) : null;
             if (o is not null) t = o.text();
         }
+        if (L.waitnames.Count > 0 && WAITS != "0") { s = new Src(t); c = rcalt.sunk(s, L.waitnames, WAITS == "2"); if (!ReferenceEquals(c, s)) t = c.text(); }     // a constant that waited in a register for a later join
         if (O.Get("conv") != "0") t = rcalt.conversions(t);
         if (t.Contains("_mm_") || t.Contains("volatile __m128")) t = lanes(t);
         if (O.Get("tagi") != "0" && t.Contains("tgu()")) t = iterated(t, L);
@@ -1744,8 +1780,25 @@ public static partial class rcread {
         if ((p.StrOr("args", null) ?? env("RC_ARGS") ?? "0") is var ag && ag != "0" && rcargs.values(new Src(t), ag) is { } sa) t = sa.text();       // the values handed to an expanded function that sets members
         if ((p.StrOr("onev", null) ?? env("RC_ONEV") ?? "0") != "0" && rcalt.once_copied(new Src(t)) is { } oc) t = oc.text();       // a copy whose source ends there
         if ((p.StrOr("vsrc", "") is { Length: > 0 } vq ? vq : env("RC_VSRC") ?? "0") is var vh && vh != "0" && t.Contains("_mm_")) { var s1 = new Src(t); var s2 = rcalt.asvectors(s1, vh); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // vector code as expanded functions over objects write it
+        if ((p.StrOr("rows", "") is { Length: > 0 } rq ? rq : env("RC_ROWS") ?? "a") is var rh && rh != "0" && t.Contains("__m128")) { var s1 = new Src(t); var s2 = rcalt.rows(s1, rh); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // several vectors as members of one object
+        if ((p.StrOr("vobj", "") is { Length: > 0 } oq ? oq : env("RC_VOBJ") ?? "0") != "0" && t.Contains("__m128")) { var s1 = new Src(t); var s2 = rcalt.asobjects(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // vector values are class objects
+        if ((p.StrOr("globj", "") is { Length: > 0 } gq ? gq : env("RC_GLOBJ") ?? "off") is var gh && gh != "off" && t.Contains("DAT_")) { var s1 = new Src(t); var s2 = rcalt.globjects(s1, long.Parse(gh)); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // members of one global object
+        if ((p.StrOr("step", "") is { Length: > 0 } tq ? tq : env("RC_STEP") ?? "1") != "0" && (t.Contains("while (") || t.Contains("for (") || t.Contains("goto L"))) { var s1 = new Src(t); var s2 = rcalt.atend(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // a loop's own steps at its end
+        if ((p.StrOr("again", "") is { Length: > 0 } nq ? nq : env("RC_AGAIN") ?? "v") is var nh && nh != "0") { var s1 = new Src(t); var s2 = rcalt.reread(s1, nh); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // a load used several times is written out at every use
+        if ((p.StrOr("lane", "") is { Length: > 0 } lq ? lq : env("RC_LANE") ?? "sdl") is var lh && lh != "0" && t.Contains("_mm_")) { var s1 = new Src(t); var s2 = rcalt.direct(s1, lh); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // the lowest lane straight to and from memory
+        if (O.Get("merged") != "0" && env("RC_MERGED") != "0" && t.Contains("// frame ") && L.mergedplaces() is { Count: > 0 } mp) t = rcalt.merged(new Src(t), mp).text();       // `c ? T(..) : T(..)`: an object for each arm
         if (O.Get("leaf") != "0" && env("RC_LEAF") != "0" && t.Contains("_mm_")) { var s1 = new Src(t); var s2 = rcalt.leaves(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // the order of two operands: a value of its own (OptLeftWeightTree 100abf60)
+        if (O.Get("placed") == "1" || O.Get("placed") != "0" && env("RC_PLACED") == "1") { var s1 = new Src(t); var s2 = rcalt.placed(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // a value that is stored in the frame at once and read on: the frame variable itself (CmdInsertExit 10186800)
+        if (O.StrOr("scoped", "") is var sq0 && (sq0.Length > 0 ? sq0 : env("RC_SCOPED") ?? "0") is var sq && sq != "0" && (sq == "own" || t.Contains("// frame "))) { var s1 = new Src(t); if (inblocks(s1, sq == "own") is { } s2) t = s2.text(); }       // objects of the frame in the block that holds their uses
         return rcname.ON ? rcname.mark(t) : t;
+    }
+
+    /// <summary>the variables of the text that are no plain values: structs, unions, arrays</summary>
+    static Lst<string> objects(Src s) => s.decl.Where(d => re.search(@"^\s*(\w+) v\d+;$", d) is not M m || !SCALAR.Contains(m.g(1)) && !m.g(1).StartsWith("P")).Select(d => OBJECT.search(d)).Where(m => m is not null && m.g(1)[0] == 'v').Select(m => m!.g(1)).ToLst();
+    /// <summary>every object of the frame declared in the innermost block that holds its uses (`scope`): that is where a source has it, and the block counts: ComputeLocalLiveness 100d4540 and colorElemental 10052ec0 let objects share
+    /// a place by what lives at the same time.  Property bench on 276 big known texts (mut.py): all objects at the top change the code of 69 of 182 functions, this rule of 48 (the source's own bare braces are missing), the true braces with this rule of 29; own: without moving two objects into a common block, the code of 16 of 16 texts comes back</summary>
+    internal static Src? inblocks(Src s, bool own = false) {
+        if (own) return objects(s) is { Count: > 0 } H ? scope(H, true)(s) : null; var F = frame(s); var V = s.decl.Select(d => OBJECT.search(d)).Where(m => m is not null).Select(m => m!.g(1)).Where(v => v[0] == 'v' && (F.Has(v) || any(s.body, ln => ln.Takes(v)))).ToLst(); return V.Count == 0 ? null : scope(V)(s);
     }
 
     /// <summary>the text the reader begins with, before anything is compiled: every open point at its first value</summary>
@@ -1755,12 +1808,13 @@ public static partial class rcread {
         var o = opts is null ? new Obj() : new Obj(opts.Items);
         var L0 = new rclow.Lift(addr, o);
         var A = rclow.axes(L0);
-        return made(addr, dict(A.Items.Where(x => !o.Has(x.k)).Select(x => (x.k, x.v[0]))), A, L0, o);
+        return rccallee.named(made(addr, dict(A.Items.Where(x => !o.Has(x.k)).Select(x => (x.k, x.v[0]))), A, L0, o));
     }
 
-    /// <summary>the lifter's own open points, tried all at a time -> [(rows, choices, flags, text)] best first</summary>
+    /// <summary>the lifter's own open points, tried all at a time -> [(rows, choices, flags, text)] best first.  `secs` > 0: no new choice is lifted after that many seconds (one lift of a large function can take a minute)</summary>
     // rcread.py:1535
-    public static (Lst<Low>, long, Dict<string, string>) lifted(string addr, long tries = 2) {
+    public static (Lst<Low>, long, Dict<string, string>) lifted(string addr, long tries = 2, double secs = 0) {
+        var clock = System.Diagnostics.Stopwatch.StartNew(); string? held = null;
         string own = rceh.owner(addr);                        // a piece: the text of the parent, the rows of the piece
         var L0 = new rclow.Lift(own, new Obj());
         var A = rclow.axes(L0).Items.Select(x => (x.k, x.v.Copy())).ToDict(x => x.k, x => x.Item2);
@@ -1769,7 +1823,7 @@ public static partial class rcread {
         var seen = new Dict<string, Low>(); var known = new Dict<string, (long r, Lst<string> f)>();
         var fl = L0_flags(addr);
 
-        string make(Dict<string, string> q) => made(own, q, A, L0);
+        string make(Dict<string, string> q) => secs > 0 && held is not null && clock.Elapsed.TotalSeconds > secs ? held : made(own, q, A, L0);
         string name(Dict<string, string> q) => Json.dumps(q, sort: true);
         Dict<string, string> choices(string k) => dict(Json.loads(k).As<Obj>()!.Items.Select(x => (x.k, (string)x.v)));
 
@@ -1799,6 +1853,7 @@ public static partial class rcread {
 
         var cur = dict(A.Items.Select(x => (x.k, x.v[0])));
         var best = judge([cur])[0];
+        held = best.t;
         if (best.r != 0 && best.f is not null) {
             var s = new Src(best.t);
             if (!ReferenceEquals(rcalt.knowns(s), s)) {

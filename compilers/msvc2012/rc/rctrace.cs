@@ -163,6 +163,8 @@ public static unsafe partial class rctrace {
         public Dict<long, Lst<(long esp, long ret, Action<Tracer, Ctx, Val> leave, Val saved)>> frames = new();
         public Dict<long, long> _tls = new();
         public long? c2base;
+        /// <summary>the hooks have what they wanted: the compiler is ended instead of finishing its work (rc -8); listing: false = no listing is written and read</summary>
+        public bool enough; public bool listing = true;
 
         // rctrace.py:102
         public Tracer(string? patch = null, Lst<(long, Bytes)>? extra = null) { this.patch = patch; this.extra = extra; }
@@ -313,7 +315,7 @@ public static unsafe partial class rctrace {
             save(t + @"\c.cpp", text, crlf: false);
             Lst<string> I = new(inc ?? []);
             Lst<string> args = [d + @"\cl.exe", "/nologo", "/c", "/W3", .. flags, .. (I.Count > 0 ? I : rccl.INC).Select(i => "/I" + i),
-                "/FAsc", "/Fa" + t + @"\c.asm", "/Fo" + t + @"\c.obj", t + @"\c.cpp"];
+                .. (listing ? new[] { "/FAsc", "/Fa" + t + @"\c.asm" } : []), "/Fo" + t + @"\c.obj", t + @"\c.cpp"];
             long rc;
             using (var p = new Child(args, env, t, t + @"\out.txt")) {
                 try {
@@ -395,6 +397,7 @@ public static unsafe partial class rctrace {
                     long xcode = ev.xcode, xaddr = (long)ev.xaddr;
                     if (xcode == STATUS_WX86_BREAKPOINT && bps.Has(xaddr)) {
                         _hit(tid, xaddr);
+                        if (enough && rc is null) { TerminateProcess((nint)hproc, 8); rc = -8; }
                     } else if (xcode == STATUS_WX86_BREAKPOINT && ever.Has(xaddr)) {
                         // our breakpoint was removed after this thread had already run into it: run the real byte
                         var c = _getctx(tid);

@@ -1,53 +1,51 @@
 namespace scripts;
 using model;
 
-/// <summary>hidden OUT PROJECT:ADDR|PROJECT@FILE ..: what the printed text does not carry.  The compiler is stopped in front of the optimizer (GlobalOptimize 1009c270) once with the function's own source and once with the text the printer (rcil2c) makes of that source's
-/// first list.  Where both lists have the same instructions, every field of every instruction, operand, variable, front-end record and callee is laid side by side.  A field that differs is information the text loses.
-/// runs/low/OUT.json: [[project:address, size, instructions of the source's list, of the text's, {record+offset: {"value of the source > value of the text": how often}}, [examples]]]</summary>
+/// <summary>hidden OUT @LIST FOLDER [SECONDS]: the texts of a folder (ADDR.cpp) through level 2 (rchidden.best); the texts it ends with go to runs/low/hid_OUT.  From the bytes alone</summary>
 public static class hidden {
-    /// <summary>the records behind a list, in the order of the list: (place, record, raw words)</summary>
-    static List<(string at, string rec, uint[] w)> dump(Mem m) {
-        var o = new List<(string, string, uint[])>(); var had = new HashSet<long>();
-        uint[] raw(long p, long n) { var w = new uint[n / 4]; for (int i = 0; i < w.Length; i++) try { w[i] = (uint)m.u32(p + 4 * i); } catch (MemoryError) { w[i] = 0xdeadbeef; } return w; }
-        void fe(string at, long f) { if (f < 0x10000 || !had.Add(f)) return; o.Add((at, "fe" + m.u8(f + 0x34), raw(f, 0x60))); }
-        void sym(string at, Sy s) { if (s.no || !had.Add(s.p)) return; o.Add((at, "sym" + s.cls, raw(s.p, 0x64))); fe(at + " fe", m.u32(s.p + 4)); if (s.@base != s) sym(at + " base", s.@base); }
-        void leaf(string at, Tu a) {
-            if (a.no) return; o.Add((at, "opr" + a.kind.ToString("x"), raw(a.p, m.sizeOf(a.kind))));
-            if (a.kind is 1 or 2 or 3) { sym(at + " sym", a.sym); } else if (a.kind == 4) fe(at + " fe", m.u32(a.p + 0x24)); else if (a.kind is 5 or 6) { sym(at + " msym", a.msym); leaf(at + " base", a.@base); leaf(at + " index", a.index); }
-        }
-        o.Add(("function", "func", raw(m.func, 0x140))); fe("function", m.u32(m.func)); int k = 0;
-        foreach (var x in m.list()) {
-            string at = $"{k++}:{x.op:x3}"; o.Add((at, x.instr ? "ins" + x.kind.ToString("x") : "mark" + x.kind.ToString("x"), raw(x.p, x.instr ? 0x40 : 0x20))); if (!x.instr) { if (x.kind == 0x17) { int n = 0; for (var a = m.tu(m.u32(x.p + 0x2c)); !a.no && n < 40; a = a.next) leaf($"{at} par{n++}", a); } continue; }
-            int i = 0; foreach (var a in x.dsts()) leaf($"{at} d{i++}", a); i = 0; foreach (var a in x.srcs()) leaf($"{at} s{i++}", a);
-        }
-        return o;
-    }
-    static List<(string at, string rec, uint[] w)>? stop(string text, Lst<string> flags, string name) {
-        List<(string, string, uint[])>? got = null; var t = new rctrace.Tracer();
-        t.on(0x1009c270, (q, c) => { var m = new Mem(q, c); if (got is null && q.cstr(q.u32(q.u32(m.func) + 4), 400) == name) got = dump(m); return 1; }, (q, c, s) => { });
-        t.run(text, flags, timeout: 25); return got;
-    }
-    public static object? f(Val a) {
-        var p = ((string)a).SplitBy(":"); long x = int64(p[1], 16); levels.turn(p[0]); var d = new Obj(); var ex = new Lst<Val>();
+    public static object? f(Val H) {
+        string a = (string)H[0], file = (string)H[1], to = (string)H[3]; double secs = (long)H[2]; long va = Convert.ToInt64(a[2..], 16), size = rctruth.size(a); var res = new Obj([("addr", a)]);
         try {
-            var t = levels.truths(p[0], [(Val)x])[x]; if (t.first is null) return new Tup(a, 0L, 0L, 0L, Val.Of(d), "no list");
-            var fl = t.flags! + ["/w"]; var A = stop(t.text!, fl, t.name!); var B = stop(new rcil2c.Printer(t.first).text(), fl, "rt_fn"); if (A is null || B is null) return new Tup(a, 0L, 0L, 0L, Val.Of(d), "not stopped " + (A is null) + (B is null));
-            int i = 0, j = 0; while (i < A.Count && j < B.Count) {          // the two run side by side as long as the places have the same names; a record seen before on one side only is stepped over
-                if (A[i].at == B[j].at && A[i].rec == B[j].rec) {
-                    for (int k = 0; k < A[i].w.Length; k++) if (A[i].w[k] is var u && B[j].w[k] is var v && u != v) {
-                        var z = d.SetDefault($"{A[i].rec}+{4 * k:x2}", () => Val.Of(new Obj())).As<Obj>()!; bool word = 4 * k is 0x08 or 0x0c or 0x10 && A[i].rec[0] is 'o' or 'i' || 4 * k == 0x1c && A[i].rec[0] == 'o' || 4 * k is 0x08 or 0x1c && A[i].rec[0] == 's' || 4 * k is 0x20 or 0x34 or 0x38 or 0x3c or 0x5c && A[i].rec[0] == 'f'; string s(uint q) => !word && q is > 0x40000 and < 0x80000000 ? "ptr" : q.ToString("x"); string key = s(u) + " > " + s(v); if (key == "ptr > ptr") continue; z[key] = z.Has(key) ? (long)z[key] + 1 : 1L; if (ex.Count < 60) ex.Add($"{A[i].at} {A[i].rec}+{4 * k:x2} {key}");
-                    }
-                    i++; j++; continue;
-                }
-                int g = -1, h = -1; for (int s = 1; s < 12 && g < 0; s++) for (int e = 0; e <= s; e++) if (i + e < A.Count && j + s - e < B.Count && A[i + e].at == B[j + s - e].at && A[i + e].rec == B[j + s - e].rec) { g = e; h = s - e; break; }
-                if (g < 0) { ex.Add($"apart at {A[i].at} {A[i].rec} / {B[j].at} {B[j].rec}"); break; } i += g; j += h;
+            string t = new rcread.Src(read(file)).text(); var fl = game.flags(a); var r = rcbatch.run([(0L, t, va, size)], fl)[0L]!; if (r.ok != true) { res["err"] = "text"; return res; } res["rows"] = r.rows; if (r.rows == 0) { res["after"] = 0L; return res; }
+            if (secs == 0) { var w = rchidden.ask(t, fl, r.G!, r.O!, 60, true, r.obj, r.name); res["after"] = r.rows; if (w is null) { res["err"] = "no list"; return res; } res["left"] = w.left; res["n"] = w.decisions; res["wrong"] = w.wrongs.Count; res["lives"] = w.lives.Count(o => o.goal is not ("?" or "many") && o.goal != o.got) + w.lives.Count(o => o.goal == "many");
+                res["log"] = $" {w.left} {w.decisions} decisions, {w.wrongs.Count} wrong: " + string.Join("; ", w.wrongs.Select(x => $"{x.why} {x.name}@{string.Join(",", x.lines.Take(2))} {x.got}>{x.goal} ({x.seen})")); return res; }
+            var (u, q, log) = rchidden.best(t, va, size, fl, r, secs); res["after"] = q.rows; res["log"] = log; System.IO.File.WriteAllText($"{to}/{a}.cpp", u);
+        } catch (Exception e) { res["err"] = errname(e) + ": " + e.Message.Cut(0, 200); if (env("PV_STACK") == "1") res["at"] = e.StackTrace; }
+        return res;
+    }
+    /// <summary>the list in front of the allocator of one text: values and where they sit</summary>
+    static (List<Dictionary<(string, bool), long>> at, List<ColorWhy.One> lives, List<long> lines, List<string> list)? seats(string text, Lst<string> fl, string name) {
+        var t = new rctrace.Tracer(); (List<Dictionary<(string, bool), long>>, List<ColorWhy.One>, List<long>, List<string>)? res = null; bool done = false; string why = "";
+        t.on(0x10066390, (q, c) => { if (done) return 1; var m = new Mem(q, c); if (q.cstr(q.u32(q.u32(m.func) + 4), 4000) != name) return 1; done = true; try { var all = prelist.lines(m); var w = new ColorWhy(m, _ => []); var (x, y) = w.seats(); res = (x, y, w.lineof, all); } catch (Exception e) when (e is NotImplementedException or MemoryError or InvalidOperationException) { why = e.Message; } return 1; }, (q, c, s) => { });
+        t.run(text, fl, timeout: 200); return res;
+    }
+    /// <summary>hidden truth OUT @LIST FOLDER: the values of our text beside the ones of the known source, in front of the register allocator.  runs/low/OUT.json: {addr, rows, n, paired, ours: [no, first, last, seen, prio, type, got, name], true: [..], pairs: [ours, true, how often], olist / tlist: the two lists}</summary>
+    public static object? g(Val H) {
+        string a = (string)H[0], file = (string)H[1]; long va = Convert.ToInt64(a[2..], 16), size = rctruth.size(a); var res = new Obj([("addr", a), ("size", size)]);
+        try {
+            if (rctruth.whole(a) is not { } W) { res["err"] = "no source"; return res; } string t = new rcread.Src(read(file)).text(); var fl = game.flags(a); var r = rcbatch.run([(0L, t, va, size)], fl)[0L]; if (r?.obj is null || r.G is null || r.O is null) { res["err"] = "text"; return res; } res["rows"] = r.rows;
+            if (new rcrun.Against(va, size, t).partners(r.obj, r.name!) is not { } P) { res["err"] = "no pairs"; return res; } if (seats(t, new(fl), "rt_fn") is not { } M) { res["err"] = "no list of ours"; return res; } if (seats(System.IO.File.ReadAllText(W.file), W.flags + ["/w"], W.name) is not { } S) { res["err"] = "no true list"; return res; }
+            bool fill(rccmp.GI g) => g.mn == "int3" || g.mn.StartsWith("nop"); var G = r.G.Where(g => !fill(g)).ToList(); var O = r.O.Where(g => !fill(g)).ToList(); res["n"] = (long)O.Count; if (G.Count != S.at.Count || O.Count != M.at.Count) { res["err"] = $"lists {G.Count}/{S.at.Count} {O.Count}/{M.at.Count}"; return res; }
+            var ig = new Dictionary<ulong, int>(); for (int i = 0; i < G.Count; i++) ig[(ulong)G[i].addr] = i; var N = new Dictionary<(long, long), long>(); long paired = 0;
+            for (int j = 0; j < O.Count; j++) if (P.TryGetValue((ulong)(O[j].addr - r.O[0].addr), out var x) && ig.TryGetValue(x.at, out int i)) { paired++; foreach (var ((reg, w), no) in M.at[j]) if (rcrun.seat(x.regs, reg, w, out var y) && S.at[i].TryGetValue((y, w), out long b)) N[(no, b)] = N.GetValueOrDefault((no, b)) + 1; }
+            // the places that differ, with the lines of both sources they come from
+            var Q = new rcrun.Against(va, size, t); if (Q.cuts(r.obj, r.name!) is { } C) {
+                var oj = new Dictionary<ulong, int>(); for (int j = 0; j < O.Count; j++) oj[(ulong)(O[j].addr - r.O[0].addr)] = j; Val V(IEnumerable<long> X) => Val.Of(new Lst<Val>(X.Select(x => (Val)x)));
+                res["cuts"] = Val.Of(new Lst<Val>(C.Select(c => Val.Of(new Lst<Val> { c.what, V(c.at.Where(oj.ContainsKey).Select(a => (long)oj[a])), V(c.there.Where(ig.ContainsKey).Select(a => (long)ig[a])), V(Q.around(c).Where(oj.ContainsKey).Select(a => (long)oj[a])), c.weight, (Q.starts(c) ? "" : "(follows) ") + Q.kind(c) })))); res["oline"] = V(M.lines); res["tline"] = V(S.lines);
+                res["otext"] = Val.Of(new Lst<Val>(O.Select(g => (Val)(g.mn + " " + g.ops)))); res["ttext"] = Val.Of(new Lst<Val>(G.Select(g => (Val)(g.mn + " " + g.ops))));
             }
-            return new Tup(a, levels.size(p[0], x), A.Count(q => q.rec.StartsWith("ins")), B.Count(q => q.rec.StartsWith("ins")), Val.Of(d), Val.Of(ex));
-        } catch (Exception e) { return new Tup(a, 0L, 0L, 0L, Val.Of(d), errname(e) + " " + e.Message.Cut(0, 200)); }
+            Val list(List<ColorWhy.One> L) => Val.Of(new Lst<Val>(L.Select(o => Val.Of(new Lst<Val> { o.no, o.first, o.last, o.seen, o.prio, o.type, o.got, o.tag, o.partner, Val.Of(new Lst<Val>(o.lines.Distinct().Select(x => (Val)x))) }))));
+            res["file"] = W.file; res["name"] = W.name; res["paired"] = paired; res["g"] = (long)G.Count; res["ours"] = list(M.lives); res["true"] = list(S.lives); res["olist"] = Val.Of(new Lst<Val>(M.list.Select(l => (Val)l))); res["tlist"] = Val.Of(new Lst<Val>(S.list.Select(l => (Val)l))); res["pairs"] = Val.Of(new Lst<Val>(N.Select(q => Val.Of(new Lst<Val> { q.Key.Item1, q.Key.Item2, q.Value }))));
+        } catch (Exception e) { res["err"] = errname(e) + ": " + e.Message.Cut(0, 200); if (env("PV_STACK") == "1") res["at"] = e.StackTrace; }
+        return res;
     }
     public static void main(Lst<string> argv) {
-        var W = argv.Cut(1).SelectMany(x => x.Contains('@') ? System.IO.File.ReadLines(x.SplitBy("@", 1)[1]).Where(l => l.Trim() != "").Select(l => x.SplitBy("@", 1)[0] + ":" + l.Trim().SplitBy(" ")[0]) : [x]).ToLst();
-        heavy.turn(); double t0 = time(); var R = Pool.map("scripts.hidden.f", W.Select(x => (object?)x), game.procs).ToLst(); Json.dump(R, rcpath.in_project($"runs/low/{argv[0]}.json"));
-        print($"{R.Count} functions, {R.Count(r => r[4].As<Obj>()!.Count > 0)} compared, {time() - t0:0} s");
+        if (argv[0] == "truth") {
+            var B = argv[2].StartsWith("0x") ? [argv[2]] : read(argv[2].TrimStart('@')).Words().Where(x => x.StartsWith("0x")).ToList(); var Q = Pool.map("scripts.hidden.g", B.Where(a => System.IO.File.Exists($"{argv[3]}/{a}.cpp")).Select(a => (object?)new Lst<Val> { a, System.IO.Path.GetFullPath($"{argv[3]}/{a}.cpp") }).ToList(), game.procs).ToLst();
+            Json.dump(Q, rcpath.in_project($"runs/low/{argv[1]}.json")); print($"{Q.Count} texts"); return;
+        }
+        var A = argv[1].StartsWith("0x") ? [argv[1]] : read(argv[1].TrimStart('@')).Words().Where(x => x.StartsWith("0x")).ToList(); long secs = argv.Count > 3 ? long.Parse(argv[3]) : 60; var R = new List<Obj>(); string to = rcpath.in_project($"runs/low/hid_{argv[0]}"); System.IO.Directory.CreateDirectory(to);
+        foreach (var z in Pool.map("scripts.hidden.f", A.Where(a => System.IO.File.Exists($"{argv[2]}/{a}.cpp")).Select(a => (object?)new Lst<Val> { a, System.IO.Path.GetFullPath($"{argv[2]}/{a}.cpp"), secs, to }).ToList(), game.procs)) if (z.As<Obj>() is { } o) { R.Add(o); print($"{o["addr"]} {o.Get("rows")} -> {o.Get("after")} {o.Get("err")}{o.Get("log")}"); }
+        System.IO.File.WriteAllText(rcpath.in_project($"runs/low/{argv[0]}.json"), Json.dumps(new Lst<Val>(R.Select(o => Val.Of(o))))); var T = R.Where(o => o.Has("after")).ToList(); print($"{R.Count} texts, exact {T.Count(o => (long)o["rows"]! == 0)} -> {T.Count(o => (long)o["after"]! == 0)}, nearer {T.Count(o => (long)o["after"]! < (long)o["rows"]!)}, rows {T.Sum(o => (long)o["rows"]!)} -> {T.Sum(o => (long)o["after"]!)}");
     }
 }

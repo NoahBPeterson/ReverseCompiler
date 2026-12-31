@@ -45,12 +45,14 @@ the alignment of that one), and the order of the offsets says which cells cannot
         var call = list(L.args.Keys.Where(k => L.ins[k].mn == "call" && L.fn.rsp.Get(k) is not null).Select(k => L.fn.rsp[k]!.Value + 0x20));
         long floor = max(call + list(L.args.Values.SelectMany(A => A).Where(t => t.Item1.IsTup && (long)t.Item1[1] < 0).Select(t => (long)t.Item1[1] + 8)) + L.jumpargs() + [-L.fn.frame]);
         floor += mod(floor + 8, 16) != 0 ? mod(-(floor + 8), 16) : 0;    // rsp is a multiple of 16 behind the prologue
-        Dict<long, rcframe.Cell> C = new(); long n = 0; L.touch.Clear();
+        Dict<long, rcframe.Cell> C = new(); long n = 0; var reach = new Dict<long, long>(); L.touch.Clear();
         Set<string> named = new(L.ins.SelectMany(x => x.ops).SelectMany(o => new[] { o.k == "r" ? o.reg : null, o.@base, o.index }).Where(r => on(r)).Select(r => r!));
         var (free, xfree) = (INT.Any(r => !named.Has(r)), range(6, 16).Any(i => !named.Has("xmm" + i)));
+        // MdmGenProlog 10092c80 puts the frame register's `lea` behind the pushes and in front of `sub rsp`: no address of an object
+        long pro = L.ins.Take(40).FirstOrDefault(x => x.mn == "sub" && x.ops.Count == 2 && x.ops[0].k == "r" && x.ops[0].reg == "rsp")?.idx ?? 0;
         foreach (var b in sorted(L.fn.blocks, b => b.start))
             for (long k = b.start; k < b.end; k++) {
-                var x = L.ins[k];
+                var x = L.ins[k]; if (k < pro && x.mn == "lea") continue;
                 for (long i = x.ops.Count - 1; i >= 0; i--) {
                     var o = x.ops[i];
                     if (o.k != "m") continue;
@@ -65,6 +67,7 @@ the alignment of that one), and the order of the offsets says which cells cannot
                     var c = C.SetDefault(off.Value, new Cell(off.Value - floor));
                     var T = L.touch.SetDefault(b.idx, () => []);
                     T.Add(new(b.idx, (int)n, x.mn == "lea" || on(o.index) ? 'e' : i == 0 && x.mn.StartsWith("mov") ? 's' : 'l', off.Value - floor, max(fdiv(o.w, 8), 1)));
+                    if (x.mn != "lea" && on(o.index) && fdiv(o.w, 8) > 1) reach[off.Value] = max(reach.Get(off.Value, 0), fdiv(o.w, 8));
                     if (x.mn == "lea" || on(o.index)) c.esc = true;
                     else {
                         c.w = max(c.w, fdiv(o.w, 8));
@@ -83,7 +86,9 @@ the alignment of that one), and the order of the offsets says which cells cannot
         foreach (var (o, z) in (L.odds ?? new()).Items)        // set in parts and read whole: these cells are one object
             foreach (var (off, c) in C.Items)
                 if (o <= off && off < o + z) c.mix = o - floor + 1;
-        var s = list((L.saves | L.fn.wall).Where(o => floor < o && o < 0));
+        foreach (var (o, z) in reach.Items)                    // an element of an array: what begins inside it is a part of it
+            if (C.Items.Any(q => o < q.k && q.k < o + z)) foreach (var (off, c) in C.Items) if (c.mix == 0 && o <= off && off < o + z) c.mix = o - floor + 1;
+        var s = list((L.saves | (L.fn.wall - L.threads)).Where(o => floor < o && o < 0));
         long top = (on(s) ? min(s) : 0) - floor;
         var A = list(sorted(C.Keys).Select(o => C[o]));
         // GrgIdentifyCandidates 100de7e0 makes every operand of a variable whose address is not taken a register candidate, so two operands on the same bytes meet in a register only when they have one size, one offset and one
@@ -149,29 +154,54 @@ the alignment of that one), and the order of the offsets says which cells cannot
         return S.Count == 0 ? [] : S.MinBy(q => q.Item1).Item3;
     }
 
+    /// <summary>objects for the first cells: the last of them, and what stands in front of it</summary>
+    sealed class Part {
+        public readonly double c; public readonly (long, long, long)? last; public readonly long sum, end; public readonly bool esc, small; public readonly int count; readonly Part? front; readonly (long, long, long s, long z, long a) o;
+        public Part() { }
+        public Part(Part front, double c, (long, long, long)? last, long sum, (long, long, long s, long z, long a) o, long end, bool esc) {
+            (this.front, this.c, this.last, this.sum, this.o, this.end, this.esc, count) = (front, c, last, sum, o, end, esc, front.count + 1); small = front.small || o.a < rcil2c.Printer.bysize(o.z);
+        }
+        public Lst<(long, long, long, long, long)> objects() { var L = new Lst<(long, long, long, long, long)>(); for (var p = this; p.front is not null; p = p.front) L.Add(p.o); L.Reverse(); return L; }
+        /// <summary>do both cut the cells at the same places?</summary>
+        public bool alike(Part b) { if (count != b.count) return false; for (var (p, q) = (this, b); p.front is not null; (p, q) = (p.front, q.front!)) { if (ReferenceEquals(p, q)) return true; if (p.o.Item1 != q.o.Item1) return false; } return true; }
+    }
+
+    /// <summary>the parts that end in front of one cell: the `keep` cheapest, the earlier one first among equals.  keep 0, the column behind the last cell: the cheapest of each of the `best` first ways to cut the cells</summary>
+    sealed class Column(long keep, long best) {
+        List<Part> L = []; double top = double.PositiveInfinity; int many = int.MaxValue;
+        /// <summary>is a part of this price of no use here any more?</summary>
+        public bool over(double c) => keep > 0 ? c >= top : c > top;
+        public void Add(Part p) { if (keep > 0 ? p.c >= top : p.c > top || p.c == top && p.count >= many) return; L.Add(p); if (L.Count >= (keep > 0 ? 4 * keep : 4096)) tidy(); }
+        void tidy() {
+            if (keep > 0) { L = L.OrderBy(p => p.c).Take((int)keep).ToList(); if (L.Count == keep) top = L[^1].c; return; }
+            var K = new List<Part>(); foreach (var p in L.OrderBy(p => p.c).ThenBy(p => p.count)) { if (K.Any(p.alike)) continue; K.Add(p); if (K.Count >= best) { top = p.c; many = p.count; break; } } L = K;
+        }
+        public List<Part> sorted() { tidy(); return L; }
+    }
+
     /// <summary>partitions of the cells into objects that StackPack would have laid out like the game: [(cost, [(first cell, number of
-    /// cells, offset, size, alignment)])], cheapest first.  said = {offset: size known from a prototype}.  The reference counts
+    /// cells, offset, size, alignment)])], cheapest first.  border: does an object begin at this cell (what is not named is open)?  said = {offset: size known from a prototype}.  The reference counts
     /// seen in the final code are those of frame time only as long as no later pass changes them, so they weigh, sizes decide.</summary>
     // rcframe.py:101
-    public static Lst<(double, Lst<(long, long, long, long, long)>)> fit(long area, Lst<rcframe.Cell> C, Dict<long, long>? said = null, long keep = 300, long best = 12, double table = 4.0, double more = 4.0, Func<long, long, (long, long)>? most = null, bool whole8 = true) {
+    public static Lst<(double, Lst<(long, long, long, long, long)>)> fit(long area, Lst<rcframe.Cell> C, Dict<long, long>? said = null, long keep = 300, long best = 12, double table = 4.0, double more = 4.0, Func<long, long, (long, long)>? most = null, bool whole8 = true, Dict<long, bool>? border = null) {
         said = on(said) ? said : new();
         long n = C.Count;
         if (n == 0) return [];
         Lst<(double, Lst<(long, long, long, long, long)>)> @out = [];
         foreach (bool dense in new[] { false, true }) {
             // next cell -> (cost, last (size, count, at), sum, objects, end, escaped)
-            Dict<long, Lst<(double, (long, long, long)?, long, Lst<(long, long, long, long, long)>, long, bool)>> S = new([(0, [(0.0, null, 0, [], 0, false)])]);
+            // Every price is 0 or more.  So a column holds no more than the `keep` cheapest parts at a time, and a part that is dearer than those already is not looked at
+            var S = new Column?[n + 1]; S[0] = new Column(keep, 0); S[0]!.Add(new Part());
             for (long i = 0; i < n; i++) {
-                var P = S.Pop(i, []);
-                if (!on(P)) continue;
-                P.Sort(p => p.Item1);
-                P = P.Cut(null, keep);
-                long f = C[i].off;
+                if (S[i] is not { } col) continue;
+                var P = col.sorted(); S[i] = null;
+                long f = C[i].off, most8 = 1; bool read = false;
                 long ext = 0, held = 0; bool esc = false, whole = false; long cnt = 0, at = 0; double w = 0.0;    // ext: first byte behind the bytes used
                 for (long j = i; j < n; j++) {
-                    var c = C[j];
+                    var c = C[j]; if (j > i && border is not null && border.Get(c.off, false)) break;    // a new object begins here
                     if (j > i) w += SAME[(kind(c), esc ? 1 : 0)];
-                    ext = max(ext, c.off + max(c.w, 1));
+                    ext = max(ext, c.off + max(c.w, 1)); most8 = max(most8, c.w); read |= c.rd != 0;
+                    if (!dense && ext - f > LIMIT) break;                             // no object of this kind of frame is that large
                     esc |= c.esc;
                     // NColProcessCandidateRegion 10068680: a register candidate stays in memory only when no register is left for a part of its life.  A cell that is written and read (one width, one register class) although
                     // a register a call leaves alone is never named in the function belongs to an object whose address is taken, or to a volatile one
@@ -180,17 +210,20 @@ the alignment of that one), and the order of the offsets says which cells cannot
                     cnt += c.n;
                     at = max(at, c.at);
                     long top = j == n - 1 ? area : C[j + 1].off;
+                    if (j < n - 1 && border is not null && !border.Get(C[j + 1].off, true)) continue;    // the next cell is a part of this object
                     if (ext > top || c.mix != 0 && j < n - 1 && C[j + 1].mix == c.mix) continue;    // overlaps the next cell, or belongs together with it
-                    long wide = min(max(new Lst<long>([1]) + list(range(i, j + 1).Select(k => C[k].w))), 16);
+                    long wide = min(most8, 16); var to = S[j + 1] ??= new Column(j == n - 1 ? 0 : keep, best);
+                    double least = w + (i != 0 ? min(NEW[(kind(C[i]), 0)], NEW[(kind(C[i]), 1)]) : 0.0) + (esc || whole ? 0.0 : 6.0 * held); if (P.Count > 0 && to.over(P[0].c + least)) continue;
                     var R = refs(dense || !esc || ext - f > LIMIT ? null : most, i, j, cnt, at);
                     foreach (var p in P) {
-                        double ws = w + (i != 0 ? NEW[(kind(C[i]), p.Item6 ? 1 : 0)] : 0.0) + (esc || whole ? 0.0 : 6.0 * held);
-                        var q = p.Item2;
+                        if (to.over(p.c + least)) break;
+                        double ws = w + (i != 0 ? NEW[(kind(C[i]), p.esc ? 1 : 0)] : 0.0) + (esc || whole ? 0.0 : 6.0 * held);
+                        var q = p.last;
                         foreach (long a in new long[] { 1, 2, 4, 8, 16 }) {
-                            long s = -fdiv(-p.Item5, a) * a;       // where the next free place with this alignment is
+                            long s = -fdiv(-p.end, a) * a;       // where the next free place with this alignment is
                             if (a < wide || s > f || s < f && (i == j && !esc && s + ext - f > f)) continue;
                             double below = s == f || i == 0 ? 0.0 : 3.0;    // its first bytes are never touched
-                            if (s == f && p.Item5 < f && a > 1 && -fdiv(-p.Item5, fdiv(a, 2)) * fdiv(a, 2) == s && fdiv(a, 2) >= wide) below += 0.1;    // more alignment than needed
+                            if (s == f && p.end < f && a > 1 && -fdiv(-p.end, fdiv(a, 2)) * fdiv(a, 2) == s && fdiv(a, 2) >= wide) below += 0.1;    // more alignment than needed
                             long g = top - s;
                             Dict<long, double> Z;
                             if (i == j && !esc && s == f && c.mix == 0) Z = new([(ext - s, 0.0)]);    // a plain variable: exactly its width
@@ -208,11 +241,11 @@ the alignment of that one), and the order of the offsets says which cells cannot
                                 // MdmSizeBasedAlignment 10197f60, asked by getsym 10123ee0 for every automatic the front end hands over with a name (its own `$S1` too): 2..7 bytes lie at a multiple of 4, 8..63 at one
                                 // of 8, more at one of 16.  Less has only a nameless temporary of the front end (do_allotemp 10116630: its type's own alignment), one of the back end (newnametabwithname
                                 // 10122d40: at most 8), or a local declared with an alignment.  That is an order of the layouts, no proof: any weight from 2 to 4 gives the same first texts
-                                if (table > 0 && a < rcil2c.Printer.bysize(z)) c1 += p.Item4.Any(o => o.Item5 < rcil2c.Printer.bysize(o.Item4)) ? min(0.5, table) : table;
+                                if (table > 0 && a < rcil2c.Printer.bysize(z)) c1 += p.small ? min(0.5, table) : table;
                                 // MORE than the table, although the size is no multiple of it, has no type: the size of a struct is a multiple of its alignment.  Left are the parameter of an expanded function, a number of
                                 // 1 to 4 bytes in a slot of 8 (ActualsToFormals 10060930), and the temporary for a struct handed over by value (MdmTransformArgs 100dfda0: at least 16), which the function never reads;
                                 // else the object in front is larger than what is touched of it
-                                if (more > 0 && a > rcil2c.Printer.bysize(z) && mod(z, a) != 0 && !(a == 8 && z is 1 or 2 or 4) && range(i, j + 1).Any(k => C[k].rd != 0)) c1 += more;
+                                if (more > 0 && a > rcil2c.Printer.bysize(z) && mod(z, a) != 0 && !(a == 8 && z is 1 or 2 or 4) && read) c1 += more;
                                 if (dense && q is (long, long, long) last) {
                                     var (d0, d) = (fdiv(last.Item2 * 1000, last.Item1), fdiv(cnt * 1000, z));
                                     if (d0 < d) {
@@ -220,17 +253,17 @@ the alignment of that one), and the order of the offsets says which cells cannot
                                         c1 += 3.0;
                                     }
                                 }
-                                long t = p.Item3 + -fdiv(-z, 16) * 16;
-                                if (!dense && t > LIMIT) continue;
+                                long t = p.sum + -fdiv(-z, 16) * 16;
+                                if (!dense && t > LIMIT || j == n - 1 && dense != t > LIMIT) continue;
                                 foreach (var (num, pos, wr) in R)
-                                    if (dense) S.SetDefault(j + 1, () => []).Add((p.Item1 + c1, (z, cnt, at), t, p.Item4 + [(i, j - i + 1, s, z, a)], end, esc));
-                                    else if (after(q, z, num, pos) is double wo) S.SetDefault(j + 1, () => []).Add((p.Item1 + c1 + wo + wr, (z, num, pos), t, p.Item4 + [(i, j - i + 1, s, z, a)], end, esc));
+                                    if (dense) to.Add(new Part(p, p.c + c1, (z, cnt, at), t, (i, j - i + 1, s, z, a), end, esc));
+                                    else if (after(q, z, num, pos) is double wo) to.Add(new Part(p, p.c + c1 + wo + wr, (z, num, pos), t, (i, j - i + 1, s, z, a), end, esc));
                             }
                         }
                     }
                 }
             }
-            @out.Extend(S.Get(n, []).Where(p => dense == (p.Item3 > LIMIT)).Select(p => (p.Item1, list(p.Item4))));
+            if (S[n] is { } full) @out.Extend(full.sorted().Select(p => (p.c, p.objects())));
         }
         @out.Sort(x => (x.Item1, x.Item2.Count));
         Lst<(double, Lst<(long, long, long, long, long)>)> res = []; Set<Tup> seen = [];
@@ -251,7 +284,7 @@ the alignment of that one), and the order of the offsets says which cells cannot
         foreach (string a in argv.Cut(1)) {
             var L = new rclow.Lift(a, new Obj());
             var (f, z, C) = cells(L);
-            print("==", a, "area", z, " ".Join(C.Select(c => repr(c))));
+            print("==", a, "area", z, " ".Join(C.Select(c => repr(c)))); print("  floor", f, "saved", " ".Join(sorted(L.saves).Select(o => str(o - f))), "| kept free", " ".Join(sorted(L.fn.wall).Select(o => str(o - f))), L.fn.eh is null ? "" : "| states");
             var said = dict(L.said.Items.Where(t => t.k < 0).Select(t => (t.k - f, t.v)));
             foreach (var (c, O) in fit(z, C, said, most: L.most(C)).Cut(null, 6))
                 print(F("  %.1f", c), " ".Join(O.Select(o => F("[%d:%d %s]", o.Item3, o.Item4, "+".Join(range(o.Item1, o.Item1 + o.Item2).Select(k => str(C[k].off)))))), "split " + " ".Join(apart(C, O, L.most(C)).Select(k => str(O[k].Item3))));

@@ -74,7 +74,8 @@ public static class NColDetectDuplicateSpills {
 /// <summary>NColor 10066390 (ch16 16.2), the whole register allocator: every step from the machine instructions of chapter 15 to registers, loads and stores</summary>
 public static class NColor {
     /// <summary>a look into the run for ColorWhy, which asks this pass backwards: another order of the lifetimes, and what stands in front of and behind each</summary>
-    internal sealed class Look { public Func<List<Life>, List<Life>>? order; public Action<Life>? before, behind; public Action<Life, Region, long, long, long, Sy>? choose; } [ThreadStatic] internal static Look? look;
+    internal sealed class Look { public Func<List<Life>, List<Life>>? order; public Action<Life>? before, behind; public Action<Life, Region, long, long, long, Sy>? choose; /// <summary>another register than the one chosen: the one the machine code has (ColorWhy.taught)</summary>
+        public Func<Life, Region, Sy, Func<Sy, bool>, Sy>? teach; } [ThreadStatic] internal static Look? look;
     public static IEnumerable<string> check(Mem a, Mem b) {
         foreach (string s in Grg.operands(a, b).Concat(FlowGraph.compare(a, b))) yield return s; string used(Mem m) => string.Join(" ", Enumerable.Range(1, 0x16b).Where(i => (m.u8(m.T(0x113f4) + i * 100 + 9) & 0x10) != 0).Select(i => i.ToString("x")));
         if (used(a) is var x && used(b) is var y && x != y) yield return $"registers used: model {x}, real {y}";
@@ -87,13 +88,19 @@ public static class NColor {
         for (long f = 0x20; f < 0xf0; f += 4) if (f is not (0x2c or 0x30 or 0x68 or 0x74 or 0x78 or 0x7c) && a.u32(a.func + f) != b.u32(b.func + f)) yield return $"function +{f:x}: model {a.u32(a.func + f):x}, real {b.u32(b.func + f):x}";
         foreach (long t in new long[] { 0xdd14, 0xdd18, 0xebdc, 0x116b8, 0x116c0, 0x116c4, 0x11500 }) if (a.T(t) != b.T(t)) yield return $"T+{t:x}: model {a.T(t):x}, real {b.T(t):x}";
     }
-    public static void run(Mem m) {
+    public static void run(Mem m) => rest(m, front(m));
+    /// <summary>everything in front of the decisions: lifetimes, ranges, priorities; the order in which the lifetimes are handled</summary>
+    internal static List<Life> front(Mem m) {
         void set(long at, long v) => m.w32(m.tls + at, v); void go(Action<Mem> step, params long[] a) { for (int i = 0; i < a.Length; i++) m.arg[i] = a[i]; step(m); } bool optimizing = m.T(0xdcf4) != 0; long f = m.func;
         if (m.T(0x1073c) == 2 && optimizing && m.T(0xdd08) != 0) throw new NotImplementedException("the register allocator with a profile"); foreach (long at in new[] { 0xda24L, 0xf660, 0xf664, 0xf694, 0xf6a4, 0xf6a8, 0xf6ac, 0xf6d4, 0xf6dc, 0xf6e0 }) set(at, 0);
         go(NColZeroSymScratch.run); set(0x1196c, 0); go(NColBlockInfo.run, f); go(NColCanon.run, f); go(NColMdPerFuncInit.run, f); var (M, P, N) = NColInitializeSyms.all(m);
         set(0xf6b8, M); set(0xf640, m.alloc((M + 1) * 0x5c)); set(0xf644, m.alloc((P + 1) * 0xc)); set(0xf668, m.alloc(N * 0x18)); set(0xf66c, m.alloc(N * 0x18)); set(0xf678, m.alloc(N * 4)); set(0xf67c, N); set(0xf6d0, m.alloc(0x5b0));
         go(NColDoLiveness.run, f, M, N); go(NColBuildInfo.run, f, N, M); if (!optimizing) set(0xf688, 0); else { go(NColSubsumption.run, M); go(NColFoldTooCheap.run, M); set(0xf688, m.alloc(N * 4)); go(NColBuildSpillAvoid.run, P); set(0xf6a0, m.alloc(0x5b0)); }
-        go(NColPrioritizeCandidates.run, M, N); var order = new List<Life>(); for (long q = m.answer; m.u32(q) != 0; q += 4) order.Add(new(m, m.u32(q))); if (look is { } z) { if (z.order is { } c) order = c(order); foreach (var L in order) { z.before?.Invoke(L); Process.run(L); z.behind?.Invoke(L); } } else foreach (var L in order) Process.run(L);
+        go(NColPrioritizeCandidates.run, M, N); var order = new List<Life>(); for (long q = m.answer; m.u32(q) != 0; q += 4) order.Add(new(m, m.u32(q))); return order;
+    }
+    /// <summary>the decisions, and the list written anew; `decide`: only the decisions</summary>
+    internal static void rest(Mem m, List<Life> order, bool decide = false) {
+        bool optimizing = m.T(0xdcf4) != 0; if (look is { } z) { if (z.order is { } c) order = c(order); foreach (var L in order) { z.before?.Invoke(L); Process.run(L); z.behind?.Invoke(L); } } else foreach (var L in order) Process.run(L); if (decide) return;
         Write.after(m); m.line = 0; m.w32(m.tls + 0xdcbc, 0); Write.aside(m); foreach (var L in order) Write.run(L); Write.leave(m); if (m.T(0xf694) != 0) throw new NotImplementedException("NColAdjustTransferSpills"); if (optimizing) Write.marks(m); NColDetectDuplicateSpills.run(m);
     }
 }

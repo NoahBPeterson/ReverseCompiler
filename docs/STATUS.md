@@ -30,7 +30,74 @@ Single-build verification (`rc prove BytesFromStream ... deep=1`):
 - **The pass inverses in memory** (`model/Back*.cs`, table in `docs/BACKWARD.md`) are tests of single passes. They start from a copy of the compiler's memory that still holds the original symbols. From raw bytes they give 0 of 423 functions, from the memory behind the encoder
   6 of 423. The reader does not use them. They are kept as tests and no longer count as progress (agreed on 29 December after an audit).
 
+## Reverse reader, 31 December 2026 (midday)
+
+- **Measurement of the newest reader on the 358 unseen functions:** running since 12:15 (`uw_`, version c755 = everything since c685, counts only). The first attempt (`uv_`) was stopped at once by the memory guard. Last numbers: c685 on the first 244 of them: 20 exact, 82 with every calculation right.
+- **Functions above 4 KB** (35 of the sample, 4,149 to 34,308 bytes): first texts for 34 of 35 (before 21); exact the same two as before (11,124 and 13,570 bytes). No full search was run on them.
+- **Letter C, registers inside the model** (`model/ColorNudge.cs`, `rc nudged`): single instructions of the list in front of NColor moved where nothing depends on the order, judged by the taught allocator. 25 near texts with wrong registers: 86 wrong decisions to 50, none left in 6. **Written as C++ (`rc/rcnudge.cs`, `rc nudgec`) it gives nothing** (72 to 69, no function exact): the compiler puts a moved calculation back; the move the model wants stands for another source form (example 0x140b203e0, 1,657 bytes: begin and end of a range as two `?:` in the source, one `if` in ours). Dropped as a step of the search; the model keeps it as a diagnosis.
+- **Letter D bench** (`rc rcfix rt`, true optimized list undone and printed, 149 big functions whose first link is exact): 48 exact (44 on 30 December). Of the 101 misses (`rc rcfix passes`): lines the printed text never gives 358 in 79 functions, lines joined away by GoptRebuildSdsu 1009b970 206 in 63, by GoptSimpleConstantFoldFunc 70 in 39. Why the source's own symbols stay unjoined (`rc sdsuwhy`): named local 26 functions, nameless local 22, temporary with two or more readers 27, never-link mark 16. Each function has several classes; **no single class finishes more than one function alone** (8 of 88 have one class only).
+- **Down counter** (LoptCountedLoop 10157900, ch11a 11.123): in 20 of the 149 bench texts, 18 of them misses. The reader's own texts have none (`rcloop.b`, option `loopix`, gives loops their index back), so this is a gap of the bench, not of the reader. The undo when the original counter survives: the bottom test becomes the copied guard's condition again (LgZtripTest1); not built.
+- **Reader against the true optimized lists** (`rc wayback`, 149 big functions, first texts from the bytes): 8 exact. Most frequent difference: a signed test against 0 where the source has an unsigned one, in 116 functions (the bytes are the same for equality; the property bench found a change of code in 3 of 153); then address sums kept as statements in the source (63 functions) and loads with or without an offset.
+
+- **Letter A, the outermost layer** (true first list printed and compiled, 631 big functions, 276 exact): 154 of the 310 misses print the same first-list lines and still give other code. Asked of the compiler: (1) **known callees**: with every callee made unknown in the source's own compile (`RC_CLPATCH` SSGetIsBottomUpSafe 10197eb0 answers 0; ItfBuildCallInterf 100d0d40 steps 1 and 3), 3 of 40 become byte-identical to ours (0 before; 0x1409142e0 1,128 bytes, 0x140e54a30 1,501, 0x140fd58a0 2,056). The source compiled those callees earlier in the same file; our texts declare every callee extern. No reader rule covers this yet. (2) **Union mark** (leaf flag 0x40000, RdrSetUnionAccess 100b8920): in the first differing lines of 25 of the other 37; our printer makes a local a union as soon as one access is marked or two views overlap, so every access is marked. (3) Swapped operands of commutative operations in 24 (symbol numbers; these differ in exact functions too).
+- **Printer rule 102.1 (union mark):** a member access of a local object is marked by the front end when written `v.m`, not when reached through a reference or an inlined method (probes); our printer wrote every access as `v.m` (7,764 marked leaves against the source's 1,247). It now writes an unmarked access as `at0(v).m`, for lists that carry marks only (the reader is unchanged). **Layer A: 276 to 285 of 630 exact** (23 gained, 14 lost: there the marks agree and the inlined helper changes another thing).
+
+- **Afternoon, letter A pass by pass** (owner, 14:00: no single functions, progress per pass): rule 102.4 (inner scope blocks nest as the front end's scopes do; ItfRepairScopes 10099610, ItfRemoveScopes 100cc6d0): layer A 285 to 287 of 630. The printer choosing its form by its own compiled first list: 289 (measurement option). One agent works on the printer's flow (inverse of the reader's flow, ch02 Q1/Q2, and of the flow passes in front of the optimizer, ch06) in its own copy `agents/flow`; 58 layer-A misses differ in labels and jumps. Measurement of the newest reader on the 358 unseen functions running: at 197, 19 exact, 75 with every calculation right (this morning's version on the same functions: see runs/port/NEXT.md).
+
 ## Reverse reader (30 December 2026)
+
+**The search in two levels** (`rc/rcplace.cs`, `rc/rcplace.regs.cs`; rules in `compilers/msvc2012/docs/rc_passes.md` 93 to 99.10). Level 1 compares what our code and the program's calculate and removes one wrong place after the other. Level 2 asks the models of the register allocator, the stack frame, the inliner and of copies which decision is wrong, and tries the steps they name. Only identical bytes count.
+
+Fallout 4 functions of 900 to 2,000 bytes **that no rule was made from** (358 functions, `fresh9u`, counts only; version of 30 December, 18:38):
+
+| | Exact |
+|---|---:|
+| Old search (`rcread`) | 31 |
+| Search in two levels | 30 |
+| Both together | **33 (9.2 %)** |
+
+- The two-level search had no answer for 8 of the 400 functions of that run (an error in one step lost the function; corrected). Median 72 differing lines against 48 of the old search (73.5 with the 8 counted as misses).
+- **How many decisions are wrong there** (texts of that run, measure corrected in the evening): 111 texts calculate everything as the program does, 30 of them are exact; 94 have one to three wrong decisions; 145 more. So **81 functions wait only for registers, stack frame and order**, the largest single group.
+- Functions rules were made from (400 `big9`; not a rate): the 86 nearest of them: 24 exact by the two-level search, 5 more by level 2 with the frame steps, one of the 5 had been exact before.
+
+What these numbers rest on, and what was learned:
+
+- **Corrected after review 4** (30 December, evening): the measure ended at jump tables and left out loads and stores of variables outside the function; two steps could change what a text does; an error in one step lost the function; an exact text already judged was dropped when the time ran out; the allocator was asked hundreds of questions when all its decisions were right.
+- **Correction of the sample:** 42 of the 400 functions called "unseen" before are also in a development sample. Every older rate "of the 400 unseen" further down has that fault; the list to use has 358. The holdout and validation samples (`h97*`, `v42c` to `v42e`) have no such overlap.
+- **Stack frame:** the steps of `model/FrameWhy.cs` made 0x140568900 (958 bytes), 0x1426ec220 (1,167 bytes) and 0x14222a360 (1,189 bytes) exact, none of them was before.
+- **Vectors and floats:** forms per place in `rc/rcvec.forms.cs` and `rc/rcflt.forms.cs`. Reported by Gemini over the 400: 98 of 130 vector functions and 76 of 127 float functions nearer, one exact, 0x1407d19c0 (926 bytes); that one is checked, the rest is not.
+- **The inliner undone from the program itself** (`rc/rcuninl.cs`, library folder in `RC_LIBRARY`): bodies of the program's own small functions, found again as a run of lines in a big first text and written back as an inline function. 103 of 400 first texts change, 6 -> 8 exact among them, none lost, 4 further away. Both new ones had been solved by the search before. Pieces that merely recur in other functions prove no expanded function (622 places against known lists: 189 nearer, 322 further; log only, no result file).
+- **What hides from the lines:** nine functions of 900 to 1,520 bytes with every calculation right, against their known sources: 601 single steps bring the list in front of the register allocator nearer, 504 of them change nothing in the finished code. The distance of that list as a whole does not go with right registers.
+- **Where registers, frame and order are lost** (38 open functions with at most following places wrong, four of them hardly compared then): registers or spilled values about 14, a constant in a register or in the instruction 7, order 5, frame 7. Of the causes that vanish cleanly when one compiler routine is switched off, no routine explains more than three functions (`passwhy`).
+- **Not one kind of wrong decision leads:** about 100 kinds over 60 functions. By number of functions: arithmetic and constants 25, memory read again 23, local objects 19, address arithmetic 16, float calculations 11.
+- **Memory:** a worker above `RC_WORKERMB` (1,500) is replaced between two jobs (`src/base/Sys.cs`), `RC_WORKERHEAP` is a hard limit for one job.
+- The model files changed for this still match the compiler: `NColor` 417 of 417, `Schedule` 402 of 402. First link (true first list to C++), reported by Gemini and not checked: 127 of 297 exact on lists nobody looked at.
+
+**Night to 31 December** (rules in `rc_passes.md` 99.9 to 101; builds c576 to c658; not committed yet):
+
+- **Functions above 4 KB** (35 in the sample, 4,149 to 34,308 bytes): a first text for 34 of them, 21 before (14 had none because the lifter ran out of time), 5 to 87 s each. Exact are the same two, 0x1423410b0 (11,124 bytes) and 0x14259c010 (13,570 bytes). No search was run on this size apart from single trials.
+- **Stack frame:** the borders between two cells of the local area are choices of their own and the walk starts from the best of them: exact first texts of the 400 look functions 20 to 22, 57 nearer, 12 further. Level 2 on the 62 nearest look functions: 5 exact; 0x14222a360 (1,189 bytes), 0x141248ee0 (1,959 bytes),
+  0x140568900 (958 bytes) and 0x1426ec220 (1,167 bytes) were never exact before.
+- **Outermost link** (true first list to C++, taken over from Gemini): 149 of 287 look functions above 900 bytes exact, 107 on 30 December at noon. Of 71 texts with "equal" lists 37 were really equal in every instruction, 55 are now. What is left there is mostly the numbers the variables get (31 of 48), which hang on unused variables and expanded functions.
+- **Noted, small reach:** the compiler's own flag for temporaries that are made on some ways only (`v |= 1`, `if (v & 1)` destroy) is one variable with a frame place and a register; the reader writes two. 5 of 400 functions.
+- **Near functions, last lines:** in 7 of the 10 nearest it is the place of a single store or load.
+
+**Morning of 31 December** (`rc_passes.md` 101.14 to 101.18; builds c676 to c698; not committed yet):
+
+- **Outermost link, measured right for the first time:** 344 of 394 big look functions had been left out, because calls to functions known by name only counted as differences. True first list to C++, no search: 276 of 631 exact (44 %).
+- **The three links** on 149 functions whose forms all exist, no search: from the true first list 149, from the true optimized list 23, from the bytes 8.
+- **Which properties of a source change the code** (one property at a time destroyed in 276 exact big texts, own compile): objects at the top instead of in their block 69 of 157 functions; members of a struct that lives in registers as loose variables 21 of 30; several objects written as one 17 of 30; parameters of expanded helpers as variables 18 of 135 (69 was an error of the test tool). The last one is one yes/no per variable:
+  with every member an object of its own 28 of 30 keep the same code. Casts, folded values, signed tests, member addresses hardly count (3 to 17 of 50 to 255).
+- **Objects that share a stack place** (`rc/rcalt.parts.cs`, `rc/rcplace.parts.cs`): in 172 of 360 big look functions the source has several objects in one place where our text has one variable. A variable is divided by liveness or by its blocks, each object in its own block, where the frame stays right: 71 of 232 starting texts, 18 nearer, none further;
+  the number of objects is the true one in 21 instead of 9 of 63 functions, the total deviation 252 to 150.
+- **Repair bench:** one property is destroyed in exact big texts, and the search has to bring the code back. Members in registers 17 of 21 (the other 4 were spoilt by the test tool); objects in their blocks 8 of 16 before, 16 of 16 now with one step; several objects written as one 1 of 16 before, now 7 of the 8 tried with one step.
+  Cause in both: the source's form was never offered (`rc_passes.md` 101.16, 101.17). New exact by the search with it: 0x140cdf6d0 (981 bytes).
+- **The judge of level 1:** a call may have changed every place outside the frame. 62 near functions: 28 instead of 31 without a wrong calculation, 18 wrong ones more are seen.
+- **One variable or a repeated expression** (`rc/rcalt.values.cs`, 101.19): a yes/no for each expression, and one of the strongest: joining all repeated calculations changes the code of 123 of 240 big functions, joining loads 81 of 119, writing own variables out 39 of 85. Both directions are steps now, single and in groups. Repair bench: own variables
+  written out, 2 of 16 restored before, 8 now; the other direction 10 of 10 for calculations (3 of 10 with the old steps) and 7 of 13 for loads.
+- **Loop form** (101.20): a `for` written as the machine code shows it changes the code of 88 of 104 functions; level 2 restores 14 of 16, so this decision is covered. 99 counted loops in 54 of 232 starting texts that were left as `do` for want of evidence are options now.
+- **The judge of level 2** (`model/ColorTaught.cs`, 101.21) named 237 of 13,046 register decisions wrong in 200 texts whose code is right; corrected, now none. Level 2 also takes a step that removes a wrong calculation without leaving more lines different.
+- **Running:** the 358 unseen functions with build c685 (without the division, the value steps and the corrected judge), counts only. At 08:34: 13 of 168 exact.
 
 **Functions above 900 bytes come first.** Random Fallout 4 functions of 900 to 2,000 bytes:
 
@@ -86,6 +153,14 @@ Big means above 900 bytes. Before every milestone commit the state is reviewed b
 | 700 to 1,000 B | 7 of 17 | 4 of 12 | 0 of 18 |
 | 1,000 B and more | 2 of 14 | 1 of 9 | 0 of 14 |
 
+The same with the search (60 s each, 81 known functions above 900 bytes; lines that differ only in the name of a global not counted): from the true first list 25 of 48 exact; from the true optimized list 11 of 57 (some of it errors of printing that list);
+from the bytes 10 of 79. The 35 functions that have all three: 18, 10 and 7 exact, 0, 5 and 16 wrong places in the middle. What is lost sits before the optimizer's end, in decisions of the source the optimizer leaves no trace of; perfect answers of the later passes alone would hardly help.
+
+**Which of these decisions cost most** (115 exact texts, one place written the reader's way at a time): an object of several vectors matters in 23 of 24 places (76 lines), a pointer or number in an object of its own 55 of 61 (14), a value read several times that is named or repeated 92 of 171 (17 to 27),
+a repeated load that is named 40 of 150 (8), an object of floats 11 of 30 (36), the block an object lives in when its address is taken (18 of 115 functions, up to 117 lines). An object with one vector and a merged copy of a variable never matter.
+
+**Can the search undo them?** One wrong decision: 137 of 183, the rest are errors of the test. All wrong decisions of a function at once: 9 of 38 texts before, 22 of 38 now (`rc_passes.md` 85.3): the step for the most expensive decision was not offered when the lines around it were wrong too.
+
 What the bytes depend on and the text has wrong (52 known functions, 581 corrections judged one by one): structs and their members 162, another expression 80, lines only the source has 44, inlined bodies 43, memory read again 40 or only once 32, an expression written again 36, a variable of its
 own 31, loop form 22, order of blocks 19, `&&` `||` `?:` against branches 17. No function lacks only one of them.
 
@@ -103,15 +178,22 @@ the reading of the median above, and marked limits in three rules that are count
 statements made from the bytes (11.2 % wrong pairs against 13.3 % for the order of the bytes), three general ways of writing loads and stores as the default, frame places alone (3 % of the lines that are left), and the operand sort of `OptLeftWeightTree` 100abf60 (with a compiler that does
 not sort at all 62 of 297 texts are nearer and 75 further).
 
+**Does the text do what the program does?** (`rc/rcrun.cs`, `rc_passes.md` 89; 400 functions of the second sample) 370 of the 400 first texts do, 30 did not; seven general reading errors behind them are corrected. The search made it worse: of 60 texts after 240 s each 17 did something else, of their first texts 1.
+The old search takes no step that changes what the text does; the search in two levels asks the same before it takes a text (`rcplace.Work.sound`, since 31 December; before that it did not ask).
+
+**Which properties go with failure** (400 functions nobody looks at, counts only, search of 30 December at night): packed vectors 91 functions, 0 exact; 10 or more scalar float operations 61, 0 exact (3 since the statements over whole points, `rc_passes.md` 88); exception states 27, 0 exact; the other 220: 34 exact.
+Three or more loops: 11 of 209, no loop: 13 of 82. An object of the frame filled by parts and read whole: 61 functions, 2 exact.
+
 **Order of work**
 
-1. Vector code: a quarter of the big functions, none exact. Which differences stand between the optimized list and the reader's text (`rc levels one .. Co`).
-2. Floats: 10 of 218 exact; probably the same causes.
-3. Structs: whole copies, members set by a constructor, objects handed to calls. Three floats as one object is there (`rc_passes.md` 83.2).
-4. Block order, joined tails, `?:` (`model/FlowWhy.cs`).
-5. Functions above 4 KB without a text (14 of 35; some fail quickly, so it is not only the time limit).
+1. Texts that do something else than the program: reading errors, and steps of the search that change the meaning.
+2. Jumps and conditions (57 of 79 known big functions differ there in the optimized list), values with a name of their own against values written again (45).
+3. Objects filled by parts and copied whole; objects handed to calls. Three floats as one object is there (`rc_passes.md` 83.2, 88).
+4. The frame (`model/FrameWhy.cs`, Gemini).
+5. Vector code: a quarter of the big functions, none exact; many causes at once.
+6. Functions above 4 KB: 34 of 35 have a first text since 31 December (14 had none before), 2 of 35 are exact; the search has not been run on them.
 
-**One line each, not followed:** eight functions of other programs without a text (ogre 0x1401181a0, 0x14016edc0, 0x140478fc0; assimp 0x1402738e0; newton 0x1400ab590, 0x14003cb10; irrlicht 0x140085bc0, 0x14007ef50); a `__m128` parameter in xmm0 to xmm3 is an `f4` (1 of 400); two 4-byte
+**One line each, not followed:** a `__m128` at offset 24 of an object the reader glued together from two (1 of 400); operand sides that depend on the number of symbols before (88.7); eight functions of other programs without a text (ogre 0x1401181a0, 0x14016edc0, 0x140478fc0; assimp 0x1402738e0; newton 0x1400ab590, 0x14003cb10; irrlicht 0x140085bc0, 0x14007ef50); a `__m128` parameter in xmm0 to xmm3 is an `f4` (1 of 400); two 4-byte
 constants stored as one of 8 bytes (PpSsaBlockSIMD 1007e0e0); swap of two members behind a call (Bullet 0x14015ff80).
 
 ## Repository layout
@@ -123,6 +205,6 @@ constants stored as one of 8 bytes (PpSsaBlockSIMD 1007e0e0); swap of two member
 
 ## Next steps
 
-1. The order of work above.
+1. **The way back in two levels** (`docs/BACKWARD.md`, Order of work; agreed with Gemini on 30 December): structure by calculated values, then registers, frame and order solved together in the model. Claude: allocator, scheduler and the driver; Gemini: frame (`model/FrameWhy.cs`); first link (true first list to C++): Claude, after the solver. First proof wanted: more exact functions than the old search in the same time.
 2. **Additional compiler versions** next to `compilers/msvc2012/` under `compilers/<version>/` (`compilers/msvc2012x86/` holds first notes).
 3. **Unreached forward branches:** model a refused branch in `compilers/msvc2012/model/` when a real function hits it (never silently skip).

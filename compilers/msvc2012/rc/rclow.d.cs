@@ -1815,6 +1815,10 @@ public static partial class rclow {
                                 if (t == x[1] || old == ((Int)v - 1, t)) own[(new(s), (Int)v)] = ((long)t, (1 << 21) + own.Count);
                                 old = ((Int)v, t);
                             }
+                        // SwJumpTable 101662b0 makes the table from the smallest to the largest case SwTidyCases 10165660 has left: its two ends are cases, also when they lead to the default.  An entry between them that leads there says nothing: it is a value
+                        // without a case, also when its place in the bytes is another one than the default's (registers saved between the bounds test and the jump are restored on the way)
+                        else if (L.opts.Get("swkept") != "0" && !x[1].IsNone && cases(x[0]).ToLst() is { Count: > 1 } E)
+                            foreach (long j in new[] { 0, E.Count - 1 }) if (E[j] == x[1]) own[(new(s), (Int)j)] = ((long)E[j], (1 << 21) + own.Count);
                     }
             foreach (var (a, i) in enumerate(order)) {
                 var b = L.B[i];
@@ -2016,7 +2020,7 @@ public static partial class rclow {
             var d = syms[b];
             if (off == e && (t.n == 0 || t.n == d.tsize) && !(t.n != 0 && t.c != 6 && bysym.Count > 0 && bysym.Items.Any(q => q.v == e && wsym[q.k] == b))) return b;
             Tup key = new(e, off, new Tup(t.c, t.n));
-            if (!osym.Has(key)) osym[key] = sym(t.n != 0 ? t : new Ty(6, 0), 4, @base: b, off: off - e);
+            if (!osym.Has(key)) osym[key] = sym(t.n != 0 ? t : new Ty(6, 0), 4, @base: b, off: Lift.bare(off) - e);
             return osym[key];
         }
 
@@ -2044,6 +2048,7 @@ public static partial class rclow {
             if (op == "c") return [lf(7, T, val: T.c == 2 && T.n != 0 ? (Int)n.x & mask(8 * T.n) : (Int)n.x)];
             if (op == "f") return [lf(8, new(5, n.T.n != 0 ? n.T.n : 4), fbytes: U64(bitsD((double)n.x)).Hex())];
             if (op == "ga") return [lf(3, (1, 8), sym: glob(n.i))];
+            if (op == "tlsblk") return [lf(3, (1, 8), sym: glob(rclow.tls()["lo"]))];      // the thread's block as a value of its own, kept in the frame over calls: the address of its first variable
             if (op == "fn") return [lf(4, (1, 8), callee: Fmt.F("FUN_%x", n.i))];
             if (op == "sa") return [lf(3, (1, 8), sym: obj(n.i))];
             if (op == "m" && n.T.any) return [oper(new N("in", [rclow.address(new N("ea", n.a, (0, 8), n.x))], n.T, LOADU[n.T.c]), T)!];
@@ -2071,7 +2076,7 @@ public static partial class rclow {
             else if (so is long at) {
                 long? e_ = L.atobj(at);
                 if (e_ is not long e) throw new rcfn.Unsupported("frame address outside every object");
-                (o.msym, o.disp) = (obj(e), d + at - e);
+                (o.msym, o.disp) = (obj(e), d + Lift.bare(at) - e);
             }
             foreach (var (w, x) in new[] { ("base", b), ("index", i) })
                 if (x is not null) {
@@ -2174,7 +2179,8 @@ public static partial class rclow {
 
         // rclow.py:7660
         public void stmt(St s, long ex, long a, long i) {
-            if (s.kind == "eff") {
+            if (s.kind == "eff" && s.e is { op: "in", s: "__assume" }) row(0x58d, kind: 0x14, src: [lf(7, (1, 4), val: 1)]);      // surviving()
+            else if (s.kind == "eff") {
                 var q = oper(s.e!, s.e!.op == "call" ? new Ty(8, 0) : this.T(s.e));
                 if (s.e.op == "vol") row(0x577, kind: 0x14, src: [q!]);                                     // a read for nothing
             } else if (s.kind == "def") {
@@ -2278,6 +2284,7 @@ public static partial class rclow {
         string t = byvalue(predicate(bits(P.text())), L.stays());
         L.firstnames = [.. L.firsts.Where(w => L.symof!.Has(w) && P.nm.Has(L.symof[w])).Select(w => P.nm[L.symof[w]])];
         L.cellnames = [.. L.holders.Where(w => L.symof!.Has(w) && P.nm.Has(L.symof[w])).Select(w => P.nm[L.symof[w]]).Distinct()];
+        L.waitnames = [.. L.waitwebs.Where(w => L.symof!.Has(w) && P.nm.Has(L.symof[w])).Select(w => P.nm[L.symof[w]]).Distinct()];
         if (env("RKO_SHOW") == "1") foreach (long w in L.firsts.Concat(L.holders)) print($"RKO name {w}: {(!L.symof!.Has(w) ? "no symbol" : !P.nm.Has(L.symof[w]) ? "not in the text" : P.nm[L.symof[w]])}");
         L.named = [.. L.sorts.Where(w => L.symof!.Has(w.hi) && P.nm.Has(L.symof[w.hi]) && L.symof.Has(w.lo) && P.nm.Has(L.symof[w.lo])).Select(w => (P.nm[L.symof[w.hi]], P.nm[L.symof[w.lo]]))];
         if (o.Get("str") != "0") t = strings(t);
@@ -2574,7 +2581,7 @@ public static partial class rclow {
             A["byval"] = ["", .. enumerate(L.@params.Cut(null, 4)).Where(t => t.i != i && any(rcfn.ARG_G, r => t.x.Item1 == r)).Select(t => F("p%d", t.i)), "0"];
         if (on(rckeep.empty(L.fn))) A["van"] = ["", "17", "33", "64", "0"];                                     // extent of the member objects that have a pointer
         if (L.under != 0) A["under"] = new Lst<string> { "", "1", "2" }.Cut(null, L.under + 1);
-        if (L.fits != 0) A["fit"] = new Lst<string> { "", "1", "2", "3", "4" }.Cut(null, L.fits) + ["old"];  // partitions of the frame that fit the layout, and the one by addresses
+        if (L.fits != 0) A["fit"] = L.fn.eh is null ? ["", .. range(1, L.layouts(LAYOUTS)).Select(k => str(k)), "old"] : ["", .. range(0, L.layouts(LAYOUTS)).Select(k => str(k))]; foreach (var (k, v) in L.borders(BORDERS)) A[k] = ["", v];  // partitions of the frame that fit the layout, and the one by addresses
         if (L.flagged.Count > 0) A["hid"] = ["", "1"];
         var np = sorted(L.handed()).Select(n => str(n)).ToLst() + L.np;
         if (np.Count > 0) A["np"] = once(np + [""]);
@@ -2583,6 +2590,10 @@ public static partial class rclow {
         return A;
     }
 
+    /// <summary>RC_LAYOUTS: how many ways to cut the local area are tried (5: as before 31 December)</summary>
+    static readonly long LAYOUTS = int64(env("RC_LAYOUTS", "25"));
+    /// <summary>RC_BORDERS: how many borders between two cells of the local area are choices of their own (0: none)</summary>
+    static readonly long BORDERS = int64(env("RC_BORDERS", "48"));
     /// <summary>a number out of the options: from the command line a text</summary>
     static long number(Val v) => v.IsStr ? int64((string)v) : (long)v;
 

@@ -4631,6 +4631,11 @@ are joined (PpSsaAreMemsCompatible 1007db50: two places with the same base symbo
 (6 of 10) come last. When no step lowers the rows any more, the steps that lower the number of wrong operations (`rcread.skeleton`: registers, frame places and order left out) are taken although the rows go up, three times at most and never twice from the same text; before that the steps of the way are left out one by one, and what the text does not need goes. An answer of the allocator, the scheduler or the inliner is a whole text; it is turned into a change of lines (`rc/rcread.patch.cs`) so that it can be written together with other steps. The nearest text of all stays the result. From 700 bytes on the full reader sweeps first
 and then searches in rounds, in turn as long as one of them finds something, four turns at most (`rcread.steep`; a text that does not compile goes to the search in rounds only; `RC_BIG`, `RC_SWEEP_S`). In first texts it is off (`RC_SWEEP=SECONDS`).
 
+**85.3 Several wrong decisions at once** (measured on exact texts of known functions into which all the decisions the reader takes the other way were written, 2 to 23 of them; `levels see`, `levels offer`, `levels mend`). A single wrong decision is undone nearly always (137 of 183, the rest are errors of the test).
+With all of them wrong, 9 of 38 texts became exact again. Of the 119 steps that matter 94 still lower the rows or the wrong operations while everything else is wrong, so the count shows the way; what was missing was the step itself: it depended on what the lines around it look like (87.1). With the general form of
+that step 22 of 38. When stuck by rows, the sweep goes on by operations until these are stuck too and then by rows again (`OPSFIRST`, `RC_SWEEP_OPS=0` off), and then takes steps against the count (`kick`, `RC_SWEEP_KICKS`, `RC_SWEEP_KICKBY`): a step that makes the text worse, with every other step that touches one of
+its variables, judged as pairs; the result stays only when it ends nearer. What the instructions work out, followed back without registers, order, copies and spills (`rc/rcread.value.cs`, `values`), is nearly always right already: 1 % of the right steps change it. It is a condition a step must keep, not a guide.
+
 ## 86. Five further search forms: frame tails, aggregate sizes, delta loops, masked qwords, global bases (`rc/rcalt.forms.cs`, 30 December)
 
 All five live behind `rcalt.forms(Src s)`, wired into `rcread.alternatives`, and can be turned off with `RC_forms=0`. Every step matches target declarations or statements by content, never by line number. Measured strictly on `big9` (900 to 2,000 bytes, `runs/low/claude/txt_big9_c312.json` and swept texts in `runs/low/sweep/`).
@@ -4644,3 +4649,391 @@ All five live behind `rcalt.forms(Src s)`, wired into `rcread.alternatives`, and
 **86.4 64-bit low-mask stores kept as `and` instead of narrowed** (`rare`; read). `LoLowerTuple` `10146070` (`case 0x531`, `OPBAND`), `CmdIdentifyImmedCandidates` `10067bc0`, `GrgRewriteImmedAsReg` `10188c00`. What is lost: in `LoLowerTuple` `case 0x531`, an `OPBAND` on a register/local with constant `0xff`, `0xffff`, or `0xffffffff` (`lo32 == -1, hi32 == 0`) is lowered to `MOVZX` (`0x160`/`0x162`/`0x161`), and a plain `*(s8*)p = *(s8*)p & 0xffffffffi64` narrows to a 32-bit zero store to `[p+4]`. Rewriting to `*(volatile u8*)p &= MASK` (or combining with an adjacent `| X`) keeps the memory `AND` (`MapOpcode(10)`), allowing `CmdIdentifyImmedCandidates` + `GrgRewriteImmedAsReg` to hoist `0xffffffff` into a register reused for `-1` increments. What the bytes show: `mov r32, 0xffffffff; and qword [p], r64` (often paired with `add ..., r32` instead of `dec`) against our `mov dword [p+4], 0`. Probe: rare (2/400 `big9` first texts); on `0x1407ae940` 40→38 (-2 rows).
 
 **86.5 Clustered `DAT_HEX[]` globals sharing one base** (read). `AddrModes` `10062620`, `BuildAddr` `10062950`, `GoptOptimizeInstr` `1005a7a0`, `GoptCommonSubExpression` `101565b0`. What is lost: fields or parallel arrays of one static object in `.data`/`.bss` are lifted as separate `extern "C" char DAT_HEX[];` symbols; `cl` cannot relate distinct external symbols, so `GoptCommonSubExpression` + `AddrModes`/`BuildAddr` cannot share one `lea r, [rip + base]` across them. What the bytes show: one `lea r, [rip + base]` feeding multiple `[r + idx*S + disp]` operands to addresses within `0x1000` bytes. Probe: 189/400 `big9` first texts declare 2+ `char DAT_HEX[]` globals; on `0x140f59490` 151→142 (-9 rows).
+
+## 87. Objects, repeated loads and loop steps in vector code; flow and addresses asked backwards (30 December, night)
+
+How the forms were found: the exact text of a known function is changed one property at a time into what the reader writes, and the wrong lines are counted. In a loop of matrix products (about twelve functions of one kind) only four properties matter: an object of three vectors
+written as loose variables (80 lines), two running pointers that are objects of their own (16), zeros copied from one variable instead of set one by one (8), the rows of the matrix named instead of read at every use (8). Types of the counters, unions, the order of the operands of a sum and
+the type of the result change nothing. The rules below are choices: the bytes allow both forms.
+
+**87.1 Several vectors in one object** (`rc/rcalt.rows.cs`, option `rows`, `RC_ROWS`, default `a`; search kind `rows`; read). GoptSingleUseCopyProp 1010c770 puts a value that is read once into its reader, but never a definition that sets its variable only in part. The summands of several sums
+(`x = add(E, x); y = add(F, y);`) that come from one expanded function are members of one object: all of them are worked out first, the sums follow. `b` (vectors calculated alike) is a search step only.
+The order in which the members are worked out is a decision of its own: a loose value is folded back into its reader and loses its place among the others, a member keeps it. In a loop of matrix products the order 1 2 3 gives the same 94 wrong lines as no object at all, the order 2 3 1 gives 24.
+So the search step takes two to four statements of one shape in one straight piece, makes the same part of each a member of one object, and offers the orders (`parts`, `asparts`; two members: both, three: all six, four: four of them). Two to four neighbouring vectors that are set once can become one object too (`near`).
+
+**87.2 A load written out at every use** (`rc/rcalt.reread.cs`, option `again`, `RC_AGAIN`, default `v` = vectors; search kind `again`). An expanded function that takes its argument by reference reads it again at every use; GlobalOptimize 1009c270 puts equal loads together as long as nothing is
+stored in between. A variable has the life the source gave it, a common expression gets a temporary of its own. As a default for floats and whole numbers it brings nothing (400 functions of 900 to 2,000 bytes: 32 nearer, 32 further).
+
+Measured together on 297 known vector functions, first texts: wrong lines 21,005 to 19,386, middle case 73 to 68, 82 nearer, 37 further; each alone 20,842 and 20,693. On 400 random functions of 900 to 2,000 bytes: 51,827 to 51,581, 27 nearer, 21 further, none newly exact.
+
+**87.3 The lowest lane straight to and from memory** (`rc/rcalt.lane.cs`, option `lane`, `RC_LANE`, default `sdl`; choice). `*p = _mm_cvtss_f32(v)` as `_mm_store_ss(p, v)`, the same for doubles, `_mm_set_sd(*p)` as `_mm_load_sd(p)`. The intrinsics are operations of their own in the
+compiler's list (a load of 16 bytes' type against a load of a double that is widened). 48 of 297 vector functions nearer, 12 further.
+
+**87.4 A loop's own steps at the end of its body** (`rc/rcalt.step.cs`, option `step`, `RC_STEP`; read). `for (..; ..; p += 16)`: Schedule 100bf7e0 moves the addition up to any place where it is ready, and the lifter writes it where the bytes have it. A step whose variable is not read
+again before the end of the body goes back there.
+
+**87.5 Globals near each other as members of one object** (`rc/rcalt.globj.cs`, option `globj`, `RC_GLOBJ`, off; search kind `globj`; read). PpSsaAreMemsCompatible 1007db50 and PpSsaBlockSIMD 1007e0e0 join stores only when both have the same symbol. As a default no gain at any distance
+(up to 0 bytes apart 6 nearer, 10 further; 4: 11 and 13; 16: 9 and 24).
+
+**87.6 Flow and addresses asked backwards** (`model/FlowWhy.cs`, `model/AddrWhy.cs`, `rc/rcflow2.cs`, switches `RC_FLOWW`, `RC_ADDRW`). Block order, shared ends, `?:` against a branch (FgDFOReorderLoopRecogEx 10107f20, FgTryTailMerge 100b6d60, FgDoCommonTailMerge 100b4e10, MscBuildQuestion 1004e330),
+and the address of a member kept in a variable or written out (BuildAddr 10062950, GoptOptimizeInstr 1005a7a0, GoptCanCopyValue 1010f280). Asked at the first text of every round of the search. In the sweep they are off (`RC_SWEEP_FLOW=1`, `RC_SWEEP_ADDR=1`, `RC_SWEEP_COPY=1`): 40 open functions, 3 nearer, 12 further, none newly exact; the sweep has those steps already and the questions take its time.
+
+## 88. Statements over whole 3D points, and what the search starts from (30 December, morning)
+
+**88.1 What is lost.** The source calculates with objects of three floats: copy, scale in place, add in place, dot product. GlobalOptimize 1009c270 works on the single floats: common subexpressions and kept values (GoptOptimizeBlock 1005a0d0, GoptOptimizeInstr 1005a7a0) join x, y and z of
+different statements, GoptSingleUseCopyProp 1010c770 folds values that are read once into their readers, and copies of floats that are only moved are made with whole numbers (LoTurnFloatIntoInt 1014dfb0). What is left in the bytes is a mix of sums; which floats belong together is still visible
+(three neighbouring places, three calculations of one shape).
+
+**88.2 The way back** (`rc/rctriple.flat.cs`, `rctriple.ops.cs`, `rctriple.own.cs`; search kind `points`, `RC_OPS=STYLE` for the first text). In front of the search for groups of three: copies made with whole numbers become float copies again where three neighbours are copied (`ints`), the calculation of a stored
+value goes back into its store and later readers read the place (`sink`), an object that is only a copy of a place is the place (`copied`), an object smaller than a point is taken apart (`loosen`), a shared float load is read again at every use (`again`). Then statements of one shape in x, y and z become one
+statement of the class `V3`, a member that is set once more by itself keeps that statement.
+Read: a load never passes a store that may write the same place (DagBuildGraph 100e29e0). So a statement that uses a shared load behind such a store stood in front of it in the source, and is put there. Two places are known to be different when they have the same base and other offsets, or are two globals or two
+objects of the frame; two pointers are not.
+Choice (steps of the search): operators that work on a copy or in place (`class STYLE`, `inplace`), dot products by members or by the operator, a point read once into an object or read at its place at every use (`hold`), two objects as one (`one object`), arguments by value or by reference.
+
+**88.3 Measured from the bytes** (61 functions of 900 to 2,000 bytes nobody looked at, 10 or more float operations, no packed vectors; search with 3,000 texts each): exact 0 before, 3 now; median 56 to 45 wrong lines, 5,225 to 4,735 in all.
+
+**88.4 Two texts to start from** (`rcread.sweep`, `RC_SWEEP_POINTS`). No step by step way leads from loose floats to points: half of the way is worse than either end. A trial of both costs more than it brings (60 functions: 4,820 wrong lines against 4,310 with one start). The start is chosen by the first texts: points when they have
+less than nine tenths of the wrong operations (43 functions with points: 2,709 lines; always loose 2,894; the best choice for each 2,590). The tenth is a choice and was taken from these 43 functions; on the 61 others it brings 4,789 to 4,735.
+
+**88.5 The budget of the search in texts** (`RC_SWEEP_RATE`, texts a second; 0 = the clock). With the clock a result depends on what else the machine does; for a comparison of two versions the budget is counted in texts.
+
+**88.6 A float constant that is a variable of the source** (`rc/rcalt.lit.cs`, `RC_SWEEP_LITS`, search kind `lit`; choice). The linker puts equal read-only data at one address, so the bytes do not tell a literal from a constant variable; only the code around it does. Eight of eight functions with FLT_MAX come nearer (28 to 17, 25 to 9,
+51 to 35 lines), other values hardly matter.
+
+**88.7 Not decidable from the bytes: how many symbols came before.** The operands of a sum are sorted by a hash that contains the number of the symbol (OptHashNode 100ac8c0), numbers are given in blocks of 32 (SymAlloc 100a8c60, SymAllocPool 10093a80). `levels pads` puts unused variables in front (`rc/rcalt.pad.cs`, a test only): 90 open
+texts, 14 nearer, 7,070 to 7,028 lines, none exact. No rule made of it.
+
+## 89. Does the text do what the program does? (30 December)
+
+**89.1 The question** (`rc/rcrun.cs`; `rc rcrun ADDR FILE.cpp`). A count of differing lines does not say whether a text is a wrong reading or the same calculation written another way. Both machine codes are run by a small interpreter in the same made-up memory: a place nobody wrote holds a value that
+depends only on its address and a seed, a call gives back a made-up value and may write one byte into an object of the frame whose address it gets. Compared are the calls and their arguments, what stands in memory outside the frame at every call, and the result; places of the frame are equal wherever
+they lie, floats up to rounding. No answer for instructions the interpreter does not know, and none where a made-up index leaves the frame. A difference can also mean that two made-up addresses are the same: then the text keeps a value the program reads again behind a store, or the other way round.
+24 seeds take 5 to 42 ms.
+
+**89.2 Wrong readings, corrected** (400 functions of 900 to 2,000 bytes: 30 first texts did something else).
+- `int3` that does not stand behind a call is `__debugbreak()`; control goes on behind it. (Not verified in the code; before it was read as "the call in front never comes back".)
+- A loop limit that LurHoistConverts 10049d40 widened and that is read elsewhere too keeps its own variable next to the 4-byte one of the loop.
+- An indexed access to the frame whose index was stepped between the address and the access (SchmdBreakDep 100e5fa0) belongs to the object of the address before the step (`RC_IXB`).
+- An unsigned 32-bit value made from a float and widened to 64 bits keeps the 32-bit step in between (`RC_UZF`).
+- A loop whose pointer starts at a place of the frame, with a constant step and a constant number of rounds, runs over one array: StackPack::colorElemental 10052ec0 gives a symbol one place, and a pointer of the source stays inside its object (`rc/rclow.walks.cs`, `RC_WALKS`, `WALK_SAY=1`).
+- `movss` and `movsd` between registers keep the upper elements of the target. A plain copy of a float is `movaps` (no copy for MscIsTupCopy 10067fe0), so this is `_mm_move_ss` / `_mm_move_sd` when the target held a vector and the whole register is read afterwards; behind `xorps a,a` it is `_mm_set_ss`, in front
+  of `shufps a,a,0` `_mm_set1_ps` (`RC_MERGE`).
+
+**89.3 The search must not leave the meaning** (`rcread.sweep`, `RC_SWEEP_KEEP`). Of 60 texts after a search of 240 s each 17 did something else than the program, of their first texts 1: a wrong step can lower the count of lines, and no step that keeps the meaning leads back. 171 of 2,248 steps that lowered
+the count in the first rounds changed the meaning, of all kinds. Now such a step is only taken when the text still does the same for every seed for which the first text did.
+
+## 90. Tests, jumps and conditional moves that are still there for a reason (30 December, `rc/rclow.surv.cs`)
+
+Every rule here starts from an instruction the optimizer would have removed if the source had the plain form. `RC_OFF=name,name` or the option `name=0` switches one off. The probes are in the private results folder.
+
+- **A test that stays although one way into it has a known outcome** (`surv`). GoptConstantFoldCompareBlk 101119f0 leads a way on which the tested variable is a constant past the test; from the start of the block it passes only over labels, jumps, marks, artificial statements and one load. The test is there, so a statement
+  stood in front of it until the optimizer was done, and it left no instruction: the address of a member behind the tested pointer, which AddrModes 10062620 later writes into the accesses. GoptSingleUseCopyProp 1010c770 puts an address with one reader back, unless an assertion stands behind it.
+- **Two order tests of one value against one constant** (`limf`). GdfInsertAssertion 100bf0f0 enters what the first test proves with the operands it has at that moment, and a later test is found by its operands. The second test is there: the first one had its constant in a variable, on the left. Which routine removes the implied test
+  otherwise is not verified in the code (by probe).
+- **A test for 0 behind an access through the same pointer** (`thru`). GdfInsertAssertions 100c0280 knows behind an access that the pointer is not 0. The test is there: the access went through another variable, the address of the member.
+- **A conditional move and a jump on one question** (`csame`). Around an assignment an `if` would have been led past the second test (101119f0); a `?:` is one statement and stays.
+- **A jump round one plain copy** (`arms`, `slot`). SsaSearchCmovs 1009bd50 and SsaValidateCmovBlock 1009bef0 make a conditional move of an arm that is one plain assignment. A jump says that the arm held more: the calculation behind the join stood in both arms (FgTryTailMerge 100b6d60 joins the ends; by probe), or the arm
+  wrote a place of the frame that is written again before anything reads it (GdfRemoveDeadStores 1009ea20; by probe).
+- **Merging two variables** (`rcalt.lives`, `RC_OFF=lives`). The steps `one` and `join` of the search no longer merge variables that hold different values at the same time.
+- `vtwo` (one place in memory tested twice with nothing in between is volatile) was met in one function only and is off (`vtwo=1`).
+
+## 91. Zeros and start values (30 December)
+
+CmdIdentifyImmedCandidates 10067bc0 and GrgRewriteImmedAsReg 10188c00 put a whole-number constant that is used several times into one register for the whole function. What the bytes show instead says what the source had.
+
+- **A counter that starts out of such a register** (`rc/rclow.start.cs`, `RC_STRT`). NColCombineLifetimes 101475b0 joins the copy `i = 0` with the register of the constant, so nothing stands in front of the inner loop; the register is set at the start of the function and behind the loop. The counter is set in front of its loop again.
+- **Zeros written as constants into objects of the frame** (`rc/rclow.zpair.cs`, `RC_ZPRS`). Two or more in one block without a call in between are floats: a float 0 becomes a whole number only behind that step (GrgAvoidFpConstantLoads 1016ad10), and PpSsaCombineStores 1007de40 joins two neighbours to 8 bytes. Not for a place that
+  is read or set as one whole number of 8 bytes elsewhere.
+- **A run of zero stores with a zero register of its own** beside another zero store on the same way (`fillo` in `rc/rclow.zrun.cs`, `RC_FILLO`) is a block operation (CgiSetupXVal 1014d300, CgiMemset 10153e30): as plain stores they would all share one register. Nothing is said when every saved register is in use. That
+  `lea q,[r+C]` out of the zero register is no reader of the source is not verified in the code.
+- **Zero stores that are set again and still stand there** (`fillr`, `RC_FILLR`). GdfRemoveDeadStores 1009ea20 keeps a store to an object whose address is taken when a load through a loaded pointer stands in between (GdfUpdateDeadKillForAliasedSyms 1014c640): plain stores of a constructor, no `memset`.
+- **A counter read behind its loop** (`rc/rclow.spent.cs`, `RC_SPNT`). Behind `dec r; jne` the register is known to hold 0, and CleanSsaMdSubstConst 1013f7e0 (CleanSsaProveDef1EqLeaf 1013f8b0) reads constants of the source out of it. The readers get the constant 0 again.
+- `RC_SHLO` (`rc/rclow.shl.cs`: products by a power of two under `|` and `^` written as shifts; OptTdCanonTree 1004c1f0, Factoring 100ae870) brought nothing on the big functions and is off.
+
+## 92. Which decisions in front of the allocator are wrong: told from calculated values (30 December, `rc/rcrun.values.cs`)
+
+One wrong decision of the optimizer moves registers, copies and frame places all over a big function, so neither the differing lines nor the differing operations say how many decisions are wrong. Here both machine codes are run with the same made-up inputs (24 starts), and every instruction gets a signature: its kind and the
+values it produced. Instructions of one kind with one signature belong together whatever register or place they use. What is left over on one side is counted.
+
+- **Counted**: calculations with whole numbers, floats and vectors, conversions, compares, jumps, `set` and `cmov`, loads and stores outside the frame. A load counts the same alone or inside another instruction, `lea` like `add`.
+- **Left out** (work of NColor 10066390, GrgIdentifyCandidates 100de7e0, StackPack::colorElemental 10052ec0 and Schedule 100bf7e0): copies between registers, loads and stores of the frame, constants, addresses of the frame. Addresses of constants are compared by what stands there.
+- **Limits**: code no made-up input reaches is not seen, and two instructions that always give the same value count as one kind. An object of the source that lives in the frame is left out together with the spills.
+- **The search** (`rcread.sweep`) can go by this count first and by the lines after it (`RC_SWEEP_EARLY=1`). Measured, that was worse, so it is off; the lines decide. The count is used by the search place by place instead (section 95).
+- **A calculation that stands twice** although nothing it reads has changed: OptHashNode 100ac8c0 and GoptCommonSubExpression 101565b0 share equal expressions by the names of their operands, so the source had two names for one value there.
+
+## 93. Library functions the compiler knows by name (30 December, `rc/rccallee.cs`)
+
+- **Compiler**: CgiLowerIntrin 10151f20 has no instructions for most of the mathematical functions and hands them to CgiChangeToCall 10151710, which makes a call with the library's name out of the built-in operation. In front of that the optimizer saw no call: a built-in function changes no variable (WpaTupIsNoAliasIntrinsicCall 100cf840 for the memory and string functions; it says nothing about the mathematical ones, for them this is seen in lists, not verified in the code), and its arguments are put in where it is used.
+- **Reader**: a call whose target is an import with such a name is written with the name and the library's types: `sin` to `log10`, `pow`, `fmod`, `atan2`, `sqrt`, `floor`, `ceil`, each for `float` and `double`; `memset`, `memcpy`, `memcmp`.
+- **What a call says about the size** (CgiBestBlockIntrinExpansionMethod 101533f0, CgiMemcpy 10152e80, /O2): a `memset` of a constant size is expanded into up to 9 pieces, so a call with 40 to 79 bytes had a pointer to a type aligned to 4 (a pointer to `char` would give pieces of 8); a `memcpy` of an unknown size is a call; above 128 bytes `CgiMemcpy` takes other ways than single pieces (which one of them ends in a call was not probed here). A call of `strcmp`, `strlen`, or `memcmp` with a constant size was no built-in function there and stays anonymous.
+- **Measured** (400 known random functions of 900 to 2,000 bytes, first texts): 29 texts change, 3,825 -> 3,876 different lines, so about even; one function of 1,310 bytes gets further away although its source does call `cosf` and `sinf`: another decision of the text was wrong and hidden by the anonymous call. Limits for /O1: not in the rule.
+
+## 94. One object for each arm (30 December, `rc/rcalt.arms.cs`)
+
+- **Source**: `const T& x = c ? T(..) : *q;` and every other `?:` of class type. The front end makes a temporary in each arm and goes on with the address of the one it made.
+- **Compiler**: a pointer with one possible value is replaced by the object itself, a pointer to one of two objects is not (seen on six forms of one text: one object in both arms gives direct reads, two objects give reads through the pointer; the routine that decides it: not verified in the code). StackPack 10052ec0 gives both objects one place, FgTryTailMerge 100b6d60 joins the ends of the arms. The bytes then show one object whose address is taken for nothing: `lea r, [frame]`, then `mov .., [r]`.
+- **Reader**: a step for every object that is filled in both arms of an `if`: an object of its own for each arm, with the fields used there, a pointer to it, the joined end written into both arms, the reads behind them through the pointer.
+- **Where**: 6 of 60 functions of 900 to 2,000 bytes. Together with section 93 one of 963 bytes becomes exact by hand; as steps of the search: being measured.
+
+## 95. Places: where two machine codes were decided differently in front of the allocator (30 December, `rc/rcrun.partners.cs`, `rcrun.webs.cs`, `rcrun.kinds.cs`, `rc/rcplace.cs`)
+
+- **Pairs**: both machine codes run on the same made-up inputs, and again with single conditional jumps forced the other way. Instructions that saw the same values belong together, whatever registers they use. A call writes made-up values into the objects it is given; what is left unpaired is tried a second time with calls that overwrite the whole object, because an object in a place another one had before keeps old bytes (a matter of StackPack alone).
+- **Places**: an instruction only one code has; a value of ours that is several values there, or the other way round. A place STARTS a difference when the other code has everything it reads; the others follow from one. What counts as a place is a choice of ours, made from which routine decides what (99.2) and checked on exact texts (all have none); it is not a rule of the compiler.
+- **Not counted** (work of NColor 10066390 and of the frame): copies between registers, constants, the frame pointer, registers of the caller put away or brought back anywhere in the function (told by the value: it is still the one from the entry). Counted in the frame: a constant that is stored (constants are made again, never kept there), and what goes to or from an object whose address is taken (up to 128 bytes behind the address: a choice, the size does not stand in the bytes). Variables outside the function count since the evening of 30 December: a store always (with its address), a load when the place can be written; before, both were left out without being named here (`RC_RUNGLOBALS=0`: as before).
+- **Jumps through a table** are followed one way after the other (`waysof`; `RC_RUNTABLES=0` off). Before, a run ended there, and nothing behind it was compared: in four look functions of 952 to 1,756 bytes only 29 to 76 instructions were paired, 228 to 397 now.
+- **Search place by place** (`rcplace`, command `place`): level 1 takes only steps at a place, keeps the ones that remove places and make none, and writes them in together; level 2 takes only changes that make no new place and goes by the lines. Measured on 60 functions of 900 to 2,000 bytes before the corrections above: 5 exact against 6 with the old search, 5,310 different lines against 4,232. Not better yet.
+- **Commands**: `placekinds OUT @LIST FOLDER` (the places by kind), `rcrun pairs ADDR FILE.cpp`, `hidden truth OUT @LIST FOLDER` (places beside a known source, for tests).
+- **Added later on the same day**: a variable the allocator keeps in memory (read and written directly from its first byte, address never taken) is not counted, nor is the way through a jump table; a value that is cut differently follows when an instruction only one code has works on it. **Branches**: when no single step helps, the four nearest texts that lack a place stay open and get the steps at the places they made, up to three deep (`RC_PLACEDEEP`, `RC_PLACEDEPTH`, `RC_PLACEWIDTH`).
+
+## 96. The index in place of a stepped pointer (30 December, `rc/rcalt.index.cs`)
+
+- **Compiler**: LoptStrengthReduce 1015e900 and LoptCombineInductionVariables 1015f1c0 (sections 28, 40.6, 70). The first text undoes them where the bytes show it (`rcloop.natural`); where both forms are possible it keeps the pointer.
+- **Reader**: for every loop with a counter and pointers that go with it, a step that writes base + counter * size + constant for each read, the base written out or kept in its variable; a second pointer with the same value plus a constant goes with it.
+- **Reach**: 22 loops in 16 of 60 texts still had such pointers; offered in 30 of 400 first texts. One function of 1,090 bytes: 4 places -> 1 with this step alone.
+
+## 97. One object that was several (30 December, `rc/rcalt.objects.cs`)
+
+- **Compiler**: StackPack::ColorStackElements 100e1b40 puts an object into the place of another one when they never conflict (tested in `StackPack::colorElemental` 10052ec0) and the place is at least half as large; both start at its first byte.
+- **Reader**: the object is another one inside a block, or from a statement on, where everything is filled before it is read and no write is left unread (GoptDeadStores 1009cb80 would have removed it); or it is cut at an address that is taken by itself.
+- **Reach**: offered in 191 of 400 first texts (counted when it was written; no result file). Its gain alone was not measured.
+- **The zero of a `memset`** (`rclow.fill.cs`, section on fills): another register holds 0 when every setting that reaches the place is `xor r,r`, also across loops. 17 of 400 first texts change, 1,215 -> 1,203 wrong decisions.
+
+## 98. Level 2 judged by the register allocator (30 December, `rc/rcplace.regs.cs`, `model/ColorTaught.cs`, `model/ColorWhy.cs`)
+
+**98.1 A value keeps its identity when the list changes** (`ColorWhy.same0`; read). NColInitializeSyms 1017a350 numbers the lifetimes by their first appearance in the list. The register wanted for a value was kept under that number, so after every moved or added instruction it belonged to another value. Now a value is led back to the one of the unchanged list by the instructions that write and read it.
+
+**98.2 Silent steps** (`scripts/silent.cs`, test set). Nine functions with every calculation right, compared with their known sources in front of NColor 10066390: 601 single steps bring the list nearer to the source, 504 of them leave the finished code as it is. No kind of step is a safe default (each about as often right as wrong).
+
+**98.3 The margin of a wrong decision** (`ColorWhy.Wrong.gap`; order of the values NColSortAndOrderLists 10185200 and NColColPriorityCompare 1018e350, free registers NColDeterminePhysregAvail 10069570). Every decision is judged with all earlier values in the machine code's registers. A wrong one says how far it is from turning over: the difference of the two priorities against their size when the rival is handled later in ours, the instructions two lives overlap when the register is taken, nothing gradual when one value of ours has several registers there. A step is taken when the sum falls, also a silent one. How the margin is weighed is ours, not the compiler's.
+
+**98.4 Measured.** 9 texts: wrong decisions 48 -> 38; 30 texts of the older search: about 203 -> 166. No function became exact by it. Where a margin exists it leads to the right registers (one function of 972 bytes: 16 -> 2 differing lines, the rest is the frame); a third of the wrong decisions have none.
+
+## 99. A pointer with two sources, and what counts as a wrong calculation (30 December)
+
+**99.1 Reads through a register that holds a frame address** (`rc/rclow.merged.cs`, `rcalt.merged`, option `merged`, `RC_MERGED=0` off). `GoptCopyPropagation` 1005aca0, step 2, with `GoptFindCopyValue` 1005b2e0: while one copy `p = &x` is available on every way to an access
+through p, the access becomes one of x itself. So machine code that takes the address of a frame place and reads through it, although the place could stand in the instruction, had a pointer with two sources: `c ? T(..) : T(..)` or a reference bound to one of two objects.
+StackPack gives both objects one place, `FgTryTailMerge` 100b6d60 may join the two `lea`. The first text gets an object for each arm and a pointer; an object that lies inside a larger one of the text is cut out first. Not evidence: the frame pointer, r11 in the epilogue (`MdmGenEpilog` 100af9f0), an address with an index,
+a pointer a loop steps.
+Reach over 400 functions of 900 to 2,000 bytes: 15 have it from one place (13 straight, 3 behind a join), 12 texts change, no other text does. Causes in these 12 (99.2): fewer in 11. Rows alone mislead: 142 to 196 where the causes fell from 29 to 23. Another 38 functions have a pointer with two visible addresses; those the lifter already prints.
+
+**99.2 Pairs of instructions** (`rc/rcrun.partners.cs`). Two instructions of the two codes are the same calculation when their inputs and their result have equal values in all runs. Four things made pairs fail although only the allocator or a late pass differed:
+- the target of a load is also its base (`mov rcx, [rcx+8]` against `mov rcx, [rdx+8]`): two operands now, the written one stands under `>` + register (`rcrun.seat` for every user, also the teaching of the allocator);
+- which of two operands is overwritten (`add a, b`, `add b, a`, `lea`): inputs and result are compared, not register by register (`NColSubsumption 1009ab40`, `PpSsaALUToLea` 10077c70); `RC_RUNSUMS=0` off;
+- a constant in the instruction or in a register (`NColProcessCandidateRegion`, ch16.35), `cmp r, 0` and `test r, r`, `or r, -1` (`PpSsaMovMinusOne`) and `and x, 0`: one operand; `RC_RUNCONSTS=0` off;
+- a call through a register: the call itself destroys the register, so its value behind the call says nothing.
+Fifth, in the count of lives (`rcrun.webs.cs`): the overwritten operand of a two-operand instruction is no tie (NColSubsumption 1009ab40 and PpSsaALUToLea 10077c70 choose it), a copy into a register with one definition belongs to its source, a life of constants only is left out. Sixth: the epilogue's `lea r11,[rsp+N]`
+(MdmGenEpilog 100af9f0), registers a call destroys, and the address of a global that the other code makes too (kept or made again is the allocator's choice, NColProcessCandidateRegion 10068680 step 6) do not count.
+Seventh: the stack protection value (`xor r, rsp`; MdmGenProlog 10092c80, MdmGenEpilog 100af9f0) only says how large the frame is. Eighth: an operand an operation reads from memory is taken by its value like a register, and a load whose value the other code reads in exactly one operation is no
+place: folding a value that is used once is the allocator's (`NColSourceOfLoadCanBeFolded` 100cad40, `NColDoLoadFold` 101b3e30, which look at all readers; that the reader is a single one is a condition of ours, not theirs); `RC_RUNFOLDS=0` off.
+Over the 400 first texts: causes 7,421 -> 5,072, places 22,753 -> 17,374 (the eighth point alone: 5,394 -> 5,072; causes fewer in 106 functions, more in 28; places fewer in 146, more in 5). "One zero shared by several variables" (seen as a missing source form before) was mostly the third point.
+
+**99.3 Loops: what the counter's width says** (read, not a rule yet). `LurHoistConverts` 10049d40 gives an `int` counter an 8-byte twin only for conversions that stand below the address of a copy or load; an element read inside an argument of a call or intrinsic keeps the 4-byte counter, and
+`LurTryWidenComparison` 1004a170 then leaves the test at 4 bytes. `LurCompletelyUnroll` 101a0370 takes a loop away with a constant count up to 10, at most 4 blocks and 44 tuples: a loop with such a count that is still there had more tuples, more blocks, a second way out or a step other than 1.
+78 of 247 functions with stepped values step something else in our first text; a rule for the first point alone reached 5 functions and needs the second one too, so it was taken back (one line in NEXT).
+
+**99.5 An inner block reaches as far as the object that holds the address of its variable** (`rcil2c.scoped`, `through`; read). `GoptDeadStores` 1009cb80 (the work is done in `GdfRemoveDeadStores` 1009ea20 and `GdfInstrLiveDead` 100a0490) removes stores to a variable whose scope has ended (0x577 / 0x599), so a store the bytes still have proves that the scope goes on. Reach: 3 of 400 texts, causes 28 -> 26.
+
+**99.6 The search over places** (`rc/rcplace.cs`, `rcplace.regs.cs`). Level 1 (`structure`): the steps at the wrong places, taken when they remove more places than they make. Level 2 (`settle`): every step that makes no new place, also order, registers and what the frame model proposes (`FrameWhy`:
+`StackPack::StackPacking` 10091a70 asked backwards; `RC_PLACEFRAMES=0` off); fewer places come first, then fewer lines, because a right change can make more lines differ. When level 2 took a place away, level 1 gets another turn with the time that is left. A step that did nothing at any place waits until nothing else helps; then all are
+asked once more (`RC_PLACELAZY=0` off). The runs of both codes (`rcrun.watch`) decode each instruction once: 42 ms instead of 111 for a text of a 1,234-byte function, results equal on 400 functions.
+The taught allocator alone on 34 texts without a wrong place: 0 exact; 11 of them have no wrong register decision, 21 have 1 to 8. What is left there: order, frame, a constant in the instruction or in a register, single others.
+
+**99.7 A constant that waits in a register for a later join** (`rc/rcalt.waits.cs`, `Lift.plainagain` in `rclow.b.cs`; `RC_WAITS=0` off, step kind `later`, `RCALT_later=0` off). `v = 0` at the end of a way, 300 lines behind the place where the register was cleared: `CmdIdentifyImmedCandidates`
+10067bc0 makes a number a candidate of its own (it does not ask how many readers there are), and the copy into v is joined with it (`NColSubsumption` 1009ab40). The bytes then show one `xor r,r` far in front and nothing at the join. The text wrote the assignment at the `xor`.
+- What tells the two places apart: `CleanSsaMdSubstConst` 1013f7e0 puts a register that is known to hold a number into every later `mov` and `cmp`, across blocks, 1- and 2-byte numbers too (these are no candidates of the allocator). One case is refused (`PpSsaMdSubstWorthIt` 10081ba0, read): a result whose only reader is a phi all of whose ways set the same. With the assignment in front there is one definition, known everywhere behind
+  it. With the assignment at the join, the number is defined once per branch where both need it, a phi joins the two, and `CleanSsaCollectLocalInfo` 100671c0 knows nothing about a phi. `FgTryHeadMerge` 100b4540 pulls the two equal `xor` in front of the branch afterwards, so the bytes look the same there.
+- In the first text (certain except for the refused case above, which is not tested for): a plain number is written while the register still holds it, and the register was set with 4 or 8 bytes. A 1- or 2-byte definition is merged with the old rest of the register (0x52a) and is not known either. 1 of 400 functions (0x141248ee0, 1,959 bytes, exact with it).
+- Otherwise both places are possible: a step of the search. Offered in 87 of 400 functions of 900 to 2,000 bytes (129 places); applied alone it brings 14 nearer, none exact. Written everywhere without the condition: 41 texts change, 10 nearer, 11 further.
+- Record: the list in front of `CleanSsa` 1007c5b0 (`PL_AT=0x1007c5b0 rc prelist`), small functions with one allocation and two branches: `new T`, `?:` and a plain `if` behave alike. Marks of the exception states also make the pass forget every register (`rc marks`: left in 3 of 416 known functions).
+
+**99.4 Commands.** `marks OUT @LIST`: which exception marks are left in the list in front of `CleanSsa`. `kindtry OUT KIND @LIST FOLDER`: every step of one kind applied alone, lines before and after. `passwhy OUT SPECS.json @LIST FOLDER [MAX]`: every text compiled again with single routines of the compiler switched off; a cause that is gone was made by that routine on our side, its conditions name the source form (ranking only). `placekinds OUT @LIST FOLDER`: every cause with kind and instruction. `stuck OUT @LIST FOLDER`: for each place left how many steps remove it and at what price. `turns OUT @LIST FOLDER [steps]`: the stepped values of both codes. `second OUT @LIST FOLDER`: a second variable for a value the program keeps in two registers. `placekinds OUT @LIST FOLDER`: every cause with its kind,
+for a load what stands between it and the last access to its place (`rc/rcrun.loads.cs`), and the instruction.
+
+**99.8 The inliner undone from the program's own functions** (`rc/rcuninl.cs`, steps of the search, kind `body`; `RC_LIBRARY` names the folder, `rc rcuninl index FOLDER` makes its index). `ExamineInlinee` 100bb180 (read): walks every instruction of the expanded function; an argument that is a calculated value or a place in memory loses its substitute at the second reading, and any argument does when an instruction changes one of its leaves. `ActualsToFormals` 10060930 then makes a variable without a name for it, calculated from the last argument to the first. So `f(&x->member)` leaves a pointer that a flat text does not have. A parameter the body writes, or whose address it takes, loses its substitute as well.
+- Evidence: a function the compiler expanded often stands alone in the program too. Its body, lifted by itself, is looked for as a run of lines in the big text: same shapes, the same variables in the same places, one shift of the offsets per pointer. The run becomes the call of a `__forceinline` function with that body, so the compiler itself decides which arguments become variables.
+- Not taken when: a local variable of the body is used outside the run, a shifted pointer is changed or used without an offset, the result is a call, a name has another declaration.
+- Pieces that recur without a standalone function are no proof (622 places against known lists: 189 nearer, 322 further).
+- Not verified in the code: that the source really called this function there; a body with the same lines gives a text as near as before in 97 of 103.
+- Several functions can have the same lines at different offsets of a larger object. Taken is the one whose object begins lowest: with any other the argument points in front of the member (10 texts further away before, 4 since).
+
+**99.9 Steps for values the finished code no longer shows** (`rc/rcalt.homed.cs`, `rcalt.fresh.cs`, `rcalt.load16.cs`; steps of the search, kind `home`, `RCALT_home=0` off): a variable with a frame place that also sits in a register is read from its place (`RewriteAsGlobregs` 100e1f70, `CmdInsertExit` 10186800: a store behind the last definition in a block, when the place is still needed there or the variable is marked); `new T(..)` as `p ? T(p) : 0` and 16-byte loads and stores as intrinsics (both seen in lists of small probes, not verified in the code). `rcvars.points` (three neighbouring floats through a pointer to the member) is only reachable through `formtry`. `listgap OUT @LIST FOLDER` prints both lists in front of `NColor` 10066390, ours and the known one.
+
+**99.10 Level 2 after review 4** (30 December, evening; `rc/rcplace.regs.cs`, c576).
+- When every decision of the allocator is right already (`model/ColorWhy.cs` asked through NColor 10066390), it is not asked again: the lines that differ decide (order, frame, width). One round of a 1,034-byte function: 13 s instead of 95.
+- When no single step helps, two at once are tried, from the 24 steps that change the code and cost least (48 when the lines decide); `RC_PAIRS=0` off, `RC_PAIRED=n` for another number.
+- The questions to the models of the inliner (`rcinl2`, ActualsToFormals 10060930) and of copies (`rccopy2`) belong to the steps of level 2 too.
+- An error inside a step ends that step, not the function; `lost: ..` at the end of a function's log says how many answers are missing and where.
+- Level 1 does not test whether a step keeps what the text does: a text that calculates something else has places the program does not have, and is refused by them.
+
+## 100. The stack frame per border, the start of the walk, and very big functions (30 and 31 December)
+
+**100.1 What bounds the local area** (`rcframe.cells`). Compared with the frames of 360 known functions in front of `StackPack::StackPacking` 10091a70 (command `frames`):
+- `MdmGenProlog` 10092c80 puts the frame register's `lea` behind the pushes and in front of `sub rsp`. It is no address of an object. It was counted as one in 68 of 388 functions, in 54 of them inside the area.
+- The address of the thread's block that the register allocator put on the stack (`Lift.threads`) is an element among the others and does not end the area (23 functions).
+
+**100.2 Every border between two cells is a choice of its own** (`rcframe.fit`, argument `border`; `Lift.borders`, option `c@PLACE`; `RC_BORDERS=0` off). The layouts `StackPacking` could have made are listed whole up to 25 (`RC_LAYOUTS`; 5 before). With more cells the list is never complete: of 90 frames whose true cut was missing most had a full list of 60.
+Then each border gets its own choice, first those about which the first 60 layouts disagree. The bytes of the compiled text decide.
+- With the borders of the source given, a layout exists in 262 of 278 known functions. The other 16 mostly hold objects of several sizes in one place; the order of sizes is broken there. Not solved.
+- In functions with exception states the objects come from the cleanup code; whole cuts are open choices there (24 of 28 start nearer over all choices, 8 of them with a cut).
+
+**100.3 Where the walk begins** (`rcplace.begin`; `RC_BEGIN=0` off). The search over places began with the plain first text and never asked the lifter's own open choices (`rcread.lifted`). Now all of them are tried against the bytes; the text with the fewest wrong calculations, then the fewest differing rows, is the start.
+
+**100.4 The ends of a jump table** (`rclow.d.cs`, option `swkept`). `SwTidyCases` 10165660 and `SwJumpTable` 101662b0 make the table from the smallest to the largest case left, so its first and last entry are cases of the source also when they lead to the default. An entry in the middle that leads there proves nothing.
+
+**100.5 One change at every copy of an inlined piece** (`rc/rcplace.copies.cs`; `RC_COPIES=0` off; command `copies`). Steps that change the same shape of lines at several places are also asked together. For functions above 4 KB: of 34 texts 13 have a quarter or more of their statements in pieces that stand three times or more.
+In functions up to 2,000 bytes it made 2 of 12 nearer and 3 worse and none exact.
+
+**100.6 Jump tables in the comparison of calculations** (`rc/rcrun.partners.cs`): the ways of a table are numbered by its entries, not by its targets, so two entries with one target are compared as two. The number of runs grows with the size (one per 16 bytes, at least 400). Not solved: the byte table of a two-step jump gives false places when a run is forced past the bounds test.
+
+**100.7 A value stored into the frame directly behind its calculation** (`rcalt.placed`, off by default since it brought nothing on 62 near functions, five exact with and without it; `RC_PLACED=1` or the lifter's option `placed=1` on; the step back is `rcalt.parted`). When every reader of the value can be moved behind the store, the variable is the frame variable
+itself: a register variable that is written to its place at its only definition would need the store as a statement of its own. Compared with the lists of known sources (`homeplace`, 103 places): nearer 73, the same 21, further 9. First texts of 400 functions of 900 to 2,000 bytes: 22 exact with and without. Level 2 on
+the 62 nearest: 5 exact with and without, 3 nearer, 5 further.
+
+## 101. C++ from the true first list: what expanded functions do to the order (31 December, `rc/rcil2c.cs`, `rcil2c.stagea.cs`)
+
+Rules of the outermost link (letter A of `docs/BACKWARD.md`): only for lists that come from the compiler (`F.low` is off). Test set: 287 known functions above 900 bytes. Two comparisons are used: `levels` (which calculations, not their order) and `whatif ADDR lists` (every instruction, in order, with types and memory marks).
+
+**101.1 A value that comes out of an expanded function has its operands from right to left.** `SubstituteReturnExpr` 10191ac0 puts the returned value in the place of the call and hands its tree to `MoveExpr` 100b8d10. That one goes through the operands of an instruction from left to right and puts each one's calculation in front of the
+one before. The parts of an address in memory stand behind the other operand in that list. So `T& operator[](int i) { return m_data[i]; }` gives the base first and the index second (`ix`, `ixc`), and the same with an array inside the object gives the index first (probe: `levels rows FILE.cpp`). Written: a function of the whole element in the first case, 101.2 in the second.
+
+**101.2 An address handed to an expanded function is calculated where the function reads its parameter.** `RewriteFormals` 100b99e0 puts it directly in front of the reading instruction. A member at offset 0 that is not folded (`x + 0`) shows such a parameter. When something else is calculated in the same statement, the statement as a whole is
+written as the function (`inner`; `RC_INNER=0` off). Not possible for an address that is read from memory: the function's own store or call would keep it in a variable (`ExamineInlinee` 100bb180, `InstrKills` 100bb710); not for a result of 16 bytes, which comes back through memory.
+
+**101.3 A store whose value is calculated in front of its address** (`behind`, `st`): value and address are two parameters of a small function; `RewriteFormals` takes sources first, then destinations. Only for values without memory, calls, variables whose address is known, and with one calculated operand per instruction.
+
+**101.4 A square root or `fabs` is the value of a function of its own** (`given`), when its argument reads memory: the intrinsic between a parameter and the end of the statement would keep the parameter in a variable (`InstrKills` 100bb710).
+
+**101.5 Calls.** The type of a result nobody reads stays in the instruction (a constructor gives back `this`). A callee whose body stands in front in the same file leaves out the marks for memory it does not read or write; the printer gives it a small body with the same marks (`marks`; seen in a probe, not verified in the code).
+
+**101.6 Result.** Lists equal in every instruction: 37 of 71 on 30 December, 55 with these rules. Exact code from the true first list: 146 of 287 before, 149 without 101.5.
+
+**101.7 What equal lists still leave open** (`whatif ADDR min`, 50 functions with an equal list): the numbers of the variables 31, the tables of the alias pass 7, whether a variable has a name 7, nothing 3, no answer 2. The parts of a sum are ordered by a hash made of the variables' numbers (`FactCanonSort` 100ac2c0), and new variables take
+their numbers from the ones the inliner gave back. `numbers` puts 0 to 32 unused variables in front of a text: the code changes in 35 of 69 of these functions and one more is exact. In 62 texts read from bytes it changes in 4 and none is nearer, so it is no step of the search.
+
+**101.8 Arguments behind `...`** (`rc/rcdec.cs` `carried`, `RC_CARRIED=0` off; census `scripts/lostargs.cs`): the compiler leaves no value that nobody reads (LgoDeadCode 1007bb90, GdfRemoveDeadStores 1009ea20).  So a value that a move puts into an argument
+register and that nothing reads before the next call is an argument of that call.  For a function with `...` the reader only looked in the block of the call; an argument that is chosen by a condition (`f(buf, n, fmt, c ? a : b)`, `switch`) is made in the blocks in front.  Now it counts when
+every way to the call writes the register behind the last call and nothing reads it on the way.  Of 7,845 calls in 400 functions of 900 to 2,000 bytes two were short of such an argument; for the other kinds of calls `rclow.arity` finds them.
+
+**101.9 Limits of the search** (`rc/rcplace.cs`): `RC_BEGINSECS` (60) ends the trial of the lifter's open choices (one lift of a large function can take a minute); `RC_SETTLEMAX` (4): registers, frame and order are only asked when at most that many calculations are still wrong.
+
+**101.10 A text of the search has to do what the program does** (`rcplace.Work.sound`). Before a text is taken, the runs of `rcrun.Against` check that it still gives the same stores and results for the same inputs; a text that does not is refused and counted in the log. A step that only lowers the number
+of differing lines and changes the meaning is not a step towards the source.
+
+**101.11 Many questions to the register allocator in one run of the compiler** (`rchidden.asks`, `rcplace.verdicts`; `RC_SINGLY=1`: one run for each). Every text stands in a namespace of its own, as in `rcbatch.objects`; the model is asked at each entry of NColor 10066390, the function is known by its name; no listing is written, and
+the compiler is ended when the last function has answered. The part of NColor in front of the decisions (lifetimes, ranges, priorities) is calculated once for the free and the taught run (`NColor.front`, `rest`). A list that was judged before gives the same answer (`digest`: instructions, operands, types and marks of the
+symbols, counted by first appearance; `RC_REUSE=0` off). On two functions (953 and 943 bytes) all 101 answers are the same as one by one; a question costs 57 and 65 ms, before about 170. Test: `rc asktest ADDR FOLDER [N]`.
+
+**101.12 Which steps are asked first** (`rcplace.registers`). The steps at the values the allocator model names as wrong are asked before all others, and when one of them lowers the cost it is taken at once. Rounds of 500 questions without a change were what ended the search on the near functions; with 101.11 and this order most of them
+end because no step helps any more.
+
+**101.13 Which models are asked in level 2.** Register allocator and stack frame. The models of the inliner and of copies (`InlineWhy`, `CopyWhy`) cost 17 s for each new text and none of their answers was taken in 154 runs on near functions, so they are asked in level 1 only (`RC_LATEMODELS=1`: in both).
+
+**101.14 A call may have changed memory** (`rc/rcrun.cs`, `EPOCH`; `RC_EPOCH=0` off). In the made-up memory of the comparison every place outside the function's own frame gets a new value at each call. Before, a load behind a call gave the same value as the one in front of it, so a text
+that read a member too early or too late counted as right. 62 near functions: 165 wrong calculations of their own before, 183 now, 31 functions without one before, 28 now. No false place on an exact text.
+
+**101.15 A value nobody reads** (`rc/rcil2c.cs` `diamond`): a nameless value that both arms of a condition set and no statement reads (the result of `new T(..)` that the source drops) is written as `c ? a : 0;`. Written as `if`/`else` with a variable it stays a variable of the list, because
+GoptSingleUseCopyProp 1010c770 only moves a value to a reader.
+
+**101.16 Which habits of the reader's texts change the code** (bench over 276 functions above 900 bytes whose text from the true first list is exact; one habit at a time is applied to the whole text, both texts are compiled and compared byte by byte):
+
+| Written the reader's way | Functions with such places | Other code |
+|---|---:|---:|
+| objects (structs, class instances) declared at the top of the function, not in their block | 157 | 69 |
+| helper functions written out, each parameter a variable | 135 | 18 |
+| helper functions written out, a simple argument in place of the parameter | 135 | 20 |
+| scalar variables declared at the top | 238 | 15 |
+| address of a member as a sum | 255 | 17 |
+| `(void)` lines left out | 217 | 15 |
+| `(u8)x == 0` as a signed test | 153 | 3 |
+| a value set once written into the next statement | 48 | 4 |
+| `for` as a test with the start value, start, `do` .. `while` (what the machine code shows) | 104 | 88 |
+| `for` as `if` with the same test and `do` .. `while` | 116 | 49 |
+| `while` as `if` with the same test and `do` .. `while` | 61 | 17 |
+| a variable for every repeated calculation | 240 | 123 |
+| a variable for every repeated load | 119 | 81 |
+| a value's own variable replaced by the expression at every use | 85 | 39 |
+| the same for a loaded value | 47 | 9 |
+| the arms of `if` / `else` exchanged | 170 | 148 |
+| `a && b` as two tests | 118 | 0 |
+
+The first row is the decision that counts most: the block of an object decides which objects share a stack place (`StackPack::colorElemental` 10052ec0, `ComputeLocalLiveness` 100d4540). (The parameters of helpers were first counted with 69 of 135; the tool had written `P a0 = a0;`, which reads itself. With names of their own it is 18.)
+Two objects with places of their own do not have to live in one block: the optimizer moves a read behind the end of a block (101.17), then both live although their blocks never meet. The step `scope` had put such two into a common block, so the text of the source was never offered.
+The steps `own scopes` (`rcread.scope`, own) give every object the block that holds its uses and nothing more. On 16 known big texts whose objects had all been moved to the top, one such step brings back the code of all 16; level 2 with the old rule needed its 60 s and brought back 8.
+As a default of the first text (`RC_SCOPED=own`) it changes 50 of 400, 18 nearer and 32 further, because the blocks and objects of a first text are not the source's yet. So it stays a step, and `rcplace.divided` asks the frame of the finished code for each object.
+
+**101.17 Several objects in one place of the frame** (`rc/rcalt.parts.cs` `parted`, `rc/rcplace.parts.cs` `divided`; `RC_DIVIDED=0` off; test `rc divide`). ColorStackElements 100e1b40 goes through the elements in ascending size; colorElemental 10052ec0 lets one join a place when it is at most twice as large as the place and
+never lives together with one that is there (StackPack::ComputeLocalLiveness 100d4540). An object declared at the top lives together with all others. So the bytes show one place that is filled, read and filled again. The uses are divided by liveness: a stored member ends the need for its bytes; an address handed to a call begins an
+object when the last use was a read, when it is the first argument and the last use was a later argument, or when it is the call that filled the object first; a lone last call is the destructor of the object in front of it; an address in a pointer variable counts as a use at each use of the pointer. Each object, what is left of the
+variable too, stands in its smallest block. Whether two objects are possible is asked of the compiler: in `{ T a; f(&a); x = a.m; } { T b; f(&b); y = b.m; }` the read of `a.m` goes behind the second call when `x` is used once (the block of `a` is over, the call cannot touch it), both live at once and get two places (probes, 31 December;
+which routine moves the read: not verified in the code). So the division stays only where the uses of frame places are as right as before.
+Besides the ways by liveness there is one by the blocks alone: one object for each of several blocks that do not contain each other (a block that reads what the one in front of it has filled belongs to it), because nothing in the bytes tells whether a call reads what it is given. On 8 known big texts in which several objects had been written as one, one step brings back the code
+of 7; level 2 without these ways brought back 1 of 16. On 232 starting texts 71 are divided, 18 nearer, none further; in the 63 of them with a known frame the number of objects is the true one in 21 instead of 9, and 23 instead of 11 of 88 shared places hold the right objects.
+
+**101.18 A member of a struct in a register is a class of its own.** NColPrioritizeCandidates 10184d70 serves a value of a class type in front of all whole numbers. Texts with such a struct written as loose variables: 21 of 30 have other registers or another order, the number of instructions is the same. With each member as a struct of
+one member 28 of 30 are identical, so it is one yes/no for each variable, and the step `object v` is enough.
+
+**101.19 One variable for an expression that is written several times** (`rc/rcalt.values.cs`, kind "value"). The other side of `direct`: GoptCommonSubExpression 101565b0 gives equal calculations one value, but a variable of the source is a symbol of its own: it has a priority of its own in NColPrioritizeCandidates 10184d70, and it is
+there at every use, also where the pass would calculate again (GoptCheckTooCheapCse 10111310). The bytes do not say which of both the source had, so each expression has both forms as options. The steps: all repeated calculations, all repeated expressions with loads, and one expression over some of the places that follow each other. Repair bench
+(16 known big texts whose own variables had been written out, level 2 alone, 60 s): 2 of 16 restored without the steps, 8 with them. The opposite steps ("written out": all joined values, the calculations, the loads, the ones of one shape, single ones): 10 of 10 texts with every
+repeated calculation in a variable restored (3 of 10 with single steps only), 7 of 13 with every repeated load. In both directions the expression has to keep its value from the definition to the last use (`steady`): no operand written between, and when a use lies in a loop, not in the whole loop, its test included. In 232 starting texts 1,466 variables with a
+calculation and 613 with a load are used more than once (median 6 a function).
+
+**101.20 The loop form** (`rcloop.natural`, `rcloop.forced`; census `rc loopwhy @LIST FOLDER`). In 232 starting texts of functions above 900 bytes 313 loops stay `do` .. `while`: 125 show no counter (reference counts, lock loops and walks over chains among them, which are `do` loops in the source's helpers), 99 in 54 functions are counted loops that the
+inverse of LoptCountedLoop 10157900 and LoptStrengthReduce 1015e900 refuses for want of evidence: a value or a load between the copied test (LgZtripTest1 100496c0) and the loop, statements behind the loop inside its guard, a count that is a sign or zero extension without an address that shows the index. A refusal is no proof of the other
+form, so the counted loop is now offered as an option for each of them (57 loops in 29 functions; "count" steps existed for 49 functions).
+
+**101.21 The judge of level 2 on right texts** (`model/ColorTaught.cs`; test `rc judged OUT @LIST FOLDER`). The taught allocator gives every value the register of the machine code as soon as the model has said which one it would take. On 200 known texts with the right code it named 237 of 13,046 decisions wrong, in 67 texts. The cause: the allocator asks for a
+whole live range first and divides it afterwards (NColSplitRegion 10222880), so the machine code has several registers for one question. A value that has the machine code's registers at every instruction in the run without teaching is right now, as long as no decision before it was changed. After that: 0 of 13,046. Level 2 compares the number of wrong
+calculations first and the allocator's cost second.
+
+**101.22 The line of an instruction is lost in Schedule** (`rchidden.lines`, used by `rcread.places`; `RC_LINES=0`: as before). Level 1 asks the steps on the lines and variables of the wrong instructions, so it has to know which line an instruction comes from. Schedule 100bf7e0 walks over each block it has
+scheduled and gives every instruction whose line is lower than that of the one in front of it the line of the one in front (both in the same expanded function), so that the line table never goes backwards. Behind it neither the object nor the compiler's own list says the right line any more. In a function
+of 960 bytes this concerned 22 of 234 instructions; the wrong one among them stood under the next statement, and the step on its own variable was never asked in 1,993 texts. The lines are now read in front of NColor 10066390, by instruction, and looked up again at the entry of EncodeFunction 100c0a30.
+
+**101.23 Steps that belong to no line** (`rcplace.solve`, `RC_EVERY=0`: as before; test `rc filterloss OUT @LIST FOLDER`). The type of a parameter, the width of the result and one form for all floats of a function change no line of the wrong instruction. When none of the steps at the places helps, every
+step there is gets asked once, before combinations are tried. `filterloss` judges every step on a text and names the helpful ones that level 1 would not have asked: on 7 stuck texts there were some in 2 (9 wrong calculations to 2, 3 to 2).
+
+**101.24 The stack frame as a judge** (`rc/rcplace.frame.cs` `misplaced`; weight `RC_FRAMECOST`, 0.5 for each wrong place). Level 2 asked only the allocator, which knows nothing of the frame: a wrong frame counted as a few differing lines. Counted now, from the bytes alone: the places of our frame in the
+order they lie, measured from the stack pointer at entry, against the places the program uses at the same instructions. Every change of the distance from one place to the next is one decision of StackPack::StackPacking 10091a70 or MdmCalculateFrameInfo 1006c4c0 (an object more or less, another size, another
+order); so is a place of ours that the program has in two, and two of ours that it has in one. The same instruction with the same place a few lines away is order, not frame. Of 57 near functions that were not exact the frame was wrong in 21, in 5 of them with every register right.
+
+**101.25 Steps in stages** (`rcplace.registers`). One round of level 2 compiled every step (about 1,000 for a function of 1,100 bytes, 40 ms each) and asked the allocator about the ones at the wrong values (95 ms each): 59 seconds. Now the steps that change every copy of a piece, the ones at the wrong
+decisions and, when the frame is wrong, the ones about objects come first, among them the ones that change the finished code before the ones that do not; the rest is asked only when nothing so far takes a wrong decision away or lowers the cost by a tenth. Repair bench (known big texts, 60 s each): all
+three properties of the objects destroyed at once 18 of 20 restored (16 before).
+Within the first two stages a round ends at the first clear gain (`RC_FIRST=0`: all are asked first): the same results on ten texts, fewer questions.
+
+**101.26 Objects that are only right together** (`model/ColorWhy.cs` `follow`, `rc/rcobjs.cs`, steps "objects chain ..."). NColPrioritizeCandidates 10184d70 serves every value of a class type in front of all whole numbers, by its own rules among themselves. Making one variable an object therefore moves it past all
+others, and it takes the register that another value had: with two objects in the source, each single step makes the registers no better, and a search that wants a gain from every step stops. The model says who is in the way: at the first wrong decision these can stand in the way: the values that hold the taken register in the
+machine code and are served later (each may be an object), an object of ours that took the wanted register (it is none), and the value itself, when it is right already but has to be served earlier. `follow` is a best-first search over sets of such changes (the set with the most right decisions first), at most six names and 160 runs of the allocator model, no compiler run. The priority itself: for a value in one block N minus its length; for one over several blocks the sum over
+its blocks of 8 x appearances x (registers + 4 - values alive there), and minus the values alive for a block it only passes. Example of 1,034 bytes: 732 single steps and the pairs had not helped; the chain names both objects of the source at once. The address of a thread variable is calculated on the line of the
+variable it is read into and had carried its name too; the value written last on a line is the variable now. Test: `rc objwhy ADDR text=FILE` (field "chains"), `rc prios ADDR FOLDER` prints the priorities of our text beside the ones of a known source.
+
+**101.27 A pointer that is tested twice** (`rc/rcalt.tested.cs`, kind "tested"). A library's pointer class assigns with `if (ptr != p) { T* old = ptr; ptr = p; if (old) old->Release(); }`. With p = 0 the second test is settled, and the finished code does not show it. It is still there in front of NColor 10066390 (which
+later routine removes it: not verified in the code), with one more block, one more variable and one more use, and it changes the order in which the constants of the function get their registers. When both tests ask the same variable, GoptConstantFoldCompareBlk 101119f0 settles the second one early and the form is lost; it stays
+when the first test asks the member itself and the variable is read behind it, as the operator does. Steps: the second test with the same variable, with a second one, and "read again" as in the library, single and all at once. In 29 of 364 big known functions the source has more such tests than our text; offered in 10 of 100
+starting texts. The last two lines of the example above.
+
+**101.28 A stored 0.0f that is a whole number** (`rcread.wholes`, "zeros whole"). GrgAvoidFpConstantLoads 1016ad10 stores a float constant as a number unless the function has it in a register already; a whole 0 is stored from an integer register. A member that is a float elsewhere is then a union in the source. 51 of 232
+starting texts have such a store; one function of 932 bytes was four lines away for it alone.
+
+**101.29 A variable that is a frame object** (`rc/rcalt.same.cs` `asplace`, kind "same", steps "home V is S"). A value whose address is handed out lives in the frame; RewriteAsGlobregs 100e1f70 keeps it in a register between two calls, with an enter load (0x518) behind each call that may have changed it, and CmdInsertExit 10186800
+puts an exit store behind a definition whose place is read later. The finished code shows both like ordinary loads and stores, and the lifter writes a second variable. For NColor 10066390 that is one candidate more. The rule: V and S are equal behind `V = S` and behind `S = V` until one of them is written; a read of V that is
+reached only by equal states may read S; when no reader of V is left, V goes. `homed` (99.9) knew a single store only. Counted on 76 near texts: the source has more such enter loads in 25 functions, our text in 4. Measured on 232 starting texts above 900 bytes: offered in 112; of 401 steps 51 bring the list in front of
+the allocator nearer to the known source's, 20 further.
+
+**101.30 The block of an object ends behind its last use** (`rc/rcalt.same.cs` `closed`, kind "close"; the block itself `rcinl2.inner`). A call's alias sets hold an address-taken object as long as its block is open (24.3). Two decisions hang on it: a call at the end becomes a jump only without such an object in its set
+(LoCheckCallRetToJmp 1016cfe0), and an object of a later block may take its place in the frame (StackPack::ColorStackElements 100e1b40). `rcread.ended` keeps the block open up to the return when the value read from the object last is used behind a call; in an expanded function the block ends earlier. Before this step the
+search reached the same jump with a `__restrict` pointer, which changes the registers. Measured on the same 232 texts: offered in 186, best step nearer in 23, further in 3. `rc callsets ADDR text=FILE` prints which objects of the frame each call can reach.
+
+**101.31 Moves of single calculations inside the allocator's model** (`model/ColorNudge.cs`, `rc nudged`; written as C++ in `rc/rcnudge.cs`, `rc nudgec`). Schedule 100bf7e0 sorts each block anew, so the order of calculations in the list in front of NColor 10066390 is not in the bytes; only the registers show it. One instruction of that list is moved a few places where nothing depends on the order, and every decision is judged again by the taught allocator. On 25 near texts: 86 wrong decisions to 50, none left in 6. Written as C++ (the statement moved, a part named in front, the other line's value calculated inside) it gives 72 to 69 and no exact function: the compiler puts a moved calculation back, the order the model wants belongs to another source form. Not a step of the search; a diagnosis.
+
+**101.32 Level 2 takes a text with up to two wrong calculations more** (`rc/rcplace.regs.cs` `fits`) when at most a quarter of the differing lines is left and the allocator's cost falls; the next round has the steps that take the two away.
+
+**102.1 The union mark of a member access (printer, letter A)** (`rc/rcil2c.cs` `place`, helper `at0`, option `RCPR_at0`). RdrOpField 100b86e0 calls RdrSetUnionAccess 100b8920 when the front end's field node has flag 0x4000; for a plain variable the leaf flag 0x40000 is then copied from bit 6 of the variable's FE+0x3f, behind a calculated address it is set always, and copies and sums hand it on (ch02 02.3.8, read). The marked load loses its alias set "floats only" / "pointers only" (RdrFinalCleanup 100debc0). **Probes** (`runs/low/claude/mprobe/m1.cpp` to `m3.cpp`, `rc markprobe`): `v.m` of a local struct, class or one-member struct is marked on every access; `p->m`, a member reached through a reference variable or through an inlined method's `this` is not; `(&v)->m` is folded back to `v.m` and marked; `at0(v).m` (an inline function that returns its argument by reference) is not marked, takes no address and gives the same tuples; a union reached through `at0` spreads the mark to temporaries and takes the address. The front end's part (which accesses get node flag 0x4000) is known from the probes only, not from c1's code. The older note "mostly none" for plain variables was wrong: struct locals carry the bit. Measured: on the 115 known big functions whose first lists print the same lines, the source's lists have 1,247 marked leaves, ours 7,764 (`rc markdiff`). The printer now writes an access without the mark as `at0(v).m`, only for a list that carries marks (the compiler's own; the reader's lifted list has none, so the reader is unchanged). Layer A on 630 big known functions (`levels`, `RC_LVONLY=A`): 276 to 285 exact, 23 gained, 14 lost; in the lost ones the marks now agree exactly and something else of the inlined helper changes the code (a temporary becomes a register candidate, `rcfork`: `reg = t2` in front of the use). Open: a form without an inlined helper.
+
+**102.2 Callees the source compiled before the function** (not built). ItfBuildCallInterf 100d0d40: a callee is known when the call graph exists, it is a function of this file whose body was compiled before (SSGetIsBottomUpSafe 10197eb0, summary with the bit vector of parameters read through); then an argument escapes only by the summary's "does not escape" bits, and the call reads and writes only what the summary names; an unknown callee lets every argument escape and touches the worst set (ch05 05.7.14). Our texts declare every callee extern. Asked of the compiler: with SSGetIsBottomUpSafe answering 0 (`RC_CLPATCH=10197eb0=31C0C3`) the source's own compile equals ours in 3 of 40 known big functions whose first lists print the same lines (0 without the patch; `rc nobu`). The sign in the bytes, a value kept in a volatile register across a direct call, is rare (at most 18 of 394 big functions, `runs/low/claude/kcall.py`).
+
+**102.3 A struct parameter the inlined body never reads** (`rc/rcil2c.cs` helper builder, option `RCPR_atpar=1`, off by default). ActualsToFormals 10060930 (ch04 04.24, proved): a parameter the inlined body does not read is put in and its copy goes; one that is read becomes a nameless local set by `parameter <- value` (0x525 for a struct). When the true first list has that copy and our printed helper body never names the parameter, the source's body read it. Probe `runs/low/claude/mprobe/m4.cpp`: `at(v)` (an empty inline function taking a reference) and a method call on the object give the copy; an empty body, `(void)v` and a by-value helper do not. Written as `at(v);` at the start of the helper's body: the first lists of the functions with such copies agree (0x141ee0110, 1,887 bytes), but layer A on 630 big functions goes 285 to 284 (one gained, two lost: the extra inlined helper changes other state). Kept as an option.
+
+**102.4 Inner scopes nest** (`rc/rcil2c.cs` `scoped`, option `RCPR_nest`). ItfRepairScopes 10099610 / ItfRepairOneScope 1017a100 (ch05 05.3.1-2, read) list each local in the scope it is used in; the scopes of the front end nest. ItfRemoveScopes 100cc6d0 (05.3.5) gives every named, address-taken local over 16 bytes in the list of an inner scope a 0x577 "dead from here" behind the scope's start (StkIsScopeSensitiveLocal 100cc8f0); the stack packer and the dead-store pass use it. The printer opened a block per captured scope over the lines that use its variables and dropped any scope whose span crossed a wider one, so its objects went to the top and lost the mark (52 of 54 marks of 17 layer-A misses belonged to a captured inner scope, `rc scopecheck`). Now each scope's span is widened to hold its inner scopes' spans first, as the front end's nesting demands. Layer A on 630 big known functions: 285 to 287 (3 gained, 1 lost).
