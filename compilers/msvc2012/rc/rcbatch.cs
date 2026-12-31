@@ -274,7 +274,7 @@ public static partial class rcbatch {
     public static Dict<Val, rccmp.Res> run(Lst<(Val, string, long, long)> items, Lst<string> flags, long per = 0) {
         if (per == 0) per = PER;
         Dict<Val, rccmp.Res> res = new(items.Where(it => grown(it.Item2)).Select(it => (it.Item1, new rccmp.Res { ok = false, err = "text grown" })));
-        items = new(items.Where(it => !res.Has(it.Item1)).Select(it => (it.Item1, timed("raised", () => rcname.expand(rcobj.raised(it.Item2, it.Item3))), it.Item3, it.Item4)));
+        items = new(items.Where(it => !res.Has(it.Item1)).Select(it => (it.Item1, rctu.known(timed("raised", () => rcname.expand(rcobj.raised(it.Item2, it.Item3))), it.Item3), it.Item3, it.Item4)));      // RC_KNOWN: callees of the same file in front (rctu)
         foreach (var i in range(0, items.Count, per)) {
             var part = items.Cut(i, i + per);
             Dict<Val, (Val, string, long, long)> by = new(part.Select(it => (it.Item1, it)));

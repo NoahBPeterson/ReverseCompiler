@@ -99,8 +99,8 @@ public static partial class rctruth {
     }
     // rctruth.py:109
     /// <summary>the size from the debug record, else size_of; TypeError when neither knows it.  In Python the tools took it from the debug record alone and stopped for a function without one</summary>
-    public static long size(string addr) => (pdbfull.get(addr) ?? new()).Opt("size") ?? size_of(addr) ?? throw new TypeError("the size of " + addr + " is not known");
-    public static long? size_of(string addr) => rcdec._kit_size(addr) is long n && n != 0 ? n : (pdbfull.get(addr) ?? new()).Get("size") is var v && v.IsNone ? null : (long)v;
+    public static long size(string addr) => (rcprog.USE is null ? (pdbfull.get(addr) ?? new()).Opt("size") : null) ?? size_of(addr) ?? throw new TypeError("the size of " + addr + " is not known");     // RC_PROG: the program table's size
+    public static long? size_of(string addr) => rcdec._kit_size(addr) is long n && n != 0 ? n : rcprog.USE is not null ? null : (pdbfull.get(addr) ?? new()).Get("size") is var v && v.IsNone ? null : (long)v;
     /// <summary>result of build: number of differing rows, name of the compared function, the comparison; or the error text</summary>
     public sealed record Built(bool ok, long? rows = null, string? name = null, rccmp.Res? res = null, string? err = null);
     /// <summary>compile text under flags and compare the target function with the game: the named function (FUN_&lt;addr>,

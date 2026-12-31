@@ -33,3 +33,11 @@ __pycache__/
 /agents/*/before_*.py
 /.claude/hooks/big_picture.last
 /.claude/settings.local.json
+
+# untracked files that must never be published (review 6)
+/1/
+/nul.obj
+/docs/HANDOVER.md
+# working copies of agents and briefs that quote the owner (review 7)
+/agents/*/
+/agents/FORMS*.md

@@ -58,7 +58,16 @@ public sealed class Rx {
         string best = ""; var run = new StringBuilder(); int deep = 0; void flush() { if (run.Length > best.Length) best = run.ToString(); run.Clear(); }
         for (int i = 0; i < p.Length; i++) {
             char c = p[i];
-            if (c == '\\') { if (++i >= p.Length) return (null, false); char d = p[i]; if (char.IsLetterOrDigit(d) || deep > 0) flush(); else run.Append(d); continue; }
+            if (c == '\\') {
+                if (++i >= p.Length) return (null, false); char d = p[i];
+                if (char.IsLetterOrDigit(d) || deep > 0) {
+                    flush();                                                          // an escape with an argument: the argument is no text of the match (review 6: `\xNN` gave "NN")
+                    if (d == 'x') i += 2; else if (d == 'u') i += 4; else if (d == 'c') i += 1;
+                    else if (d is 'k' or 'p' or 'P' && i + 1 < p.Length && p[i + 1] is '<' or '\'' or '{') { char close = p[i + 1] == '<' ? '>' : p[i + 1] == '{' ? '}' : '\''; int e = p.IndexOf(close, i + 2); if (e < 0) return (null, false); i = e; }
+                    else if (char.IsDigit(d)) while (i + 1 < p.Length && char.IsDigit(p[i + 1])) i++;
+                } else run.Append(d);
+                continue;
+            }
             if (c == '[') { flush(); i++; if (i < p.Length && p[i] == '^') i++; if (i < p.Length && p[i] == ']') i++; while (i < p.Length && p[i] != ']') i += p[i] == '\\' ? 2 : 1; continue; }
             if (c == '(') { flush(); deep++; continue; } if (c == ')') { deep--; run.Clear(); continue; }
             if (deep > 0) continue; if (c == '|') return (null, false);

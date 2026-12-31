@@ -59,6 +59,7 @@ public static partial class rcdec {
     /// <summary>size of a function the PDB skeleton does not cover: the kit's function index</summary>
     // rcdec.py:66
     public static long? _kit_size(string addr) {
+        if (rcprog.USE is not null) return rcprog.size(addr);            // the whole binary as input (RC_PROG): the size the binary gives, not the debug data's
         if (rcpe.EXT is not null) return rcpe.EXT.size(addr);
         if (!on(_KIT_SIZE)) {
             string p = path(rcpath.ROOT, "local", "f4check", "function_index.json");
@@ -167,6 +168,7 @@ public static partial class rcdec {
             // the kit's function index describes the game; a PDB record of another size is another function
             // (a low-tier pairing), so nothing of it is used then
             long? size = _kit_size(this.addr);
+            if (!on(size) && rcprog.USE is not null) throw new Unsupported("not a function start of the program table " + rcprog.USE);       // whole-binary input: no size from the debug data (review 7)
             if (!on(size)) size = this.sk.Opt("size");
             if (!on(size)) throw new Unsupported("no size");
             if (sk is null && this.sk.Opt("size") is long z && z != size) this.sk = new();

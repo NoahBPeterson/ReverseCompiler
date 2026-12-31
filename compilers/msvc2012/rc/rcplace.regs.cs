@@ -71,7 +71,9 @@ public static partial class rcplace {
         // a step that removes a wrong calculation and leaves no more lines different is better whatever the registers say: the registers of a wrong text are compared at other places
         // the other way round: registers that fall into place at once (a quarter of the lines left) may cost one or two wrong calculations; the next round has the steps that take those away
         bool fits(State k, State b) => k.all <= b.all || k.all <= b.all + 2 && k.rows * 4 <= b.rows;
-        bool gains(string t, Verdict v, double cost, State b) => W.known.GetValueOrDefault(t) is { } k && (k.all < b.all && k.rows <= b.rows || fits(k, b) && v.cost < cost - 1e-9);
+        // A text taken once is never taken again (review 6: in plain mode a made-up verdict let a step and its inverse be taken by turns until the time was out)
+        var takenTexts = new HashSet<string> { at };
+        bool gains(string t, Verdict v, double cost, State b) => !takenTexts.Contains(t) && W.known.GetValueOrDefault(t) is { } k && (k.all < b.all && k.rows <= b.rows || fits(k, b) && v.cost < cost - 1e-9);
         bool plain = false, modelled = false, whole = false; Verdict? V0 = null; void judged(IEnumerable<string> T) { if (!plain) { ask(T); return; } foreach (string t in T) if (W.known.GetValueOrDefault(t) is { } k) been[t] = framed(t, new(0, Math.Min(k.rows, 900) * 1e-4, V0!.decisions)); }
         var seenname = new HashSet<string>(); ask([at]); var V = been.GetValueOrDefault(at); if (V is null) { log.Add("no verdict"); return (s, S, log); } V0 = V; plain = V.wrong == 0;
         void again() { modelled = false; if (!plain) { plain = V!.wrong == 0; return; } been.Remove(at); ask([at]); if (been.GetValueOrDefault(at) is { } v) V = v; been.Clear(); been[at] = V; plain = V.wrong == 0; }      // the text taken by its lines is asked once; its registers may have changed
@@ -110,11 +112,11 @@ public static partial class rcplace {
             }
             if (found.Count == 0) {   // no single step helps: two at once, from the ones that cost least and do change the code (a value split and its place, two values that swap a register)
                 if (env("RC_PAIRS") == "0" || pairs(s, A.Where(q => W.known[q.text]!.code != S.code).OrderBy(q => q.v.cost).DistinctBy(q => W.known[q.text]!.code).Take(plain ? 2 * PAIRED : PAIRED).Select(q => (q.name, q.f)).ToList()) is not { } two) { if (!whole && hot is not null) { (hot, whole) = (null, true); listed = ""; seenname.Clear(); continue; } break; } if (!W.sound(two.s.text())) continue;
-                (s, at, V) = (two.s, two.s.text(), two.v); S = W.known[at]!; log.Add("r: " + two.name); if (SAY) print($"  two at once: {two.name} -> {V.wrong} wrong, cost {V.cost:0.00}, {S.rows} rows; {clock.Elapsed.TotalSeconds:0} s"); if (S.rows == 0) return (s, S, log); again(); continue;
+                (s, at, V) = (two.s, two.s.text(), two.v); S = W.known[at]!; takenTexts.Add(at); log.Add("r: " + two.name); if (SAY) print($"  two at once: {two.name} -> {V.wrong} wrong, cost {V.cost:0.00}, {S.rows} rows; {clock.Elapsed.TotalSeconds:0} s"); if (S.rows == 0) return (s, S, log); again(); continue;
             }
             var (bs, bt, bv) = (s, at, V); var names = new List<string>();
             foreach (var q in found.Take(24)) { if (over() && names.Count > 0 || W.known[bt]!.rows == 0) break; if (apply(bs, [q.f]) is not { } x || x.text() is var xt && xt == bt) continue; W.judge([xt]); if (W.known.GetValueOrDefault(xt) is not { } k || !fits(k, S)) continue; judged([xt]); if (been.GetValueOrDefault(xt) is { } v && gains(xt, v, bv.cost, W.known[bt]!) && W.sound(xt)) { (bs, bt, bv) = (x, xt, v); names.Add(q.name); } }
-            if (names.Count == 0) { if (found.Any(q => W.known.GetValueOrDefault(q.text) is null)) continue; break; } whole = false; (s, at, V) = (bs, bt, bv); S = W.known[at] ?? S; log.AddRange(names.Select(n => "r: " + n)); if (SAY) print($"  taken: {string.Join(" + ", names)} -> {V.wrong} wrong, cost {V.cost:0.00}, {S.rows} rows; {clock.Elapsed.TotalSeconds:0} s");
+            if (names.Count == 0) { if (found.Any(q => W.known.GetValueOrDefault(q.text) is null)) continue; break; } whole = false; (s, at, V) = (bs, bt, bv); S = W.known[at] ?? S; takenTexts.Add(at); log.AddRange(names.Select(n => "r: " + n)); if (SAY) print($"  taken: {string.Join(" + ", names)} -> {V.wrong} wrong, cost {V.cost:0.00}, {S.rows} rows; {clock.Elapsed.TotalSeconds:0} s");
             again();
         } catch (Exception e) when (e is not SystemExit) { missed("level 2", e); break; }
         if (SAY && rchidden.questions > 0) print($"allocator questions: {rchidden.questions}, {rchidden.inrun / rchidden.questions * 1000:0} ms each, of these {rchidden.inmodel / rchidden.questions * 1000:0} ms in the model");

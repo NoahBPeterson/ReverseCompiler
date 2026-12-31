@@ -173,13 +173,26 @@ public static partial class rcil2c {
             var behind = run(L, end);
             if (end == hi) behind.Update(after);
             bool none = home == end || C.Any(c => c[0] == "default:" && behind.Has((long)c[1]));   // no default: the label behind the switch
+            // SwTidyCases 10165660 drops a case whose first instruction is a plain jump to where the default's own jump leads.  A case block that holds only such a jump in the
+            // first list, apart from the default's block, began with something else in the source that left nothing behind (a call of an empty inline function, made empty by
+            // the inliner after the reader): written `case k: nop_();`.  Option RCPR_casenop, "0" = off
+            long lead(long lab) {                                                         // the place a block that holds nothing but a jump leads to, -1 for any other block
+                long k = at.Get(lab, -1); if (k < 0) return -1;
+                while (k < L.Count && L[k][0] == "lab") k += 1;
+                return k < L.Count && L[k][0] == "goto" ? at.Get((long)L[k][1], -2) : -1;
+            }
+            long dlead = on_("casenop") && home >= 0 ? lead((long)C.First(c => c[0] == "default:")[1]) : -1;
+            bool kept(Val c) => dlead >= 0 && c[0] != "default:" && at.Get((long)c[1], -1) != home && lead((long)c[1]) == dlead;
             var late = new Lst<Val>();
             foreach (var c in C) {
                 long to = (long)c[1], p = at.Get(to, -1);
                 if (none && c[0] == "default:") continue;
                 if (c[0] != "default:" && p >= 0 && p == home) @out.Add($"{(string)c[0]} {@goto(to)}");
                 else if (p == end) late.Add(c);
-                else if (lo <= p && p < end) swat.SetDefault(to, () => []).Add((string)c[0]);
+                else if (lo <= p && p < end) {
+                    if (kept(c)) need.Add("nop_");
+                    swat.SetDefault(to, () => []).Add(kept(c) ? (string)c[0] + " nop_()" : (string)c[0]);
+                }
                 else @out.Add($"{(string)c[0]} {jump(to, [], cont)}");
             }
             if (!C.Any(c => c[0] == "default:")) @out.Add("default: __assume(0);");

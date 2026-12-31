@@ -18,7 +18,7 @@ public static partial class rcalt {
     public static Src? asplace(Src s, string v, string S, bool whole) {
         string B = "\n".Join(s.body), U = typeat(s, v) ?? "", root = S.Split('.')[0]; var rx = new Rx(@"(?<![\w.&])" + re.escape(v) + @"(?![\w.])"); if (U == "" || !v.Contains('.') && v[0] == 'v' && rx.findall(B).Count == 0) return null;
         bool writes(string x) => FILLEDAT.match(x) is M m && m.g(1) == v; int all = System.Text.RegularExpressions.Regex.Matches(B, @"(?<![\w.&])" + re.escape(v) + @" (?:[-+*/&|^%]|<<|>>)?= (?!=)").Count; if (all != count(s.body, writes) || re.compile(@"(?:\+\+|--)" + re.escape(v) + @"\b|" + re.escape(v) + @"(?:\+\+|--)").Has(B)) return null;      // written inside a condition, or by v++
-        var t = tree(s); var fl = new Flow(t); var named = word(root); bool kills(string x) => EFFECT.Has(x) || STORE.Is(x) || named.Has(x) && System.Text.RegularExpressions.Regex.IsMatch(x, @"(?<![\w&])" + root + @"[\w.]* (?:[-+*/&|^%]|<<|>>)?= (?!=)");
+        var t = tree(s); var fl = new Flow(t); var named = word(root); bool kills(string x) => EFFECT.Has(x) || CALL.Has(x) || STORE.Is(x) || named.Has(x) && System.Text.RegularExpressions.Regex.IsMatch(x, @"(?<![\w&])" + root + @"[\w.]* (?:[-+*/&|^%]|<<|>>)?= (?!=)");
         bool pair(string x) => EQUALS.match(x) is M m && (m.g(1) == v && m.g(3) == S || m.g(1) == S && m.g(3) == v); int n = fl.text.Count; var eq = new bool?[n]; Lst<long> todo = [fl.first]; eq[fl.first] = false;
         while (todo.Count > 0) { long k = todo.Pop(); string x = fl.text[k]; bool e = pair(x) || !writes(x) && !kills(x) && eq[k] == true; foreach (long q in fl.succ[k]) { bool? was = eq[q]; bool now = was is null ? e : was.Value && e; if (was != now) { eq[q] = now; todo.Add(q); } } }
         int did = 0, left = 0; string to = $"(({U}){S})"; for (int k = 0; k < n; k++) {
@@ -29,6 +29,7 @@ public static partial class rcalt {
         // nobody reads v but the stores into S: a value goes straight into its place
         var Z = walk(t).Where(q => q.L[q.i].line).Select(q => (q.L, nd: q.L[q.i])).ToList(); var gone = new List<(Lst<Nd> L, Nd nd)>(); foreach (var (L, nd) in Z) {
             if (EQUALS.match(nd.h) is not { } m || !pair(nd.h)) continue; if (m.g(1) == v) { gone.Add((L, nd)); continue; } int i = L.FindIndex(q => ReferenceEquals(q, nd)); bool done = false; for (int k = i - 1; k >= 0 && L[k].line; k--) {
+                if (ISLABEL.Is(L[k].h) || JUMP.Is(L[k].h) || L[k].h.Contains("*(") && !writes(L[k].h)) break;   // review 6: a label may be reached from elsewhere; a read through a pointer may be of S
                 if (writes(L[k].h)) { string X = FILLEDAT.match(L[k].h)!.g(2); if (!rx.Has(X)) { L[k] = new Nd($"{S} = {m.g(2)}({X});"); gone.Add((L, nd)); done = true; } break; } if (rx.Has(L[k].h) || named.Has(L[k].h) || EFFECT.Has(L[k].h) || STORE.Is(L[k].h)) break;
             }
             if (!done) left++;
@@ -47,7 +48,8 @@ public static partial class rcalt {
     public static Src? closed(Src s, string v) => safely(() => rcinl2.inner(v)(hoisted(s, v)));
     /// <summary>steps for the search: each object, and all of them</summary>
     public static IEnumerable<(string, Alt)> closings(Src s) {
-        string B = "\n".Join(s.body); var V = rcread.frame(s).Items.Select(q => q.k).Where(v => v[0] == 'v' && addressed(B, v)).Take(40).ToList(); foreach (string v in V) yield return ($"close {v}", q => closed(q, v));
+        string B = "\n".Join(s.body); bool kept(string v) => s.body.Any(x => x.Contains(" = ") && System.Text.RegularExpressions.Regex.IsMatch(x[(x.IndexOf(" = ") + 3)..], @"&" + v + @"\b") && !x.TrimStart().StartsWith("(void)"));
+        var V = rcread.frame(s).Items.Select(q => q.k).Where(v => v[0] == 'v' && addressed(B, v) && !kept(v)).Take(40).ToList(); foreach (string v in V) yield return ($"close {v}", q => closed(q, v));   // review 6: an address kept in a variable or in memory is not followed; review 7: neither by "close all"
         if (V.Count > 1) yield return ("close all", q => { var o = q; foreach (string v in V) if (closed(o, v) is { } u) o = u; return ReferenceEquals(o, q) ? null : o; });
     }
 }

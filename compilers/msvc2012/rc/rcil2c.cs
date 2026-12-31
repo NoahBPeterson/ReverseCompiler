@@ -41,6 +41,7 @@ public static partial class rcil2c {
         ("wr", "template<class T, unsigned __int64 N, class S> static __forceinline T wr(S k) { T i = k % N; __assume(i < N); return i; }"),
         ("at", "template<class T> static __forceinline void at(T &) {}"),
         ("at0", "template<class T> static __forceinline T& at0(T& v) { return v; }"),
+        ("nop_", "static __forceinline void nop_() {}"),
         ("rg_", "extern s8 rg_;"),
         ("kk", "template<class T, __int64 N> static __forceinline T kk() { return (T)N; }"),
         ("s1r", "static __forceinline f4 s1r(f4 x) { __m128 t = _mm_set1_ps(x); return *(f4*)&t; }"),
@@ -83,6 +84,8 @@ public static partial class rcil2c {
 
     /// <summary>a form of the printer can be switched off for a measurement: environment RCPR_&lt;form>=0</summary>
     public static bool on_(string form) => Environment.GetEnvironmentVariable("RCPR_" + form) != "0";
+    /// <summary>an option that is off unless RCPR_&lt;form&gt; is "1" (rules that review 7 found without a gain or fitted to one function)</summary>
+    public static bool optin_(string form) => Environment.GetEnvironmentVariable("RCPR_" + form) == "1";
 
     // rcil2c.py:64
     public static Ty rty(rcil.Row r) => (r.ty >> 12 & 0x1f, r.ty & 0xfff);
@@ -161,6 +164,10 @@ public static partial class rcil2c {
         public Dict<long, string> decls = null!;
         public Lst<long> inloop = null!;
         public Set<string> noret = null!;
+        /// <summary>rows of calls that never come back (a 0x54e stands behind them)</summary>
+        public Set<long> dead = [];
+        /// <summary>items of the head tests of turned loops (unrotate)</summary>
+        readonly HashSet<Lst<Val>> heads = new(ReferenceEqualityComparer.Instance);
         /// <summary>statement -> tuples it was made from, in the order of the text</summary>
         Dict<string, Lst<long>> origin = new();
         /// <summary>bound variables whose value was calculated in front of the call (unmoved)</summary>
@@ -452,9 +459,6 @@ public static partial class rcil2c {
             return (t + (T.n == 4 ? "f" : ""), T, t.StartsWith("-") ? 2 : 1);
         }
 
-        bool? marked_;
-        /// <summary>does any leaf of the list carry the union mark (leaf flag 0x40000): only a list the compiler made has it</summary>
-        bool Marked => marked_ ??= F.rows.Any(r => (r.fl & 1) != 0 && (r.src ?? []).Concat(r.dst ?? []).Any(o => ((o.lfl ?? 0) & FLAG) != 0));
 
         /// <summary>a direct reference to an object or a member of it</summary>
         // rcil2c.py:283
@@ -470,8 +474,9 @@ public static partial class rcil2c {
                 // The front end marks `v.m` of a local object for RdrOpField 100b86e0 -> RdrSetUnionAccess 100b8920 (leaf flag 0x40000, the variable's FE+0x3f bit 6 copied), not a member
                 // reached through a reference or an inlined method's `this` (probes runs/low/claude/mprobe m1-m3: `at0(v).m` unmarked, no address taken, the same tuples; front end: probe only).
                 // So an access without the mark is written through an inline function that returns the object.  Option RCPR_at0, "0" = off
-                // Only for a list that carries the marks (a list the compiler made); the reader's lifted list has none (rclow sets 0x40), there the step is the search's to take
-                if (on_("at0") && Marked && !unions.Has(b) && ((o.lfl ?? 0) & FLAG) == 0) { need.Add("at0"); return ($"at0({n}){p}", T, 1); }
+                // Only for a list the compiler made (the reader's lifted list carries no marks: rclow sets 0x40, there the step is the search's to take), and only for locals:
+                // globals and parameters were not probed (review 6)
+                if (on_("at0") && !on(F.low) && syms[b].kind == 4 && !unions.Has(b) && ((o.lfl ?? 0) & FLAG) == 0) { need.Add("at0"); return ($"at0({n}){p}", T, 1); }
                 return (n + p, T, 1);
             }
             if (flagbase.Has(b) && !lhs && off == 0 && o.cls is 1 or 2 && o.size <= 8 && paths_?.Values.FirstOrDefault() is string fp2) return ($"({tn(T)}){n}{fp2}", T, 2);
@@ -1351,12 +1356,35 @@ public static partial class rcil2c {
         public Set<long> early() {
             if (off("early")) return [];
             var G = F.cfg ?? []; var @out = new Set<long>(); long b0 = -1; var test = new Dict<long, rcil.Row>();
+            var chain = new Dict<long, long>(); long ch = 0;                          // test block -> number of its run of tests (no label, jump or return between them)
             foreach (var r in F.rows)
                 if (r.kind == 0x19) b0 += 1;
-                else if (r.op == 0x546 && r.kind == 0x11 && b0 < G.Count) test[b0] = r;
+                else if (r.kind == 0x1a || (r.fl & 1) != 0 && r.op is 0x547 or 0x103 or 0x528 or 0x550) ch += 1;
+                else if (r.op == 0x546 && r.kind == 0x11 && b0 < G.Count) { test[b0] = r; chain[b0] = ch; }
+            bool turned(long b) => G[b].to is var u && u.Count == 2 && u[0] == b + 1 && u[1] > b + 1;
+            // `if (a || b) A else B`: the order walk (FgChangeNextToDFOEx 10107f80) reaches A from a's test first and puts B behind b's test; b's test fell into A, so it gets a jump of
+            // its own (FgBreakFallThrough 101070e0), which FgFlowOpts 100b6600 rule 3 (FgJumpInvert 10048620) turns the test over: the way straight on stands first, as behind
+            // a written `if (R) goto L`.  A test whose target an earlier test of its run (not turned itself) jumps to is that end of an `||`.  Option RCPR_orjoin, "0" = off
+            // The walk put A behind B: B, which fell into the code behind A, got a forward jump 0x103 there (in front of A's label); a break target has the jump back of its loop in front instead
+            var lpos = new Dict<long, long>(); foreach (var (i, r) in enumerate(F.rows)) if (r.kind == 0x1a) lpos[F.labels[r.p!.Value]] = i;
+            bool behind(long l, bool made = true) {
+                if (!lpos.TryGet(l, out long p)) return false;
+                for (long i = p - 1; i >= 0; i--) {
+                    var q = F.rows[(int)i];
+                    if (q.kind == 0x1a || (q.fl & 1) == 0) continue;
+                    return (q.op == 0x103 || !made && q.op == 0x547) && target(q) is long to && lpos.Get(to, -1) > p;
+                }
+                return false;
+            }
+            bool orend(long b, rcil.Row r) => on_("orjoin") && target(r) is long l && behind(l) && test.Items.Any(q => q.k < b && chain[q.k] == chain[b] && target(q.v) == l && !turned(q.k));
+            // `brT c -> Lthen; goto Lelse; Lthen: A; goto Lend; Lelse: B; Lend:` (the compare chain of a switch, SwSelectType): the walk (FgChangeNextToDFOEx 10107f80) visits A first
+            // and places it last, `goto Lelse` now jumps to the next block and FgFlowOpts 100b6600 rule 1 drops it; the arc that replaces it is put first, as behind a written
+            // `if (R) goto L`.  But A is reached from this test alone and the code in front of it jumps over it: an if / else in list order gives the same list again.
+            // Option RCPR_elsearm, "0" = off
+            bool elsearm(long b, rcil.Row r) => on_("elsearm") && G[b].to is var u && u.Count == 2 && G[u[1]].from.Count == 1 && target(r) is long l && behind(l, made: false);
             foreach (var (b, r) in test.Items) {
                 var u = G[b].to;
-                if (u.Count != 2 || u[0] != b + 1 || u[1] <= b + 1 || hdr.Has(r.i!.Value) || (r.fl & 0x80) != 0 || noearly.Has(r.i!.Value)) continue;
+                if (u.Count != 2 || u[0] != b + 1 || u[1] <= b + 1 || hdr.Has(r.i!.Value) || (r.fl & 0x80) != 0 || noearly.Has(r.i!.Value) || orend(b, r) || elsearm(b, r)) continue;
                 long k = b + 1;                                                       // a test right in front of a loop has that order anyway
                 while (G[k].to.Count == 1 && G[k].to[0] == k + 1 && !G[k].from.Any(p => p >= k)) k += 1;
                 bool head = test.TryGet(k, out var t) && hdr.Has(t.i!.Value);
@@ -1477,6 +1505,7 @@ public static partial class rcil2c {
                 long op = r.op;
                 if (op == 0x54e) {                                                    // control never comes back from the call before it
                     if (on(last) && L[-1][1] != "__assume(0);") noret.Add(last);
+                    if (L.Count > 0 && L[-1][0] == "txt" && L[-1].Count > 2 && L[-1][2].As<rcil.Row>() is { i: long di }) dead.Add(di);
                     continue;
                 }
                 if (moved!.Has(i)) {
@@ -1502,6 +1531,7 @@ public static partial class rcil2c {
                     var x = inner(r, src, dst, by_p) ?? statement(r, src, dst, by_p);
                     var it = x.As<Lst<Val>>();
                     if (it is not null && it[0] == "if" && early.Has(i) && it[3] == "exit") it.Add(i);
+                    if (it is not null && it[0] == "if" && hdr.Has(i)) heads.Add(it);
                     L.Add(it ?? list("txt", x, Val.Of(r)));
                 }
                 prev = null;
@@ -1711,6 +1741,9 @@ public static partial class rcil2c {
                     var u = sorted(set(run.SelectMany(uses)));
                     long r = q + 1 + run.Count;
                     if (u.Count == 0 || u[0] <= p || u[-1] >= q || u.Any(i => L[i][0] != "if" || L[i][3] == "back" || sub(L[i][1])[0] == "n")) continue;
+                    // the test at the head of a loop that LgZtripTest1 100496c0 had turned (unrotate) leads to the loop's own exit, which follows its last block: no break block.
+                    // Option RCPR_headexit, "0" = off
+                    if (optin_("headexit") && u.Any(i => heads.Contains(L[i]))) continue;      // off unless "1" (review 7: fitted to one function, no gain)
                     long z = u[-1];
                     if (z == q - 1 && (long)y[2] == 0x103) continue;                     // the loop's own test
                     if (done.TryGet((long)y[1], out long l0) && z < at[l0]) continue;
@@ -1730,8 +1763,10 @@ public static partial class rcil2c {
 
         /// <summary>the blocks from r on that are reached only from each other: where they end, and the jump to write when the last one falls
         /// into what stands behind them; null: they run off the end, or something behind them jumps in</summary>
-        static (long, Lst<Lst<Val>>)? stretch([As(typeof(rcil.Row))] Lst<Lst<Val>> L, long r, Func<long, Lst<long>> uses) {
-            static bool leaves(Lst<Val> x) => x[0] == "goto" || x[0] == "ret" || x[0] == "switch";
+        (long, Lst<Lst<Val>>)? stretch([As(typeof(rcil.Row))] Lst<Lst<Val>> L, long r, Func<long, Lst<long>> uses) {
+            // a call that never comes back (0x54e behind it: RdrFunction 1014a5a0, the "never" branch) ends its block as a jump does: LgRemoveBreakBlocks1 1004a6b0 moves such a
+            // block out of the loop on its own, and nothing falls from it into the block behind.  Option RCPR_deadend, "0" = off
+            bool leaves(Lst<Val> x) => x[0] == "goto" || x[0] == "ret" || x[0] == "switch" || optin_("deadend") && x[0] == "txt" && x.Count > 2 && x[2].As<rcil.Row>() is { i: long xi } && dead.Has(xi);
             long e = r; Lst<Lst<Val>>? tail = null;
             while (e < L.Count && tail is null) {
                 if (L[e][0] != "lab") {
@@ -1766,6 +1801,7 @@ public static partial class rcil2c {
                     if (i < 0 || L[i][0] != "if" || L[i][3] == "break" || L[i].Count > 5) continue;
                     var x = L[i]; var after = run(L, j + 1);
                     string pre = joined(L.Cut(i + 1, j));
+                    if (exitbreak(L, i, j)) continue;
                     Lst<Val> c;
                     if (after.Has((long)x[2])) c = list("a", x[1], Val.Of(before(sub(y[1]), pre)));
                     else if (x[2] == y[2] && (pre == "" || all)) c = list("b", x[1], Val.Of(before(sub(y[1]), pre)));
@@ -1777,6 +1813,23 @@ public static partial class rcil2c {
                 if (!again) return L;
             }
         }
+        /// <summary>x = L[i] and y = L[j] are the last tests of a loop (y jumps back, or the jump behind it does) and x leaves the loop for a label that a `break` inside the loop
+        /// jumps to as well.  Joined, they would be `do .. while (!x && y)`: the way out of the condition gets a label of class 5, the `break` one of class 6 (seen in the label records;
+        /// which routine gives the classes is not verified in the code: ch02 02.4.1 says a loop condition never reaches RdrShortCircuit),
+        /// and FgCoalesceLabels 100b2c30 does not join two such labels (FgCantCoalesceLabel 100b2e60: classes 0, 5, 6, 7, 0xc, 'Z' are kept while TLS+0xdca8 is set), so two labels
+        /// would stand behind the loop where the list has one.  Written `if (x) break;` in the body, x leads to the label of the `break`.  Option RCPR_dobreak, OFF unless "1": review 7
+        /// measured 15 first lists worse and no gain; the test compares places, so one label behind the loop and two labels standing together look the same</summary>
+        bool exitbreak(Lst<Lst<Val>> L, long i, long j) {
+            if (!optin_("dobreak") || L[i][0] != "if") return false;
+            var at = places(L); var y = L[j]; long top;
+            if (y[0] == "if" && at.Get((long)y[2], j) < j) top = at[(long)y[2]];
+            else if (j + 1 < L.Count && L[j + 1][0] == "goto" && at.Get((long)L[j + 1][1], j + 1) < j) top = at[(long)L[j + 1][1]];
+            else return false;
+            long t = at.Get((long)L[i][2], -1); if (t <= j) return false;
+            for (long k = top; k < i; k++) if (L[k][0] == "goto" && at.Get((long)L[k][1], -1) == t) return true;
+            return false;
+        }
+
         /// <summary>statements as the front of a comma expression</summary>
         static string joined(Lst<Lst<Val>> L) => string.Concat(L.Select(t => ((string)t[1]).Cut(0, -1) + ", "));
 
@@ -1818,6 +1871,11 @@ public static partial class rcil2c {
             long k = i + top.Count, q = -1;
             for (long y = k; y < hi; y++) if (L[y][0] == "goto" && top.Has((long)L[y][1]) || L[y][0] == "if" && top.Has((long)L[y][2])) q = y;
             if (q < 0) return null;
+            // Labels of loops stand together in the list when FgCoalesceLabels 100b2c30 keeps them apart (FgCantCoalesceLabel 100b2e60: classes 5, 6, 7, 0xc ..), outer loop first
+            // (the classes of the loop labels and the order are seen in the label records only: not verified in the code).
+            // The last jump back leads to this loop's own label; the labels behind it in the run are tops of loops inside, which begin the body.  Option RCPR_innertop, "0" = off
+            if (on_("innertop") && (L[q][0] == "goto" ? L[q][1] : L[q][2]) is var tq)
+                for (long y = i; y < k - 1; y++) if (L[y][1] == tq) { k = y + 1; top = run(L, i).Where(l => Enumerable.Range((int)i, (int)(k - i)).Any(z => (long)L[z][1] == l)).ToSet(); break; }
             if (L[q][0] == "if") return (k, q, "do {", $"}} while {cj(cond_(L[q]))};");
             var end = run(L, q + 1); long z = k;
             while (z < q && comma(L[z])) z += 1;
@@ -1906,12 +1964,13 @@ public static partial class rcil2c {
                 var x = L[i];
                 if (x[0] == "lab") {
                     var top = run(L, i);
+                    var lp = loop(L, i, hi);
+                    if (lp is var (k1, _, _, _) && k1 > i && k1 < i + top.Count) top = L.Cut(i, k1).Select(z => (long)z[1]).ToSet();   // inner loop tops begin the body (loop, innertop)
                     foreach (long l in sorted(top)) {
                         if (swat.Get(l) is { } cs) @out.Add(" ".Join(cs) + " ;");
                         swat.Pop(l, null!);
                         @out.Add(l);
                     }
-                    var lp = loop(L, i, hi);
                     i += top.Count;
                     if (lp is var (k, q, head, tail)) {
                         @out.Add(head);
@@ -1968,7 +2027,11 @@ public static partial class rcil2c {
                     j += 1;
                 }
                 var (a1, b1, a2, b2) = (i, e != 0 ? t - 1 : t, t, e);
-                if (e != 0 && L[t - 1][2] == 0x103) {
+                // The arms stay in list order (option RCPR_listorder, "0" = the parts change places behind a jump 0x103, as before).  The order walk (FgChangeNextToDFOEx 10107f80)
+                // gives a list in its own order back unchanged (argued from the walk's rule, rc_passes 22.3, and checked on samples: not verified in the code; the old swap
+                // was right where the walk did swap the arms of a written goto, 22.3 probe 2): at a test the far successor is visited first and so placed last, so `if (fall) {X} else {Y}` written in list order
+                // keeps X in front of Y, and the jump the walk made behind X (FgBreakFallThrough 101070e0) stands where the front end puts the jump over the else
+                if (e != 0 && L[t - 1][2] == 0x103 && !on_("listorder")) {
                     (a1, b1, a2, b2) = (a2, b2, a1, b1);
                     @out.Add($"if {cj(cond_(x))} {{");
                 } else @out.Add($"if {cf(cond_(x))} {{");
