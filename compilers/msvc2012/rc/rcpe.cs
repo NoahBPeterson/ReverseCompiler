@@ -35,7 +35,7 @@ public static partial class rcpe {
             // exception directory (index 3)
             long dd = e + 24 + 112;
             (pdata_rva, pdata_size) = (b.U32(dd + 3 * 8), b.U32(dd + 3 * 8 + 4));
-            long o = off(pdata_rva), n = fdiv(pdata_size, 12);
+            long o = pdata_rva == 0 ? 0 : off(pdata_rva), n = pdata_rva == 0 ? 0 : fdiv(pdata_size, 12);       // an image of leaf functions only has no exception directory
             foreach (var i in range(n)) rf.Add((b.U32(o + i * 12), b.U32(o + i * 12 + 4), b.U32(o + i * 12 + 8)));
             rf_begin = new(rf.Select(r => r.Item1));
         }

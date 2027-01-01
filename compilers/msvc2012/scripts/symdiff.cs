@@ -9,7 +9,7 @@ public static class symdiff {
         string a = (string)H[0]; var res = new Obj([("addr", a), ("size", rctruth.size(a))]);
         try {
             if (rcfix.truth(a, "first") is not { } d || d["F"].As<rcil.Fun>() is not { } T) { res["err"] = "no true list"; return res; } var fl = d["flags"].As<Lst<string>>()!;
-            string text = new rcil2c.Printer(T).text(); var M = rcil0.capture(text, fl.Concat(["/w"]), point: "GlobalOptimize:enter", only: n => n == "rt_fn").funcs.Get("rt_fn"); if (M is null) { res["err"] = "no list of ours"; return res; }
+            string text = rctu.known(new rcil2c.Printer(T).text(), int64(a, 16)); /* RC_KNOWN: callees of the same file in front (rctu) */ var M = rcil0.capture(text, fl.Concat(["/w"]), point: "GlobalOptimize:enter", only: n => n == "rt_fn").funcs.Get("rt_fn"); if (M is null) { res["err"] = "no list of ours"; return res; }
             var ct = new rcprint.Canon(T); var cm = new rcprint.Canon(M); if (!ct.lines.SequenceEqual(cm.lines)) { res["err"] = "lines differ"; return res; }
             var bt = new Dictionary<string, long>(); foreach (var (k, v) in ct.names.Items) bt.TryAdd(v, k); var bm = new Dictionary<string, long>(); foreach (var (k, v) in cm.names.Items) bm.TryAdd(v, k); var D = new Lst<Val>();
             foreach (var (nm, kt) in bt) {

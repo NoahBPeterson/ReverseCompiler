@@ -1746,12 +1746,16 @@ public static partial class rcread {
         if (t.Contains("FUN_ec00")) t = deadloop(t);
         if (on(kn)) t = rcalt.knowns(new Src(t)).text();
         if ((O.StrOr("ends") is { Length: > 0 } en0 ? en0 : env("RC_ends") ?? "1") is var en && en != "0" && t.Contains("goto L")) t = rcalt.unmerged(new Src(t), en).text();
+        if ((O.Get("rvm") == "1" || !L.speed && O.Get("rvm") != "0") && t.Contains("} else {")) { var s1 = new Src(t); var s2 = rcalt.returns2(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // returns shared when made for size (FgReturnValueMerge 1019d8f0), option rvm
         if (rcloop.WHY) rcloop.FOR.Value = L.addr;
         if (O.Get("block") != "0" && (t.Contains("__stos") || t.Contains("FUN_"))) { rcloop.EXTENDED.Value = L.fillsign; t = rcloop.blocks(new Src(t)).text(); }       // loops given to one block operation
         if (O.Get("walk") != "0" && (t.Contains("while (") || t.Contains("do {"))) t = rcloop.walked(new Src(t)).text();
         if (lp != "0" && O.Get("loopix") != "0" && t.Contains("do {")) t = rcloop.natural(new Src(t), w => w == "vec" ? L.fn.packed && L.opts.Get("unr") != "0" : (w == "size" ? O.Get("lp_size") == "1" : O.Get("lp_" + w) != "0") && !(lp is "c" or "p" && w == "elem") && !(lp == "p" && w == "move")).text();     // "c": the constant stays in the stepped address
         if (ix != "0" && O.Get("idx") != "0" && t.Contains("do {")) t = rcloop.indexed(new Src(t)).text();
         if (O.Get("elem") != "0" && t.Contains("while (")) t = rcloop.elements(new Src(t)).text();
+        if (t.Contains("do {")) { var s1 = new Src(t); var s2 = rcloop.inits(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // a start inside a guard that the code behind it reads
+        if (O.Get("prod") != "0" && (t.Contains("do {") || O.Get("prod") == "any")) { var s1 = new Src(t); var s2 = rcloop.products(s1, O.Get("prod") == "any"); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // a stepped product of the counter (LoptStrengthReduce 1015e900), option prod
+        if (O.Get("rot") != "0" && t.Contains("do {")) { var s1 = new Src(t); var s2 = rcloop.rotated(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // a loop tested at the top (LoptCalcLoopCount 1015d1e0 counts only those), option rot
         if (p.Get("mm") != "0" && t.Contains("*(__m128*)")) t = rcagg.vectors(t, mm, L.ins);
         string van = p.StrOr("van") is { Length: > 0 } vn ? vn : "25";
         if (van != "0" && on(rckeep.empty(L.fn))) t = rckeep.objects(new Src(t), DEF, CALL, block, opens, simple, int64(van)).text();
@@ -1785,6 +1789,7 @@ public static partial class rcread {
         if ((p.StrOr("globj", "") is { Length: > 0 } gq ? gq : env("RC_GLOBJ") ?? "off") is var gh && gh != "off" && t.Contains("DAT_")) { var s1 = new Src(t); var s2 = rcalt.globjects(s1, long.Parse(gh)); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // members of one global object
         if ((p.StrOr("step", "") is { Length: > 0 } tq ? tq : env("RC_STEP") ?? "1") != "0" && (t.Contains("while (") || t.Contains("for (") || t.Contains("goto L"))) { var s1 = new Src(t); var s2 = rcalt.atend(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // a loop's own steps at its end
         if ((p.StrOr("again", "") is { Length: > 0 } nq ? nq : env("RC_AGAIN") ?? "v") is var nh && nh != "0") { var s1 = new Src(t); var s2 = rcalt.reread(s1, nh); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // a load used several times is written out at every use
+        if ((p.StrOr("vpart", "") is { Length: > 0 } vpq ? vpq : env("RC_VPART") ?? "s") is var vph && vph != "0" && t.Contains("_mm_")) { var s1 = new Src(t); var s2 = rcalt.parts(s1, vph); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // parts of vector variables read in place (ExtractSubreg 100cc9a0)
         if ((p.StrOr("lane", "") is { Length: > 0 } lq ? lq : env("RC_LANE") ?? "sdl") is var lh && lh != "0" && t.Contains("_mm_")) { var s1 = new Src(t); var s2 = rcalt.direct(s1, lh); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // the lowest lane straight to and from memory
         if (O.Get("merged") != "0" && env("RC_MERGED") != "0" && t.Contains("// frame ") && L.mergedplaces() is { Count: > 0 } mp) t = rcalt.merged(new Src(t), mp).text();       // `c ? T(..) : T(..)`: an object for each arm
         if (O.Get("leaf") != "0" && env("RC_LEAF") != "0" && t.Contains("_mm_")) { var s1 = new Src(t); var s2 = rcalt.leaves(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // the order of two operands: a value of its own (OptLeftWeightTree 100abf60)
@@ -1808,8 +1813,20 @@ public static partial class rcread {
         var o = opts is null ? new Obj() : new Obj(opts.Items);
         var L0 = new rclow.Lift(addr, o);
         var A = rclow.axes(L0);
-        return rccallee.named(made(addr, dict(A.Items.Where(x => !o.Has(x.k)).Select(x => (x.k, x.v[0]))), A, L0, o));
+        string text = rccallee.named(made(addr, dict(A.Items.Where(x => !o.Has(x.k)).Select(x => (x.k, x.v[0]))), A, L0, o));
+        return TAILCLOSE && L0.tailcall() ? tailclosed(text) : text;
     }
+    /// <summary>RC_TAILCLOSE=1: the last call became a jump, so no object of the frame was in its memory sets (LoCheckCallRetToJmp 1016cfe0, ch20 20.45 step 3): the
+    /// block of every object whose address is handed out ends in front of it (ItfRepairScopes 10099610, rc_passes 101.30; the steps of `rcalt.same.closings`)</summary>
+    static readonly bool TAILCLOSE = env("RC_TAILCLOSE") == "1";
+    static string tailclosed(string text) {
+        try {
+            var s = new Src(text); var o = s;
+            foreach (var (k, f) in rcalt_same_closings(s)) if (k.StartsWith("close ") && k != "close all" && f(o) is { } u) o = u;
+            return o.text();
+        } catch (Exception) { return text; }
+    }
+    static IEnumerable<(string, Alt)> rcalt_same_closings(Src s) => rcalt.closings(s);
 
     /// <summary>the lifter's own open points, tried all at a time -> [(rows, choices, flags, text)] best first.  `secs` > 0: no new choice is lifted after that many seconds (one lift of a large function can take a minute)</summary>
     // rcread.py:1535
@@ -1876,6 +1893,9 @@ public static partial class rcread {
             }
             else if (make(with(cur, "ends", "0")) != best.t) (A["ends"], cur["ends"]) = (["", "0"], "");
             if (L0.opts.Get("rko") != "0" && make(with(cur, "rko", "0")) != best.t) (A["rko"], cur["rko"]) = (["", "0"], "");     // a register given out of turn (Lift.ranked, NColPrioritizeCandidates 10184d70): inferred from the order of the lives, the search may take it back
+            if (make(with(cur, "rot", "0")) != best.t) (A["rot"], cur["rot"]) = (["", "0"], "");     // the loop tested at the top, or as the bytes stand
+            if (best.t.Contains("while (") && make(with(cur, "prod", "any")) != best.t) (A["prod"], cur["prod"]) = (["", "any"], "");     // a stepped product of the counter where the reader wrote a while: the pad is not visible there
+            if (best.t.Contains("_mm_cvtsi128_si32(") && make(with(cur, "vpart", "is")) != best.t) (A["vpart"], cur["vpart"]) = (["", "is"], "");     // parts of a vector variable read in place (ExtractSubreg 100cc9a0): the extracts come in another order than the intrinsics give
             if (L0.vstats != 0 && make(with(cur, "vst", "i")) != best.t) (A["vst"], cur["vst"]) = (["", "i", "im"], "");     // vector results as statements of their own (Lift.fold, GoptSingleUseCopyProp 1010c770)
             if (env("RC_unshaxis") != "0") { var u0 = make(with(cur, "unsh", "load")) != best.t; var u1 = make(with(cur, "unsh", "all")) != best.t; if (u0 || u1) (A["unsh"], cur["unsh"]) = (u0 && u1 ? ["", "load", "all"] : u0 ? ["", "load"] : ["", "all"], ""); }     // repeated expressions of the source against variables, all at once
             if (env("RC_opsaxis") != "0" && rctriple.operators(s, "c") is not null) (A["ops"], cur["ops"]) = (["", .. rctriple.STYLES], "");

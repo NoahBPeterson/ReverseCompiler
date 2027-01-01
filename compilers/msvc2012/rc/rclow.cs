@@ -274,6 +274,9 @@ public static partial class rclow {
     // rclow.py:359
     public static rclow.N? products(rclow.N n, rclow.N l, rclow.N r) {
         long z = n.T.n;
+        // `lea d, [x*2 + c]; add d, x`: a three-part lea x + x*2 + c split in two (PpSsaSplitComplexLea 100e7920, LoFinalLower 100b00b0), of the product x*3 + c that Mul2Shift 1004dc70 wrote as x + x*2 (probe runs/low/claude/leafold/ur.cpp u5)
+        if (n.i == ADD && l.op == "b" && l.i == ADD && l.a[1]!.op == "c" && l.a[0]!.op != "c" && r.op != "c" && products(new N("b", [l.a[0], r], n.T, ADD), l.a[0]!, r) is { } lp) return new N("b", [lp, l.a[1]], n.T, ADD);
+        if (n.i == ADD && r.op == "b" && r.i == ADD && r.a[1]!.op == "c" && r.a[0]!.op != "c" && l.op != "c" && products(new N("b", [l, r.a[0]], n.T, ADD), l, r.a[0]!) is { } rp) return new N("b", [rp, r.a[1]], n.T, ADD);
         if (n.i is ADD or SUB && l.op != "c" && r.op != "c") {
             var ((x, p), (y, q)) = (scaled(l), scaled(r));
             Int c = n.i == ADD ? p + q : p - q;
@@ -645,7 +648,7 @@ public static partial class rclow {
                 init(addr, new Obj(this.opts.Items) { ["np"] = need }, this.dec);
                 return;
             }
-            unread();
+            unread(); loadedtwice();
             pcopy();
             pfirst();
             asked();
@@ -1184,6 +1187,9 @@ public static partial class rclow {
         /// 1016cfe0 leaves the call when the callee could reach an object of this function, and a small struct passed to this
         /// function by value counts as one, whether it is used or not.  Returns the number of the parameter that is one (behind
         /// the last: one more, which nobody reads), None when there is no such call</summary>
+        /// <summary>does the function end in a call that became a jump (LoFinalTryCallRetToJmp 1016cba0)?  Then LoCheckCallRetToJmp 1016cfe0 found no local,
+        /// temporary or parameter of this frame in the call's memory sets (ch20 20.45 step 3)</summary>
+        public bool tailcall() => any(enumerate(ins), t => t.x.mn == "jmp" && args.Has(t.i));
         // rclow.py:849
         public long? stays() {
             if (Py.on(objs) || fn.eh is not null || opts.Get("byval") == "0" || piece(addr) || any(enumerate(ins), t => t.x.mn == "jmp" && args.Has(t.i))) return null;
@@ -2048,6 +2054,13 @@ public static partial class rclow {
             if (m.op == "r") return wr(m.x, n, e, k);
             S.Add(new St("store", Val.Of(m), e, k));
             return null;
+        }
+        /// <summary>`adc d, s` behind a compare: d + s + the carry, the unsigned `<` of the compare as 0 or 1.  MscAddWithCarry 101a2330 (ch13 13.9) makes it of `(a < b) + x + y` (a compare of unsigned values into 1 / 0, or `>=` into 0 / 1,
+        /// whose result an addition reads); `adc d, 0` when no second addition was there.  Probe runs/low/claude/leafold/k1.cpp (ac1, ac2, ac3).  Flags of the adc itself read later: not read</summary>
+        void carried(rcfn.Ins x, long k) {
+            if (x.ops.Count != 2) throw new rcfn.Unsupported("adc"); var d = x.ops[0]; long n = fdiv(d.w, 8); if (readers(k).Count > 0) throw new rcfn.Unsupported("flags of adc");
+            var c = cv((2, n), new N("bool", [cond("b")], (2, 1))); var a = val(d, k); var s = val(x.ops[1], k, (0, n));
+            var e = s.op == "c" && s.x == 0 ? B(ADD, a, c, n) : B(ADD, B(ADD, c, a, n), s, n); put(d, n, e, k);
         }
         // rclow.py:1538
         public string? cc(rcfn.Ins x) {
@@ -2932,6 +2945,7 @@ public static partial class rclow {
                     if (vecop(x, k)) return null;
                     throw new rcfn.Unsupported(mn);
                 }
+                if (mn == "adc") { carried(x, k); return null; }
                 if (mn[0] == 'j') S.Add(new St("br", default, cond(c), k, b.succ[0]));
                 else if (mn.StartsWith("set")) put(o[0], 1, new N("bool", [cond(c)], (2, 1)), k);
                 else if (mn == "cmovo" && o[0].w == 64 || mn == "cmovb" && cookie(k, true))       // -1 when the product does not fit

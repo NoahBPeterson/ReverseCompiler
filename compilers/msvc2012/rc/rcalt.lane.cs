@@ -12,6 +12,28 @@ public static partial class rcalt {
         }
         int d = 0; foreach (char c in e) { if (c is '(' or '[') d++; else if (c is ')' or ']') d--; else if (d == 0 && c is ' ' or ',') return null; } return "&" + e;
     }
+    static readonly Rx VPARTI = re.compile(@"\(s4\)_mm_cvtsi128_si32\(_mm_srli_si128\((v\d+), \(int\)(4|8|12)\)\)|_mm_cvtsi128_si32\(_mm_srli_si128\((v\d+), \(int\)(4|8|12)\)\)|\(s4\)_mm_cvtsi128_si32\((v\d+)\)|_mm_cvtsi128_si32\((v\d+)\)"),
+        VPARTF = re.compile(@"_mm_cvtss_f32\(_mm_shuffle_ps\((v\d+), \1, \(unsigned int\)(85|170|255)\)\)|_mm_cvtss_f32\((v\d+)\)");
+    /// <summary>s: `_mm_set1_epi32(x)` for the two intrinsics the lifter reads: CgiMMReplicateArg 101af860 (ch13 13.82) puts x into the low part of the target and shuffles the target in place (`movd T, x; pshufd T, T, 0`), two intrinsics
+    /// shuffle from a temporary of their own (probe runs/low/claude/leafold/x3.cpp: pu read with `_mm_shuffle_epi32(_mm_cvtsi32_si128(a0), 0)` gives `movd xmm0; pshufd xmm6, xmm0`)</summary>
+    const string SET1 = "_mm_shuffle_epi32(_mm_cvtsi32_si128(";
+    /// <summary>A part of a vector variable read where it lives: the extracts of ExtractSubreg 100cc9a0 (ch15 15.34), which Enterloads puts in for a variable that has a vector part and a narrower part (union members, `m128i_i32[k]`),
+    /// in another order than the same extracts written as intrinsics: psrldq / movd (integers), shufps with k * 0x55 (floats).  how: i = whole numbers of an `__m128i` variable, f = floats of an `__m128` one.  Probe runs/low/claude/leafold/x3.cpp:
+    /// `v.m128i_i32[1] + v.m128i_i32[2]` gives the code of the union source, the intrinsics in either order do not</summary>
+    public static Src parts(Src s, string how) {
+        var o = s.copy(); bool any = false; string T(string v) => s.type(v).Item1 ?? "";
+        for (int i = 0; i < o.body.Count; i++) {
+            string l = o.body[i];
+            if (how.Contains('i')) l = VPARTI.sub(m => { string v = m[1] ?? m[3] ?? m[5] ?? m[6]!; if (T(v) != "__m128i") return m.g(); long k = m[2] is { } a ? long.Parse(a) / 4 : m[4] is { } b ? long.Parse(b) / 4 : 0; any = true; return $"{v}.m128i_i32[{k}]"; }, l);
+            if (how.Contains('f')) l = VPARTF.sub(m => { string v = m[1] ?? m[3]!; if (T(v) != "__m128") return m.g(); long k = m[2] is { } a ? long.Parse(a) / 85 : 0; any = true; return $"{v}.m128_f32[{k}]"; }, l);
+            if (how.Contains('s')) for (int at = l.IndexOf(SET1); at >= 0; at = l.IndexOf(SET1, at + 1)) {
+                int open = at + SET1.Length - 1, close = closes(l, open); if (close < 0 || !l[(close + 1)..].StartsWith(", (int)0)")) continue;
+                l = l[..at] + "_mm_set1_epi32(" + l[(open + 1)..close] + ")" + l[(close + 1 + ", (int)0)".Length)..]; any = true;
+            }
+            o.body[i] = l;
+        }
+        return any ? o : s;
+    }
     public static Src direct(Src s, string how) {
         var o = s.copy(); bool any = false;
         for (int i = 0; i < o.body.Count; i++) {

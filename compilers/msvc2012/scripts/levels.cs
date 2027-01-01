@@ -80,7 +80,7 @@ public static class levels {
             }
             void stage(string k, Func<string> make) {
                 try {
-                    string text = make(); var (c, said) = rcprint.objcode(text, t.flags! + ["/w"], "rt_fn"); if (c is not null) told(k, text);
+                    string text = rctu.known(make(), a); var (c, said) = rcprint.objcode(text, t.flags! + ["/w"], "rt_fn"); if (c is not null) told(k, text);      // RC_KNOWN: callees of the same file in front (rctu)
                     d[k] = Val.Of(c is null ? none("does not compile: " + (said.Lines().FirstOrDefault(x => x.Contains("error")) ?? said).Cut(-110)) : rcprint.same_code(own, c) ? new Lst<Val> { 0L, 0L, mine.Count, "" } : score(mine, rcprint.dis(c)));
                 } catch (Exception e) { d[k] = Val.Of(none(errname(e) + " " + e.Message.Cut(0, 120))); }
             }

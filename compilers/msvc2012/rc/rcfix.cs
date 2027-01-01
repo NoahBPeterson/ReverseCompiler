@@ -33,15 +33,17 @@ Where it does not, the first pass whose results part names a routine that is not
     public static Obj? truth(string addr, string point = "opt", bool force = false) {
         var (pt, d) = where(point);
         string p = $"{d}/{addr}.il0";
-        if (!force && rcprint.stored<Truth>(p) is { } old) return old.obj();
+        if (!force && !FRESH && rcprint.stored<Truth>(p) is { } old) return old.obj();
         var b = rcprint.truth_cap(addr);
         if (b is null || b.F is null || !on(b.ins)) return null;
         if (!b.coded) (b.code, _) = rcprint.objcode(b.text, b.flags, b.name!);
         var F = rcil0.capture(b.text, b.flags, point: pt, only: n => n == b.name).funcs.Get(b.name!);
         var r = new Truth { addr = addr, flags = b.flags, name = b.name!, code = b.code, ins = b.ins!, F = F };
-        rcprint.store(p, r);
+        if (!FRESH) rcprint.store(p, r);
         return r.obj();
     }
+    /// <summary>RC_TRUTHFRESH=1: the true lists are compiled anew and not stored (a question asked of a patched compiler, RC_CLPATCH, must not land in the cache)</summary>
+    static readonly bool FRESH = env("RC_TRUTHFRESH") == "1";
 
     /// <summary>the list to print: the compiler's changes up to the point undone</summary>
     // rcfix.py:56

@@ -77,37 +77,66 @@ public static class rctu {
     }
 
     /// <summary>the text with the known callees of va in front of it; the text itself when there are none (or the option is off)</summary>
+    /// <summary>RC_KNOWNLIB: further folders of first texts (`rc reach`), asked after the library</summary>
+    static readonly Lst<string> MORE = new((env("RC_KNOWNLIB") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).Select(x => rcpath.in_project(x.Trim())));
+    static string lib(long g) { string f = Path.Combine(LIB, $"0x{g:x}.cpp"); if (File.Exists(f)) return f; foreach (var d in MORE) { string h = Path.Combine(d, $"0x{g:x}.cpp"); if (File.Exists(h)) return h; } return f; }
+    static readonly Regex DECL_IN = new(@"^extern (?:__declspec\(\w+\) )*(.+?) (FUN_[0-9a-f]+)\((.*)\);$", RegexOptions.Compiled);
+    const int DEPTH = 3, MAX = 40;
+    /// <summary>RC_KNOWNEXACT=FILE: only the functions of the file (those whose first text compiles to the program's bytes, so that its summary is the original's) are
+    /// put in front; a text that is not exact can give the compiler a summary the original did not have (measured: layer A lost 7 of 12, la_kn2)</summary>
+    static readonly Set<long>? EXACT = env("RC_KNOWNEXACT") is { Length: > 0 } ef ? new(File.ReadAllLines(rcpath.in_project(ef)).Where(l => l.Trim().StartsWith("0x")).Select(l => Convert.ToInt64(l.Trim()[2..], 16))) : null;
+
+    /// <summary>a definition for one declaration of FUN_x (its declared types) that calls x's own body k_x::kbody, kept from expansion; null when an argument or the
+    /// result would change class</summary>
+    static string? wrapper(string ret, long x, Lst<string> pars, (string ret, Lst<string> pars) own, bool c) {
+        if (pars.Count != own.pars.Count || cls(ret) != cls(own.ret) || cls(ret) == "s" || range(pars.Count).Any(i => cls(pars[i]) != cls(own.pars[i]) || cls(pars[i]) == "s")) return null;
+        string ns = $"k_{x:x}", args = string.Join(", ", range(pars.Count).Select(i => $"({qualify(own.pars[i], ns)})a{i}")), call = $"{ns}::kbody({args})";
+        return $"{(c ? "extern \"C\" " : "")}__declspec(noinline) {ret} FUN_{x:x}({string.Join(", ", range(pars.Count).Select(i => $"{pars[i]} a{i}"))}) {{ {(ret == "void" ? call + ";" : $"return ({ret}){call};")} }}";
+    }
+
+    /// <summary>the text with the known callees of va in front of it: the closure of the same-file callees (DEPTH levels, MAX functions, each with a first text in the
+    /// library), callees before callers; every declaration of a member, in the caller's text and in the members' texts, becomes a definition that calls the member's own
+    /// body, so every call between them reaches a known function.  The text itself when there are none (or the option is off)</summary>
     public static string known(string text, long va) {
         if (!ON || LIB == "") return text;
-        var callees = same(va); if (callees.Count == 0) return text;
-        var lines = text.Split('\n'); var head = new Lst<string>(); var front = new Lst<string>();
-        var declared = new Dict<long, (string ret, Lst<string> pars)>();
-        foreach (string l in lines) if (DECL.Match(l.TrimEnd('\r')) is { Success: true } m) {
-            if (m.Groups[3].Value.Contains("...")) continue;
-            declared[Convert.ToInt64(m.Groups[2].Value[4..], 16)] = (m.Groups[1].Value, types(m.Groups[3].Value));
+        var order = new Lst<long>(); var seen = new Set<long> { va }; var frontier = new Lst<long> { va };
+        for (int d = 0; d < DEPTH && frontier.Count > 0 && order.Count < MAX; d++) {
+            var next = new Lst<long>();
+            foreach (var f in frontier) foreach (var g in same(f)) if (order.Count < MAX && !seen.Has(g) && (EXACT is null || EXACT.Has(g)) && File.Exists(lib(g))) { seen.Add(g); order.Add(g); next.Add(g); }
+            frontier = next;
         }
-        foreach (long g in callees) {
-            if (!declared.TryGet(g, out var mine)) continue;
-            string f = Path.Combine(LIB, $"0x{g:x}.cpp"); if (!File.Exists(f)) continue;
-            string ns = $"k_{g:x}"; var body = new Lst<string>(); string? gret = null; Lst<string>? gpars = null;
-            foreach (string raw in File.ReadAllLines(f)) {
+        if (order.Count == 0) return text;
+        var head = new Lst<string>(); var T = new Dict<long, (string ret, Lst<string> pars, Lst<string> body)>();
+        foreach (long g in order) {
+            var body = new Lst<string>(); string? gret = null; Lst<string>? gpars = null;
+            foreach (string raw in File.ReadAllLines(lib(g))) {
                 string l = raw.TrimEnd('\r');
                 if (l.StartsWith("#include")) { head.Add(l); continue; }                // pragmas stay where they are: a namespace may hold them
                 if (DEF.Match(l) is { Success: true } d) { gret = d.Groups[1].Value; gpars = types(d.Groups[2].Value); body.Add($"__forceinline {gret} kbody({d.Groups[2].Value})"); continue; }      // not rt_fn: that name marks the function the reader compares (rcbatch FN)
-                l = Regex.Replace(l, @"\brt_fn\(", "kbody(");                                 // a callee that calls itself
+                l = Regex.Replace(l, @"\brt_fn\(", "kbody(");                                 // a member that calls itself
                 body.Add(l.StartsWith("extern \"C\" ") ? "extern " + l[11..] : l);
             }
-            if (gret is null || gpars is null || gpars.Count != mine.pars.Count || cls(gret) != cls(mine.ret) || cls(gret) == "s"
-                || range(gpars.Count).Any(i => cls(gpars[i]) != cls(mine.pars[i]) || cls(gpars[i]) == "s")) continue;
-            front.Add($"namespace {ns} {{");
-            front.AddRange(body);
-            front.Add("}");
-            string args = string.Join(", ", range(gpars.Count).Select(i => $"({qualify(gpars[i], ns)})a{i}"));
-            string call = $"{ns}::kbody({args})";
-            front.Add($"extern \"C\" __declspec(noinline) {mine.ret} FUN_{g:x}({string.Join(", ", range(mine.pars.Count).Select(i => $"{mine.pars[i]} a{i}"))}) {{ {(mine.ret == "void" ? call + ";" : $"return ({mine.ret}){call};")} }}");
+            if (gret is not null && gpars is not null) T[g] = (gret, gpars, body);
         }
-        if (front.Count == 0) return text;
-        // the caller's own declarations (types, the callee's extern "C" declaration) must come first: the definitions go behind the last declaration line
+        var front = new Lst<string>(); var done = new Set<long>();
+        foreach (long g in order.AsEnumerable().Reverse()) {                                 // the deepest first: a member's callees stand in front of it
+            if (!T.TryGet(g, out var t)) continue;
+            front.Add($"namespace k_{g:x} {{");
+            foreach (string l in t.body) {
+                if (DECL_IN.Match(l) is { Success: true } m && !m.Groups[3].Value.Contains("...") && Convert.ToInt64(m.Groups[2].Value[4..], 16) is long x && done.Has(x)
+                    && wrapper(m.Groups[1].Value, x, types(m.Groups[3].Value), (T[x].ret, T[x].pars), false) is string w) front.Add(w);
+                else front.Add(l);
+            }
+            front.Add("}");
+            done.Add(g);
+        }
+        var lines = text.Split('\n');
+        foreach (string l0 in lines) {                                                       // the caller's own declarations of members
+            string l = l0.TrimEnd('\r');
+            if (DECL.Match(l) is { Success: true } m && !m.Groups[3].Value.Contains("...") && Convert.ToInt64(m.Groups[2].Value[4..], 16) is long x && done.Has(x)
+                && wrapper(m.Groups[1].Value, x, types(m.Groups[3].Value), (T[x].ret, T[x].pars), true) is string w) front.Add(w);
+        }
+        // the caller's own declarations (types, the members' extern "C" declarations) come first: the definitions go behind the last declaration line
         int last = -1;
         for (int i = 0; i < lines.Length; i++) { string l = lines[i].TrimEnd('\r'); if (DEF.IsMatch(l)) break; last = i; }
         var outp = new Lst<string>(head.Distinct());

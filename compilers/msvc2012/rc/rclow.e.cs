@@ -168,6 +168,15 @@ public static partial class rclow {
             }
             while (more) { more = false; foreach (var b in fn.blocks.AsEnumerable().Reverse()) { var live = walk(b, false); foreach (long p in b.pred) if (OUT.TryGetValue(p, out var O)) foreach (int q in live) more |= O.Add(q); } }
             foreach (var b in fn.blocks) walk(b, true);
+            // the value that should have come first says nothing when it was cut into regions or loaded again (16.128: X has one register for its whole life, is not cut and not loaded again; NColMinimizeRangeLiveness 100c7f00,
+            // NColExtraLoad 100c9bc0, NColAttemptToReuseParamHome 10065930): a place in the frame that a register is stored to and a register is loaded from is such a value's home; the lives stored there and loaded from there are no w.  Option rkcut: "0" off
+            var cutoff = new HashSet<int>(); if (opts.Get("rkcut") != "0") {
+                var depth = new long[N]; long dd = 0; for (int k = 0; k < N; k++) { depth[k] = dd; var x = ins[k]; if (x.mn == "push") dd -= 8; else if (x.mn == "pop") dd += 8; else if (x.mn is "sub" or "add" && x.ops.Count == 2 && x.ops[0].reg == "rsp" && x.ops[1].k == "i") dd += x.mn == "sub" ? -x.ops[1].val : x.ops[1].val; }
+                long? slot(rcfn.Op o, int k) => o.k == "m" && o.@base == "rsp" && o.index is null ? o.disp + depth[k] : null;
+                var stored = new Dictionary<long, List<int>>(); var loadedAt = new Dictionary<long, List<int>>();
+                for (int k = 0; k < N; k++) { var x = ins[k]; if (!x.mn.StartsWith("mov") || x.ops.Count != 2) continue; if (slot(x.ops[0], k) is long d && x.ops[1].k == "r") { if (!stored.TryGetValue(d, out var Ls)) stored[d] = Ls = []; Ls.Add(k); } else if (x.ops[0].k == "r" && slot(x.ops[1], k) is long e) { if (!loadedAt.TryGetValue(e, out var Ll)) loadedAt[e] = Ll = []; Ll.Add(k); } }
+                foreach (var (d, S) in stored) if (loadedAt.TryGetValue(d, out var Ld)) { foreach (int k in S) if (useof.TryGetValue((k, ins[k].ops[1].reg!), out int u)) cutoff.Add(top(u)); foreach (int k in Ld) if (defof.TryGetValue((k, ins[k].ops[0].reg!), out int q)) cutoff.Add(top(q)); }
+            }
             var X = L.Values.Where(l => l.apps > 0 && l.gaps.Count > 0 && (Array.IndexOf(FREE1, l.r) >= 0 || Array.IndexOf(FREE2, l.r) >= 0) && !(l.bound && l.defs.Count == 0 && FREE2.Contains(l.r)) && !(FREE2.Contains(l.r) && l.apps == l.defs.Count)).ToList();
             var (LP, _) = loops(fn.blocks.ToDict(b => b.idx, b => new Lst<long>(b.succ.Where(J.ContainsKey)))); var deep = fn.blocks.ToDictionary(b => b.idx, b => (int)LP.Values.Count(l => l.Has(b.idx)));
             var press = fn.blocks.ToDictionary(b => b.idx, b => X.Count(l => l.at.ContainsKey(b.idx) || l.gaps.Any(k => k >= b.start && k < b.end))); int C = press.Values.DefaultIfEmpty(0).Max() + 4;
@@ -246,7 +255,7 @@ public static partial class rclow {
             if (fn.eh is null || env("RKO_EH") == "1") foreach (var v in X) {
                 if (v.konst || v.bound || v.defs.Count == 0) continue; var O = FREE1.Contains(v.r) ? FREE1 : FREE2; int a = Array.IndexOf(O, v.r);
                 foreach (var w in X) {
-                    if (ReferenceEquals(v, w) || w.konst || w.bound || Array.IndexOf(O, w.r) <= a || !w.gaps.Overlaps(v.gaps)) continue;
+                    if (ReferenceEquals(v, w) || w.konst || w.bound || cutoff.Contains(w.id) || Array.IndexOf(O, w.r) <= a || !w.gaps.Overlaps(v.gaps)) continue;
                     if (!(!w.many && v.many ? v.prio < 16 * best : !w.many && !v.many ? v.len > 2 * w.len + 3 || inside(w, v) : w.many && v.many && w.prio > 0 && w.prio > (loaded(v) ? Math.Min(RKO, 1.3) : RKO) * v.prio)) continue;
                     // rbp and r13 cost a byte more as the base of an address without a distance, r12 as one without an index: for a life that is one in a mov or lea they stand at the end (NColMdAddToPreferences 10069010)
                     if (v.r is "rbp" or "r13" && w.zero || v.r == "r12" && w.alone) continue;

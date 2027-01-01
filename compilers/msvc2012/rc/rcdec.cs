@@ -1620,6 +1620,7 @@ public static partial class rcdec {
                 long hw = _ret_width_hint(rets);
                 if (hw != 0) rt = new Tup("i", hw, Val.None);
             }
+            if (Environment.GetEnvironmentVariable("RC_WHY") == "ret") Console.Error.WriteLine($"ret own {own_ret} rt {rt} rets {rets.Count} xmm0 {_xmm0_transfer(rets)} raxtr {_rax_transfer(rets)} entryrax {any(rets, e => _entry_rax(e.retn.rax!, []))}");
             ret_ty = rt;
             ret_zeroed = rt == new Tup("i", 8, Val.None) && ret_zeroed;
             foreach (var e in rets) {

@@ -623,6 +623,9 @@ public static partial class rclow {
                 return null;
             }
             string? nm = mn switch { "add" => "ExchangeAdd", "or" => "Or", "and" => "And", "xor" => "Xor", _ => null };
+            // `lock xor [p], v` whose zero flag is read: `_InterlockedXor(p, v) == v` (or !=), the form MscLockXorPeep 101a9410 (ch13 13.11) gives when the result, also through one copy, is only compared with v itself.  Probe runs/low/claude/leafold/k1.cpp lx1, lx2
+            int fr = 0; for (long j = k + 1; j < B0[blk[k]].end; j++) { if (cc(ins[j]) is not null) fr++; if (SETS.Has(ins[j].mn)) break; }       // the intrinsic stands in the condition: one reader only (review 8)
+            if (mn == "xor" && Py.on(need) && fr == 1 && need.All(c => c is "e" or "ne") && o[1].k is "r" or "i") { var v = val(o[1], k, (0, n)); flags("cmp", [op(nm!, v), v.copy()], (0, n), k); return null; }
             if (nm is null || Py.on(need)) throw new rcfn.Unsupported("lock " + mn);
             S.Add(new St("eff", default, op(nm, val(o[1], k, (0, n))), k));
             return null;

@@ -90,13 +90,25 @@ public static class rchidden {
     /// <summary>the steps of one solution written into the text; null when one of them cannot be written</summary>
     public static string? written(string t, List<ColorWhy.Step> S) {
         var s0 = new Src(t); if (s0.text() != t) return null; var id = range(s0.body.Count).Select(i => (long)i).ToList(); string u = t;      // id: which line of the old text stands where
-        foreach (var x in S.Where(x => x.kind != "object")) {
+        foreach (var x in S.Where(x => x.kind is "before" or "behind")) {
             var s = new Src(u); long a = id.IndexOf(row(s0, x.a)), b = id.IndexOf(row(s0, x.b)); if (a < 0 || b < 0 || a == b) return null; if (x.kind == "before" && a < b) b--; else if (x.kind == "behind" && a > b) b++; if (a == b) continue;
             if (rcsched.moved(a, b)(s) is not { } y) return null; long k = id[(int)a]; id.RemoveAt((int)a); id.Insert((int)b, k); u = y.text();
+        }
+        // split: `x = E` at that line gets a variable of its own, its readers behind it read that one (rcvars.split); the model's step is ColorWhy.split
+        foreach (var x in S.Where(x => x.kind == "split").DistinctBy(x => x.a)) {
+            var s = new Src(u); int i = id.IndexOf(row(s0, x.a)); if (i < 0 || rcread.DEF.match(s.body[i]) is not { } d) return null;
+            if (rcvars.split(d.g(1), i, false, s.body[i])(s) is not { } y) return null; id.Insert(i + 1, -1); u = y.text();
+        }
+        // join: `w = E` at that line where a variable v of E dies: w is v (rcalt.own), the model's step is ColorWhy.join
+        foreach (var x in S.Where(x => x.kind == "join").DistinctBy(x => x.a)) {
+            var s = new Src(u); int i = id.IndexOf(row(s0, x.a)); if (i < 0 || rcread.DEF.match(s.body[i]) is not { } d) return null; string? done = null;
+            foreach (System.Text.RegularExpressions.Match v in JOINED.Matches(d.g(2))) if (v.Value != d.g(1) && rcalt.own(d.g(1), v.Value)(s) is { } y) { done = y.text(); break; }
+            if (done is null) return null; u = done;
         }
         foreach (var x in S.Where(x => x.kind == "object")) if (rcobjs.made(u, x.name) is { } y) u = y; else return null;
         return u == t ? null : u;
     }
+    static readonly System.Text.RegularExpressions.Regex JOINED = new(@"\b[va]\d+\b");
     internal static long row(Src s, long line) => line - 2 - s.decl.Count is var i && i >= 0 && i < s.body.Count ? i : -1;
     /// <summary>ask, write, compile, and again from the best text, as long as it gets nearer</summary>
     public static (string text, rccmp.Res r, string log) best(string t, long va, long size, Lst<string> fl, rccmp.Res r, double seconds) {

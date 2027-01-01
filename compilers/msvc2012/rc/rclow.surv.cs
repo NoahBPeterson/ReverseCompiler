@@ -45,6 +45,28 @@ public static partial class rclow {
         }
         /// <summary>how many places readagain() read as volatile</summary>
         public long volats;
+        /// <summary>how many places loadedtwice() read as volatile</summary>
+        public long vlds;
+        /// <summary>A global place loaded by a `mov` of its own while the value of an earlier load of it in the same block still stands in that load's register, with nothing between that writes memory: the compiler read it again although the
+        /// value was there.  The optimizer's value numbering joins two reads of a place nobody writes in between, and the allocator never reloads a value that a register still holds (NColExtraLoad 100c9bc0 loads only a value without a register);
+        /// a volatile read keeps its own load (MscConvertVolatileOps 100974a0, Volatilize 10099400: ch12 12.4, 12.8).  All reads of the place are volatile then.  Probe runs/low/claude/leafold/vo.cpp v1.  A fence ends the stretch; `_ReadWriteBarrier`
+        /// leaves no instruction and gives the same bytes as a volatile place (review 8, runs/low/review8/vl.cpp vl1): the text with volatile is exact for the function, but the place is not volatile elsewhere.  Option vld: "0" off</summary>
+        void loadedtwice() {
+            vlds = 0; if (opts.Get("vld") == "0") return; var K = new HashSet<long>();
+            foreach (var b in fn.blocks) {
+                var seen = new Dictionary<(long, long), (long k, string r)>();
+                for (long k = b.start; k < b.end; k++) {
+                    var x = ins[k]; bool mov = x.mn == "mov" && x.ops.Count == 2 && x.ops[0].k == "r" && x.ops[1].k == "m" && x.ops[1].target is long;
+                    if (mov) { var key = (x.ops[1].target!.Value, x.ops[1].w); if (seen.TryGetValue(key, out var f) && ins[f.k].ops[0].reg == f.r) K.Add(key.Item1); else seen[key] = (k, x.ops[0].reg!); }
+                    bool store = x.mn == "call" || x.@lock || x.rep || x.mn is "xchg" or "cmpxchg" or "xadd" or "movs" or "stos" or "mfence" or "lfence" or "sfence" || x.ops.Count > 0 && x.ops[0].k == "m" && x.mn is not ("cmp" or "test" or "bt" or "prefetchnta" or "prefetcht0" or "prefetcht1" or "prefetcht2" or "prefetchw" or "lea" or "nop");
+                    if (store) { seen.Clear(); continue; }
+                    foreach (var r in written(x)) foreach (var q in seen.Where(q => q.Value.r == r && q.Value.k != k).Select(q => q.Key).ToList()) seen.Remove(q);
+                }
+            }
+            if (Environment.GetEnvironmentVariable("RC_WHY") == "vld") { Console.Error.WriteLine($"vld {addr} {string.Join(",", K.Select(q => q.ToString("x")))}"); foreach (var s in sts()) foreach (var n in s.nodes()) if (n.op == "m") Console.Error.WriteLine($"  m {s.kind} va {n.mem.va:x} T {n.T}"); }
+            if (K.Count == 0) return;
+            foreach (var s in sts().ToList()) foreach (var n in s.nodes().ToList()) if (n is { op: "m" } && n.mem.va is long va && K.Contains(va) && !(s.kind == "store" && ReferenceEquals(n, s.dn))) { n.set(new N("vol", [n.copy()], n.T)); vlds++; }
+        }
         /// <summary>`test [p+C],1; jne X; .. test [p+C],1; jne Y` with no store and no call in between: two loads of one place are one value in the sweep, and the second test of it goes (GoptConstantFoldCompareBlk 101119f0, still()).  Only a volatile place is read and tested again.
         /// All reads of this place in the function are volatile then.  Option vtwo: "1" on; off by default, met in one function only (0x1403bf440)</summary>
         // probe: runs/low/claude/pr/g8.py (0x1403bf440)
