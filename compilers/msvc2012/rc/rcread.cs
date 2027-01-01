@@ -1750,6 +1750,7 @@ public static partial class rcread {
         if (rcloop.WHY) rcloop.FOR.Value = L.addr;
         if (O.Get("block") != "0" && (t.Contains("__stos") || t.Contains("FUN_"))) { rcloop.EXTENDED.Value = L.fillsign; t = rcloop.blocks(new Src(t)).text(); }       // loops given to one block operation
         if (O.Get("walk") != "0" && (t.Contains("while (") || t.Contains("do {"))) t = rcloop.walked(new Src(t)).text();
+        if (O.Get("red") != "0" && t.Contains("do {")) { var s1 = new Src(t); var s2 = rcloop.sums(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // the rest of an unrolled sum (LurUnrollReduction 1016ff90), option red
         if (lp != "0" && O.Get("loopix") != "0" && t.Contains("do {")) t = rcloop.natural(new Src(t), w => w == "vec" ? L.fn.packed && L.opts.Get("unr") != "0" : (w == "size" ? O.Get("lp_size") == "1" : O.Get("lp_" + w) != "0") && !(lp is "c" or "p" && w == "elem") && !(lp == "p" && w == "move")).text();     // "c": the constant stays in the stepped address
         if (ix != "0" && O.Get("idx") != "0" && t.Contains("do {")) t = rcloop.indexed(new Src(t)).text();
         if (O.Get("elem") != "0" && t.Contains("while (")) t = rcloop.elements(new Src(t)).text();

@@ -649,6 +649,15 @@ public static partial class rcloop {
         bool drop = x.own && q.G is not null;
         Lst<Nd> front = [], top = [], tail = q.L.Cut(q.i + 1);
         var (GL, _) = q.G ?? (q.L, 0); long gx = q.G is null ? -1 : q.G.Value.i;
+        // without its guard the starts run on the way that skips the loop too: a variable set in front of the loop inside the guard (the index's start among them) that the code behind the guard reads would lose the value
+        // it had there (review 8, runs/low/review8/lq.cpp: `i = a1; if (n > 0) { i = 0; do .. } f(i)` became f(0) for n <= 0); then the guard stays
+        if (drop && gx >= 0) {
+            var setin = new Set<string>(rcalt.lines(new(q.L.Cut(0, q.i))).Select(l => rcread.DEF.match(l)?.g(1)).Where(v => v is not null).Select(v => v!)); setin.Add(iv);
+            // a read anywhere outside the guard counts, also in front of it inside an enclosing loop or behind an enclosing block (review 9, runs/low/review9/gd.cpp g1, g2); a plain assignment that does not read it does not
+            var all = rcalt.lines(t).ToList(); var inG = rcalt.lines(new([GL[(int)gx]])).ToList();
+            bool readOutside(string v) { var rx = word(v); int n = all.Count(l => rx.Has(l) && !(rcread.DEF.match(l) is { } dm && dm.g(1) == v && !rx.Has(dm.g(2)))); int m = inG.Count(l => rx.Has(l) && !(rcread.DEF.match(l) is { } dm && dm.g(1) == v && !rx.Has(dm.g(2)))); return n > m; }
+            if (setin.Any(readOutside)) { why = "start read outside the guard"; return null; }
+        }
         Lst<Nd> late = [];
         if (drop && skipped) (late, tail) = (tail, []);
         else if (drop && !copied) {
@@ -711,7 +720,10 @@ public static partial class rcloop {
                 }, y);
             return y;
         }
-        bool stay = !made && word1.Count == 0 && twin.Count == 0;                          // nothing else is written with the index: its step keeps its place (`while (n--)`: at the top)
+        // a variable that goes into the index (its 8-byte twin) and is read behind the index's own step had the value of the index BEFORE that step there: the scheduler moved the step up (the twin's
+        // access was corrected by its displacement, SchmdBreakDep 100e5fa0), so the step goes to the end (review 8 note, runs/low/claude/leafold/ul.cpp k1: the store landed in a[i + 1])
+        bool lateuse = W.TryGet(iv, out var wiv) && sub.Count > 0 && enumerate(n0b).Any(y => y.Item1 > wiv.j && rcalt.lines(new([y.Item2])).Any(z => sub.Any(g => word(g).Has(z))));
+        bool stay = !made && word1.Count == 0 && twin.Count == 0 && !lateuse;                          // nothing else is written with the index: its step keeps its place (`while (n--)`: at the top)
         if (stay) gone.Remove(n0b[q.iv[iv].j]);
         var body = enumerate(n0b).Where(y => !gone.Contains(y.Item2) && !(lead is not null && y.Item1 == 0)).Select(y => (u: y.Item1, n: steps.TryGet(y.Item1, out var y1) ? new Nd(y1) : every(y.Item2, z => w0(z, y.Item1)))).ToLst();
         if (lead is not null) lead = w0(lead, -1);
