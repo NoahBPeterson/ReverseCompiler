@@ -243,6 +243,83 @@ public static partial class rcloop {
             if (WHY) Console.Error.WriteLine($"sums fixed down {S0} x{K} {E0}");
             o.body = new(L.Where(l => l != "").SelectMany(l => l.Split("\n"))); return sumsfixeddown(o);
         }
+        return sumsmodconst(s);
+    }
+
+    static readonly Rx MCEND = re.compile(@"^\} while \((?:\(s8\))?(v\d+) < (\d+)(?:i64)?\);$"), MCREST = re.compile(@"^if \((?:\(s8\))?(v\d+) < (\d+)(?:i64)?\) \{$"),
+        MCIST = re.compile(@"^(v\d+) = (?:\(P\)\(\(s8\)\1 \+ 2i64\)|\1 \+ 2(?:i64)?);$");
+
+    /// <summary>The modulo form of a sum of a known count that none of 4, 3, 2 divides: LurDetermineReductionUnrollAmount 101a0240 (11.222 rule 6) gives 2 copies, LurUnrollModuloDoLoop (11.273)
+    /// writes the loop up to n - 1 and one pass more when i &lt; n, with a sum of its own for the second copy and one for the pass (LurRenameReductions 101ac130, LurFinalReductionCode 101b1120);
+    /// with constant ends the guard `n >= 2` and the limit n - 1 are decided and folded.  Back to `while (i &lt; n) { s += (e(i)); i++; }`; the meet keeps its casts with the other sums as 0.
+    /// Inside a loop every sum and the counter start anew in it; a sum read anywhere but at its start, in its copy and where they meet is refused (review 16).  Probe ur4.cpp m13</summary>
+    public static Src sumsmodconst(Src s) {
+        var B = s.body;
+        for (int d0 = 0; d0 < B.Count; d0++) {
+            if (B[d0] != "do {") continue;
+            int depth = 1, e = d0 + 1; for (; e < B.Count; e++) { if (B[e].EndsWith("{")) depth++; if (B[e] == "}" || B[e].StartsWith("} ")) { depth--; if (depth == 0) break; } }
+            if (e + 3 >= B.Count || MCEND.match(B[e]) is not { } em || MCREST.match(B[e + 1]) is not { } rm || B[e + 3] != "}") continue;
+            string I = em.g(1); long N = long.Parse(rm.g(2));
+            if (rm.g(1) != I || long.Parse(em.g(2)) != N - 1 || N < 3) continue;
+            int outer = around(B, d0);
+            // inside another loop this form came from a source that wrote the two sums itself (review 16: m9.cpp R1 to R6, m5.cpp Q3, m4.cpp P12 lost their matches): not taken
+            if (outer >= 0) continue;
+            var body = Enumerable.Range(d0 + 1, e - d0 - 1).ToList();
+            var ist = body.Where(q => MCIST.match(B[q]) is { } im && im.g(1) == I).ToList(); if (ist.Count != 1) continue; int ik = ist[0];
+            if (body.Any(q => q > ik && word(I).Has(B[q]))) continue;
+            var tmp = new Dictionary<string, string>(); var acc = new List<(string S, string E)>(); bool bad = false;
+            foreach (int q in body) {
+                if (q == ik) continue;
+                string l = B[q];
+                foreach (var (tv, te) in tmp) l = word(tv).sub(_ => "(" + te + ")", l);
+                if (FDACC.match(l) is { } am && !tmp.ContainsKey(am.g(1))) {
+                    string ex = on(am[2]) ? am.g(2) : am.g(3);
+                    if (re.match(@"^\((?:u8|s8|P)\)\(", ex) is not null && pclose(ex, ex.IndexOf(')') + 1) == ex.Length - 1) ex = ex[(ex.IndexOf(')') + 1)..];
+                    acc.Add((am.g(1), ex));
+                }
+                else if (FXSET.match(l) is { } tm && !word(tm.g(1)).Has(tm.g(2))) tmp[tm.g(1)] = tm.g(2);
+                else { bad = true; break; }
+            }
+            if (bad || acc.Count != 2 || acc[0].S == acc[1].S || acc.Any(a => a.S == I)) continue;
+            if (tmp.Keys.Any(tv => Enumerable.Range(0, B.Count).Where(q => q <= d0 || q >= e).Any(q => word(tv).Has(B[q])))) continue;
+            if (FXSET.match(B[e + 2]) is not { } r3) continue; string S3 = r3.g(1), E3 = r3.g(2);
+            if (RDLEAD.match(E3) is { } e3c && E3.StartsWith(e3c.g(1) + "(") && pclose(E3, e3c.g(1).Length) == E3.Length - 1) E3 = E3[e3c.g(1).Length..];
+            var AX = re.compile($@"\(s8\){I} \* (\d+)\)");
+            string shift(string x, long j) => AX.sub(m => $"(s8){I} * {m.g(1)} + {long.Parse(m.g(1)) * j}i64)", x);
+            if (!AX.Has(E3) || word(I).finditer(E3).Count() != AX.finditer(E3).Count()) continue;
+            string nx(string x) {
+                x = sp(kw(s, x));
+                for (string y = ""; y != x;) { y = x; x = re.sub(@"\((E\(v\d+\)|\(s8\)v\d+|v\d+|a\d+)\)", m => m.g(1), x); x = re.sub(@"\((\*\(\w+\*\)\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))\)", m => m.g(1), x); }
+                return string.Join("+", nterms(x) ?? new List<string> { x });
+            }
+            int first = nx(acc[0].E) == nx(E3) && nx(acc[1].E) == nx(shift(E3, 1)) ? 0 : nx(acc[1].E) == nx(E3) && nx(acc[0].E) == nx(shift(E3, 1)) ? 1 : -1;
+            if (first < 0) continue;
+            string S1 = acc[first].S, S2 = acc[1 - first].S; if (S3 == S1 || S3 == S2) continue;
+            var sums = new[] { S1, S2, S3 };
+            // no sum read in the copies' elements or the pass's
+            if (sums.Any(v => acc.Any(a => word(v).Has(a.E)) || word(v).Has(E3))) continue;
+            static bool zero(string x) => bare(x).TrimEnd('i', '6', '4', 'u').TrimEnd('u') == "0";
+            int lo = outer >= 0 ? outer + 1 : 0;        // inside a loop: started anew in it
+            bool zeroed(string v) { var D = Enumerable.Range(0, B.Count).Where(q => FXSET.match(B[q]) is { } qm && qm.g(1) == v).ToList(); var outside = D.Where(q => q < d0 || q > e + 3).ToList(); return outside.Count == 1 && outside[0] < d0 && outside[0] >= lo && zero(FXSET.match(B[outside[0]])!.g(2)); }
+            if (!sums.All(zeroed) || !zeroed(I)) continue;
+            // in front of the loop a sum is read only where it is set to 0
+            if (sums.Any(v => Enumerable.Range(0, d0).Any(q => word(v).Has(B[q]) && !(FXSET.match(B[q]) is { } qm && qm.g(1) == v && zero(qm.g(2)))))) continue;
+            int meet = Enumerable.Range(e + 4, B.Count - e - 4).FirstOrDefault(q => sums.Any(v => word(v).Has(B[q])), -1); if (meet < 0) continue;
+            if (!sums.All(v => word(v).finditer(B[meet]).Count() == 1) || sums.Any(v => Enumerable.Range(e + 4, B.Count - e - 4).Any(q => q != meet && word(v).Has(B[q])))) continue;
+            if (Enumerable.Range(e + 4, B.Count - e - 4).Any(q => word(I).Has(B[q]))) continue;
+            // the meet must add the three: each stands as a term of a sum (with casts) at the top
+            string X2 = B[meet]; string rest = bare(X2.Contains(" = ") ? X2[(X2.IndexOf(" = ") + 3)..] : X2.StartsWith("return ") ? X2[7..] : "!").TrimEnd(';').Replace("+", "");
+            foreach (var v in sums) { int at0 = rest.IndexOf(v, StringComparison.Ordinal); if (at0 < 0) { rest = "!"; break; } rest = rest.Remove(at0, v.Length); }
+            if (rest.Trim('(', ')') != "") continue;
+            var o = s.copy(); var L = o.body;
+            for (int q = d0; q <= e + 3; q++) L[q] = "";
+            string step = B[ik].Contains("(P)") ? $"{I} = (P)((s8){I} + 1i64);" : $"{I} = {I} + 1;";
+            L[d0] = $"while ((s8){I} < {N}i64) {{\n{S1} = {S1} + ({E3});\n{step}\n}}";
+            L[meet] = word(S3).sub(_ => "0", word(S2).sub(_ => "0", B[meet]));
+            foreach (var v in new[] { S2, S3 }.Concat(tmp.Keys).Distinct()) { o.decl = new(o.decl.Where(x => !re.compile($@"\b{v};$").Has(x.Strip()))); for (int q = 0; q < L.Count; q++) if (FXSET.match(L[q]) is { } dm && dm.g(1) == v) L[q] = ""; }
+            if (WHY) Console.Error.WriteLine($"sums modulo {S1} {N} {E3}");
+            o.body = new(L.Where(l => l != "").SelectMany(l => l.Split("\n"))); return sumsmodconst(o);
+        }
         return s;
     }
 }
