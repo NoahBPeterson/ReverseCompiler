@@ -12,11 +12,8 @@ public static class BackChain {
     /// <summary>Undo ToBytes steps 4..8 (EncodeAndRelated + PreEncode + FinalFlowOpts + CodegenFinish + PostCodegenFlowOpts).</summary>
     public static void undoTail(Mem m) {
         EncodeBack.back(m);
-        LoFinalRunAtEndBack.back(m);
-        ScheduleBack.back(m);
-        MscCleanBack.back(m);
-        MdmOptimizePrologBack.back(m);
-        LateGlobalOptimizeBack.back(m);
+        // the late steps with the choice of BackLate: the old sequence, and where its replay does not give the list back, another input of LateGlobalOptimize that does
+        BackLate.back(m);
     }
 
     /// <summary>Normalize epilogues after undoTail so FrameBack sees the single exit.prev == 0x82 epilogue expected after dop2_CodegenUpdate.</summary>

@@ -7,7 +7,7 @@ public static class TailBehindFrame { public const long at = 0x10091c10; public 
 /// <summary>TailBehindFrame with backward steps applied before re-running passes 4..8.</summary>
 public static class TailBehindFrameBack {
     public const long at = 0x10091c10; public const string until = "dop2_EncodeAndRelated"; public const bool chain = true;
-    public static void run(Mem m) { ToBytes.from(m, 4, 8); LoFinalRunAtEndBack.back(m); ScheduleBack.back(m); MscCleanBack.back(m); MdmOptimizePrologBack.back(m); LateGlobalOptimizeBack.back(m); ToBytes.from(m, 4, 8); }
+    public static void run(Mem m) { ToBytes.from(m, 4, 8); BackLate.back(m); ToBytes.from(m, 4, 8); }
 }
 /// <summary>the same without the first flow steps: from the final lowering on</summary>
 public static class TailFromFinish { public const long at = 0x10091c90; public const string until = "dop2_EncodeAndRelated"; public const bool chain = true; public static void run(Mem m) => ToBytes.from(m, 5, 8); }
@@ -123,7 +123,7 @@ public static class MdmOptimizePrologBack {
 }
 
 /// <summary>LateGlobalOptimize 1007bac0 backwards: undo LgoTrackZero.zeroed (inserted `xorps` + implicit full XMM second source on scalar conversions/roots).</summary>
-public static class LateGlobalOptimizeBack {
+public static partial class LateGlobalOptimizeBack {
     static bool isZeroConv(long op) => op is 0x65 or 0x66 or 0x67 or 0x68 or 0x296 or 0x297 or 0x414 or 0x415 or 0x416 or 0x417 or 0x41a or 0x41b;
     public static void back(Mem m) {
         for (var x = m.first.next; !x.no && x != m.last; x = x.next) {
