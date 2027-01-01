@@ -283,6 +283,9 @@ public static partial class rcloop {
             if (bad || acc.Count != 2 || acc[0].S == acc[1].S || acc.Any(a => a.S == I)) continue;
             if (tmp.Keys.Any(tv => Enumerable.Range(0, B.Count).Where(q => q <= d0 || q >= e).Any(q => word(tv).Has(B[q])))) continue;
             if (FXSET.match(B[e + 2]) is not { } r3) continue; string S3 = r3.g(1), E3 = r3.g(2);
+            // the pass may add to a sum that already holds a value set once in front (the packed part of a vectorized loop in front of its rest: probe ur2.cpp u12): `r = r + e(i)`
+            bool carried = E3.StartsWith(S3 + " + ") && !word(S3).Has(E3[(S3.Length + 3)..]);
+            if (carried) E3 = E3[(S3.Length + 3)..];
             if (RDLEAD.match(E3) is { } e3c && E3.StartsWith(e3c.g(1) + "(") && pclose(E3, e3c.g(1).Length) == E3.Length - 1) E3 = E3[e3c.g(1).Length..];
             var AX = re.compile($@"\(s8\){I} \* (\d+)\)");
             string shift(string x, long j) => AX.sub(m => $"(s8){I} * {m.g(1)} + {long.Parse(m.g(1)) * j}i64)", x);
@@ -301,10 +304,32 @@ public static partial class rcloop {
             static bool zero(string x) => bare(x).TrimEnd('i', '6', '4', 'u').TrimEnd('u') == "0";
             int lo = outer >= 0 ? outer + 1 : 0;        // inside a loop: started anew in it
             bool zeroed(string v) { var D = Enumerable.Range(0, B.Count).Where(q => FXSET.match(B[q]) is { } qm && qm.g(1) == v).ToList(); var outside = D.Where(q => q < d0 || q > e + 3).ToList(); return outside.Count == 1 && outside[0] < d0 && outside[0] >= lo && zero(FXSET.match(B[outside[0]])!.g(2)); }
-            if (!sums.All(zeroed) || !zeroed(I)) continue;
-            // in front of the loop a sum is read only where it is set to 0
-            if (sums.Any(v => Enumerable.Range(0, d0).Any(q => word(v).Has(B[q]) && !(FXSET.match(B[q]) is { } qm && qm.g(1) == v && zero(qm.g(2)))))) continue;
+            // the counter starts at a constant (0, or where a packed part in front stopped); with a carried pass the third sum starts with its value, set once in front
+            bool once(string v, bool constant) { var D = Enumerable.Range(0, B.Count).Where(q => FXSET.match(B[q]) is { } qm && qm.g(1) == v).ToList(); var outside = D.Where(q => q < d0 || q > e + 3).ToList(); return outside.Count == 1 && outside[0] < d0 && outside[0] >= lo && (!constant || re.match(@"^(?:\(\w+\))*\d+(?:u?i64)?$", FXSET.match(B[outside[0]])!.g(2)) is not null); }
+            // a carried third sum: set once in front (its meet behind the loop adds to it again)
+            bool oncefront(string v) => Enumerable.Range(lo, d0 - lo).Count(q => FXSET.match(B[q]) is { } qm && qm.g(1) == v) == 1 && Enumerable.Range(0, lo).All(q => !(FXSET.match(B[q]) is { } qm && qm.g(1) == v));
+            if (!zeroed(S1) || !zeroed(S2) || !(carried ? oncefront(S3) : zeroed(S3)) || !(zeroed(I) || carried && once(I, true))) continue;
+            // the do loop runs at least once: a counter that starts at n - 1 or behind it would make the while loop skip a pass (review 18, by reading)
+            if (carried && Enumerable.Range(0, d0).Where(q => B[q].StartsWith(I + " = ")).Select(q => re.match(@"(\d+)(?:u?i64)?;$", B[q])).LastOrDefault() is { } cs0 && long.Parse(cs0.g(1)) >= N - 1) continue;
+            // in front of the loop a sum is read only where it is set
+            if (sums.Any(v => Enumerable.Range(0, d0).Any(q => word(v).Has(B[q]) && !(FXSET.match(B[q]) is { } qm && qm.g(1) == v && !word(v).Has(qm.g(2)))))) continue;
             int meet = Enumerable.Range(e + 4, B.Count - e - 4).FirstOrDefault(q => sums.Any(v => word(v).Has(B[q])), -1); if (meet < 0) continue;
+            if (carried) {
+                // the meet adds the two copies' sums to the third: `r = r + (w + s)`; r is read on behind it
+                if (RJACC.match(B[meet]) is not { } cm || cm.g(1) != S3 || bare(cm.g(2) ?? "").Replace("+", "") is var t2 && !(t2 == S1 + S2 || t2 == S2 + S1)) continue;
+                if (new[] { S1, S2 }.Any(v => Enumerable.Range(e + 4, B.Count - e - 4).Any(q => q != meet && word(v).Has(B[q])))) continue;
+                if (Enumerable.Range(e + 4, B.Count - e - 4).Any(q => word(I).Has(B[q]))) continue;
+                var oc = s.copy(); var LC = oc.body;
+                for (int q = d0; q <= e + 3; q++) LC[q] = "";
+                string stepc = B[ik].Contains("(P)") ? $"{I} = (P)((s8){I} + 1i64);" : $"{I} = {I} + 1;";
+                LC[d0] = $"while ((s8){I} < {N}i64) {{\n{S3} = {S3} + ({E3});\n{stepc}\n}}";
+                LC[meet] = "";
+                foreach (var v in new[] { S1, S2 }.Concat(tmp.Keys).Distinct()) { oc.decl = new(oc.decl.Where(x => !re.compile($@"\b{v};$").Has(x.Strip()))); for (int q = 0; q < LC.Count; q++) if (FXSET.match(LC[q]) is { } dm && dm.g(1) == v) LC[q] = ""; }
+                if (WHY) Console.Error.WriteLine($"sums modulo carried {S3} {N} {E3}");
+                oc.body = new(LC.Where(l => l != "").SelectMany(l => l.Split("\n")));
+                // only together with the packed part in front (review 18: the rest alone as one loop is unrolled or vectorized again by the compiler, rows grow)
+                var done = sumsmodconst(oc); var pp = packedprefix(done); if (ReferenceEquals(pp, done)) continue; return pp;
+            }
             if (!sums.All(v => word(v).finditer(B[meet]).Count() == 1) || sums.Any(v => Enumerable.Range(e + 4, B.Count - e - 4).Any(q => q != meet && word(v).Has(B[q])))) continue;
             if (Enumerable.Range(e + 4, B.Count - e - 4).Any(q => word(I).Has(B[q]))) continue;
             // the meet must add the three: each stands as a term of a sum (with casts) at the top
@@ -322,4 +347,45 @@ public static partial class rcloop {
         }
         return s;
     }
+
+    /// <summary>The packed part of a vectorized sum of a known count in front of its scalar rest (LOOP_StripMine 101a6a10, 09B.35: the packed loop for the first elements, the copy for the
+    /// rest; with a known count the packed loop is unrolled completely): 16-byte loads of the array at 0, 16, .. added, the lanes added together into the rest's sum, and the rest's counter
+    /// starting behind them.  Plain 4-byte elements only (`_mm_add_epi32` of `_mm_loadu_si128`): the packed sum of elements 0 .. 4k - 1.  Back to the sum starting at 0 and the counter at 0.
+    /// The routine that writes the adding of the lanes: not verified in the code.  Probe runs/low/claude/leafold/ur2.cpp u12</summary>
+    static Src packedprefix(Src s) {
+        var B = s.body;
+        var HS = re.compile(@"^(v\d+) = \(s4\)_mm_cvtsi128_si32\(_mm_add_epi32\((v\d+), _mm_srli_si128\(\2, \(int\)4\)\)\);$");
+        for (int h = 0; h < B.Count; h++) {
+            if (HS.match(B[h]) is not { } hm) continue; string S = hm.g(1), V5 = hm.g(2);
+            var d5 = Enumerable.Range(0, h).Where(q => B[q].StartsWith(V5 + " = ")).ToList(); if (d5.Count != 1) continue;
+            var m5 = re.match($@"^{V5} = _mm_add_epi32\((v\d+), _mm_srli_si128\(\1, \(int\)8\)\);$", B[d5[0]]); if (m5 is null) continue; string V4 = m5.g(1);
+            var d4 = Enumerable.Range(0, d5[0]).Where(q => B[q].StartsWith(V4 + " = ")).ToList(); if (d4.Count != 1) continue;
+            string t4 = B[d4[0]][(V4.Length + 3)..^1];
+            // the tree: only adds, zeros and loads of one base at offsets 0, 16, ..
+            var LD = re.compile(@"_mm_loadu_si128\(\(__m128i const\*\)(?:\(\(s8\)(a\d+) \+ (\d+)i64\)|\(s8\)(a\d+))\)");
+            string rest = LD.sub(_ => "L", t4).Replace("_mm_setzero_si128()", "Z").Replace("_mm_add_epi32", "").Replace(" ", "").Replace(",", "").Replace("(", "").Replace(")", "");
+            if (rest.Trim('L', 'Z') != "" || !rest.Contains('L')) continue;
+            var offs = LD.finditer(t4).Select(m => (b: on(m[1]) ? m.g(1) : m.g(3), o: on(m[2]) ? long.Parse(m.g(2)) : 0)).ToList();
+            if (offs.Select(x => x.b).Distinct().Count() != 1) continue; string bas = offs[0].b;
+            var os = offs.Select(x => x.o).OrderBy(x => x).ToList(); if (!os.SequenceEqual(Enumerable.Range(0, os.Count).Select(k => 16L * k))) continue;
+            long first = 4L * os.Count;
+            // behind it the one loop over the rest: its counter starts at `first`, its element is the 4-byte element of the same base
+            int w = Enumerable.Range(h + 1, B.Count - h - 1).FirstOrDefault(q => B[q].StartsWith("while ("), -1); if (w < 0 || w + 3 >= B.Count) continue;
+            var wm = re.match(@"^while \(\(s8\)(v\d+) < (\d+)i64\) \{$", B[w]); if (wm is null) continue; string I = wm.g(1);
+            if (B[w + 1] != $"{S} = {S} + (*(s4*)((s8){bas} + (s8){I} * 4));" || !B[w + 2].StartsWith(I + " = ") || B[w + 3] != "}") continue;
+            var di = Enumerable.Range(0, w).Where(q => B[q].StartsWith(I + " = ")).ToList(); if (di.Count != 1) continue;
+            if (re.match(@"^(?:\(\w+\))*(\d+)(?:u?i64)?$", B[di[0]][(I.Length + 3)..^1]) is not { } im || long.Parse(im.g(1)) != first) continue;
+            if (new[] { V4, V5 }.Any(v => Enumerable.Range(0, B.Count).Any(q => q != d4[0] && q != d5[0] && q != h && word(v).Has(B[q])))) continue;
+            // between the packed loads and the loop only plain sets of variables: a store or a call there would come in front of the loop's reads (review 18, by reading)
+            if (Enumerable.Range(d4[0] + 1, w - d4[0] - 1).Any(q => !(re.match(@"^v\d+ = ", B[q]) is not null && !B[q].Contains("FUN_") && !B[q].Contains("__") ))) continue;
+            var o = s.copy(); var L = o.body;
+            // the start's constant alone is set to 0 (review 18: a text replace over the line also changed `v8` and `(s8)`)
+            L[h] = $"{S} = 0;"; L[d4[0]] = ""; L[d5[0]] = ""; L[di[0]] = re.sub($@"\b{im.g(1)}(u?i64)?;$", m => "0" + (on(m[1]) ? m.g(1) : "") + ";", B[di[0]]);
+            foreach (var v in new[] { V4, V5 }) o.decl = new(o.decl.Where(x => !re.compile($@"\b{v};$").Has(x.Strip())));
+            if (WHY) Console.Error.WriteLine($"packed prefix {S} {first}");
+            o.body = new(L.Where(l => l != "")); return o;
+        }
+        return s;
+    }
+
 }
