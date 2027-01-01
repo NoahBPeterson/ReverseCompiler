@@ -183,7 +183,7 @@ public static partial class rcloop {
             foreach (var t in body.Select(k => RDSET.match(B[k])?.g(1)).Where(t => t is not null && t != S1 && t != S2 && t != I).Concat(rtemps.Keys)) o.decl = new(o.decl.Where(x => !re.compile($@"\b{t};$").Has(x.Strip())));
             o.body = new(L.Where(l => l != "").SelectMany(l => l.Split("\n"))); return sums(o);
         }
-        return sumsjoined(sumsdown(s));
+        return sumsfixed(sumsjoined(sumsdown(s)));
     }
     static readonly Rx RDPINIT = re.compile(@"^(v\d+) = \(P\)\(\(s8\)(\w+) \+ (.+) \* (\d+)\);$"), RDCNT = re.compile(@"^(v\d+) = \(P\)\(s8\)\(\(\(u8\)(.+) \+ 18446744073709551614ui64 >> 1\) \+ 1ui64\);$"),
         RDREST = re.compile(@"^(v\d+) = \(u8\)\(\(s8\)(v\d+) \+ \(s8\)\2\);$"), RDLD0 = re.compile(@"^(v\d+) = \1 \+ (\*\((\w+)\*\)\(s8\)(v\d+));$"), RDLD1 = re.compile(@"^(v\d+) = \1 \+ \*\((\w+)\*\)\(\(s8\)(v\d+) \+ (\d+)i64\);$"),

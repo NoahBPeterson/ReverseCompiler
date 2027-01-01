@@ -1,0 +1,248 @@
+using System; using System.Linq; using System.Collections.Generic;
+
+/// <summary>rcloop: the fixed form of an unrolled sum.  LurDetermineReductionUnrollAmount 101a0240 (ch11b 11.222) gives a sum loop with a known count above the complete limit the first
+/// of 4, 3, 2 copies that divides the count; LurUnrollDoFixedAmount 10173b60 (11.274) writes the K copies into one body that steps the counter by K, and LurUnrollReduction 1016ff90 with
+/// LurRenameReductions 101ac130 (11.281, fixed form) gives every copy but the first a sum of its own, set to 0 at the end of the pad, and adds them to the first one behind the loop
+/// (LurFinalReductionCode 101b1120): `s = 0; w = 0; i = 0; do { s += e(i); w += e(i + 1); i += 2; } while (i &lt; N); .. s + w`.  A pointer the loop steps (LoptStrengthReduce 1015e900) steps by
+/// K elements, copy j reads it j elements further on.  Back to one loop over e(i) that steps the counter by 1 and the pointer by one element.  Probe runs/low/claude/leafold/ur2.cpp u14</summary>
+public static partial class rcloop {
+    static readonly Rx FXEND = re.compile(@"^\} while \((v\d+) < (\d+)\);$"), FXIST = re.compile(@"^(v\d+) = \1 \+ ([234]);$"), FXPST = re.compile(@"^(\w+) = \(P\)\(\(s8\)\1 \+ (\d+)i64\);$"),
+        FXACC = re.compile(@"^(v\d+) = \1 \+ (.+);$"), FXSET = re.compile(@"^(v\d+) = (.+);$");
+
+    /// <summary>a loop around the statement at k (a `do`, `while` or `for` block): a pointer or value the inner loop steps goes on over the passes of the outer one unless it is set anew
+    /// inside it, which the rules below must see (review 15, finding 1: the inner loop read the same first row in every outer pass).
+    /// The index of the nearest loop header around k, -1 when there is none.  A value set anew inside that loop in front of the inner one starts again in every outer pass and is safe</summary>
+    static int around(Lst<string> B, int k) {
+        for (int q = k - 1, d = 0; q >= 0; q--) {
+            if (B[q] == "}" || B[q].StartsWith("} ")) d++;
+            if (B[q].EndsWith("{")) { if (d == 0) { if (B[q] == "do {" || B[q].StartsWith("while (") || B[q].StartsWith("for (")) return q; } else d--; }
+        }
+        return -1;
+    }
+
+    public static Src sumsfixed(Src s) {
+        var B = s.body;
+        for (int d0 = 0; d0 < B.Count; d0++) {
+            if (B[d0] != "do {") continue;
+            int depth = 1, e = d0 + 1; for (; e < B.Count; e++) { if (B[e].EndsWith("{")) depth++; if (B[e] == "}" || B[e].StartsWith("} ")) { depth--; if (depth == 0) break; } }
+            if (e >= B.Count || FXEND.match(B[e]) is not { } em) continue;
+            int outer = around(B, d0);
+            string I = em.g(1); long N = long.Parse(em.g(2));
+            var body = Enumerable.Range(d0 + 1, e - d0 - 1).ToList();
+            var ist = body.Where(q => FXIST.match(B[q]) is { } im && im.g(1) == I).ToList(); if (ist.Count != 1) continue;
+            int ik = ist[0]; long K = long.Parse(FXIST.match(B[ik])!.g(2)); if (N % K != 0) continue;
+            // at most one stepped pointer, stepped by K elements
+            var pst = body.Where(q => FXPST.match(B[q]) is not null).ToList(); if (pst.Count > 1) continue;
+            string? P = pst.Count == 1 ? FXPST.match(B[pst[0]])!.g(1) : null; long pstep = pst.Count == 1 ? long.Parse(FXPST.match(B[pst[0]])!.g(2)) : 0;
+            if (P is not null && pstep % K != 0) continue; long SZ = P is null ? 0 : pstep / K;
+            // inside a loop the counter must start anew in it; a pointer that goes on over the outer passes keeps its step (only a parameter that starts anew could become `a[i]`)
+            bool fresh(string v) => Enumerable.Range(outer + 1, d0 - outer - 1).Any(q => B[q].StartsWith(v + " = "));
+            if (outer >= 0 && !fresh(I)) continue;
+            // the lines behind a step read the stepped value: the access through p corrected by the step, the counter as i - K
+            var PO = P is null ? null : re.compile($@"\(s8\){P}(?: \+ (-?\d+)i64)?\)");
+            string fix(string l, int q) {
+                if (P is not null && q > pst[0]) l = PO!.sub(m => { long o = (on(m[1]) ? long.Parse(m.g(1)) : 0) + pstep; return o == 0 ? $"(s8){P})" : $"(s8){P} + {o}i64)"; }, l);
+                if (q > ik) l = word(I).sub(_ => $"({I} - {K})", l);
+                return l;
+            }
+            var tmp = new Dictionary<string, string>(); var acc = new List<(string S, string E)>(); bool bad = false;
+            foreach (int q in body) {
+                if (q == ik || P is not null && q == pst[0]) continue;
+                string l = fix(B[q], q);
+                foreach (var (tv, te) in tmp) l = word(tv).sub(_ => "(" + te + ")", l);
+                if (FXACC.match(l) is { } am && !tmp.ContainsKey(am.g(1))) acc.Add((am.g(1), am.g(2)));
+                else if (FXSET.match(l) is { } tm && !word(tm.g(1)).Has(tm.g(2))) tmp[tm.g(1)] = tm.g(2);
+                else { bad = true; break; }
+            }
+            if (bad || acc.Count != K || acc.Select(a => a.S).Distinct().Count() != K || acc.Any(a => a.S == I || a.S == P)) continue;
+            if (tmp.Keys.Any(tv => Enumerable.Range(0, B.Count).Where(q => q <= d0 || q >= e).Any(q => word(tv).Has(B[q])))) continue;
+            // the element of copy j: the one of copy 0 with the counter j further and the pointer j elements further
+            var PA = P is null ? null : re.compile($@"\*\((\w+)\*\)(?:\(s8\){P}\b|\(\(s8\){P}(?: \+ (-?\d+)i64)\))");
+            string shift(string x, long j) {
+                if (j == 0) return x;
+                x = word(I).sub(_ => $"({I} + {j})", x);
+                if (P is not null) x = PA!.sub(m => { long o = (on(m[2]) ? long.Parse(m.g(2)) : 0) + j * SZ; return o == 0 ? $"*({m.g(1)}*)(s8){P}" : $"*({m.g(1)}*)((s8){P} + {o}i64)"; }, x);
+                return x;
+            }
+            string nx(string x) {
+                x = sp(kw(s, x));
+                for (string y = ""; y != x;) { y = x; x = re.sub(@"\((E\(v\d+\)|\(s8\)v\d+|v\d+)\)", m => m.g(1), x); x = re.sub(@"\((\*\(\w+\*\)\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))\)", m => m.g(1), x); }
+                return string.Join("+", nterms(x) ?? new List<string> { x });
+            }
+            // which sum is copy 0, and the order of the others
+            int first = -1; var order = new int[K];
+            for (int c = 0; c < K && first < 0; c++) {
+                var used = new HashSet<int> { c }; bool all = true; order[0] = c;
+                for (long j = 1; j < K && all; j++) {
+                    int hit = Enumerable.Range(0, (int)K).FirstOrDefault(x => !used.Contains(x) && nx(acc[x].E) == nx(shift(acc[c].E, j)), -1);
+                    if (hit < 0) all = false; else { used.Add(hit); order[j] = hit; }
+                }
+                if (all) first = c;
+            }
+            if (first < 0) { if (WHY) Console.Error.WriteLine($"sums fixed refused: {string.Join(" | ", acc.Select(a => nx(a.E)))}"); continue; }
+            string S0 = acc[first].S; var others = acc.Select(a => a.S).Where(v => v != S0).ToList();
+            // every sum and the counter start at 0 in front of the loop and nowhere else; the sums meet once behind it
+            static bool zero(string x) => bare(x).TrimEnd('i', '6', '4', 'u').TrimEnd('u') == "0";
+            bool zeroed(string v) { var D = Enumerable.Range(0, B.Count).Where(q => FXSET.match(B[q]) is { } qm && qm.g(1) == v).ToList(); var outside = D.Where(q => q < d0 || q > e).ToList(); return outside.Count == 1 && outside[0] < d0 && zero(FXSET.match(B[outside[0]])!.g(2)); }
+            if (!acc.All(a => zeroed(a.S)) || !zeroed(I)) continue;
+            int meet = Enumerable.Range(e + 1, B.Count - e - 1).FirstOrDefault(q => acc.Any(a => word(a.S).Has(B[q])), -1); if (meet < 0) continue;
+            string ml = B[meet]; string head = ml.StartsWith("return ") ? "return " : FXSET.match(ml) is { } mm ? mm.g(1) + " = " : ""; if (head == "" || !ml.EndsWith(";")) continue;
+            string X = ml[head.Length..^1]; string rest = bare(X).Replace("+", ""); foreach (var v in acc.Select(a => a.S)) { int at0 = rest.IndexOf(v, StringComparison.Ordinal); if (at0 < 0) { rest = "!"; break; } rest = rest.Remove(at0, v.Length); }
+            if (rest.Trim('(', ')') != "" || acc.Any(a => Enumerable.Range(e + 1, B.Count - e - 1).Any(q => q != meet && word(a.S).Has(B[q])))) continue;
+            if (Enumerable.Range(e + 1, B.Count - e - 1).Any(q => word(I).Has(B[q]))) continue;        // the counter's last value is read behind the loop: K steps there
+            string lead = RDLEAD.match(X) is { } ld ? ld.g(1) : "";
+            var o = s.copy(); var L = o.body;
+            for (int q = d0 + 1; q < e; q++) L[q] = "";
+            // a parameter the loop steps and nothing reads behind it was the base of `p[i]`: LoptStrengthReduce 1015e900 made the stepped pointer of the index's product, so the access goes
+            // back to base + i * size and the step goes (the counter started at 0)
+            string E0 = acc[first].E; bool indexed = false;
+            if (P is not null && re.match(@"^a\d+$", P) is not null && outer < 0 && !Enumerable.Range(e + 1, B.Count - e - 1).Any(q => word(P).Has(B[q])) && zero(FXSET.match(B[Enumerable.Range(0, d0).Last(q => FXSET.match(B[q]) is { } zq && zq.g(1) == I)])!.g(2))) {
+                E0 = PA!.sub(m => { long off = on(m[2]) ? long.Parse(m.g(2)) : 0; return $"*({m.g(1)}*)((s8){P} + (s8){I} * {SZ}" + (off == 0 ? "" : $" + {off}i64") + ")"; }, E0);
+                indexed = true;
+            }
+            L[d0 + 1] = $"{S0} = {S0} + {E0};" + (P is null || indexed ? "" : $"\n{P} = (P)((s8){P} + {SZ}i64);") + $"\n{I} = {I} + 1;";
+            L[meet] = head + lead + S0 + ";";
+            // the loop was unrolled, so it had the copied first test in front (LurClassifyLoop 10088700 rule 4: a loop without flag 2, a `do` loop, gets class 0xf and is never
+            // unrolled); with constant ends the test was decided and left no trace: the source's loop tested at the top
+            L[d0] = $"while ({I} < {N}) {{"; L[e] = "}";
+            foreach (var v in others.Concat(tmp.Keys).Distinct()) { o.decl = new(o.decl.Where(x => !re.compile($@"\b{v};$").Has(x.Strip()))); for (int q = 0; q < L.Count; q++) if (FXSET.match(L[q]) is { } dm && dm.g(1) == v) L[q] = ""; }
+            if (WHY) Console.Error.WriteLine($"sums fixed {S0} x{K} {acc[first].E}");
+            o.body = new(L.Where(l => l != "").SelectMany(l => l.Split("\n"))); return sumsfixed(o);
+        }
+        return sumsfixeddown(s);
+    }
+
+    static readonly Rx FDEND = re.compile(@"^\} while \((?:\(s8\))?(v\d+) != (?:\(u8\))?0u?i64\);$"), FDCST = re.compile(@"^(v\d+) = (?:\1 - 1ui64|\(P\)\(\(s8\)\1 - 1i64\));$"),
+        FDIV = re.compile(@"^(\w+) = (?:\(P\)\(\(s8\)\1 \+ (-?\d+)i64\)|\1 \+ (-?\d+)(?:u?i64)?);$"), FDACC = re.compile(@"^(v\d+) = (?:\1 \+ (.+)|\((?:P|s8|u8)\)\(\((?:s8|u8)\)\1 \+ (.+)\));$"),
+        FDNUM = re.compile(@"^(?:\((?:P|s8|u8|s4|u4)\))*\(?(\d+)u?i?6?4?\)?$");
+
+    /// <summary>The fixed form counted down: with a known count LoptCountedLoop 10157900 (11.154) replaces the counter by a count c = N / K that goes down to 0, and LoptStrengthReduce 1015e900
+    /// has made every value of the counter a variable of its own that steps by K times its step (a pointer p by K elements, `k + i` by K).  Copy j reads each of them j steps further on.  Back
+    /// to one loop `i = 0; while (i &lt; N) { s += e(i); i++; }` with every stepped value written as its start plus i times its step.  Probe runs/low/claude/leafold/ur3.cpp w14, w12</summary>
+    public static Src sumsfixeddown(Src s) {
+        var B = s.body;
+        for (int d0 = 0; d0 < B.Count; d0++) {
+            if (B[d0] != "do {") continue;
+            int depth = 1, e = d0 + 1; for (; e < B.Count; e++) { if (B[e].EndsWith("{")) depth++; if (B[e] == "}" || B[e].StartsWith("} ")) { depth--; if (depth == 0) break; } }
+            if (e >= B.Count || FDEND.match(B[e]) is not { } em) continue;
+            int outer = around(B, d0);
+            string C = em.g(1);
+            if (FDCST.match(B[e - 1]) is not { } cm || cm.g(1) != C) continue;
+            // the count's start: one constant in front of the loop
+            var cdef = Enumerable.Range(0, B.Count).Where(q => FXSET.match(B[q]) is { } qm && qm.g(1) == C).ToList(); if (cdef.Count != 2 || cdef[0] >= d0) continue;      // the start and the step
+            if (FDNUM.match(FXSET.match(B[cdef[0]])!.g(2)) is not { } nm) continue; long M = long.Parse(nm.g(1));
+            var body = Enumerable.Range(d0 + 1, e - 2 - d0).ToList();
+            // the stepped values: one step each in the body, one start in front
+            var steps = new Dictionary<string, (int at, long by)>();
+            foreach (int q in body) if (FDIV.match(B[q]) is { } im) { string X = im.g(1); long by = long.Parse(on(im[2]) ? im.g(2) : im.g(3)); if (steps.ContainsKey(X)) { steps[X] = (-1, 0); } else steps[X] = (q, by); }
+            if (steps.Count == 0 || steps.Values.Any(v => v.at < 0)) continue;
+            var start = new Dictionary<string, string>(); bool badiv = false;
+            foreach (var X in steps.Keys) {
+                var D = Enumerable.Range(0, B.Count).Where(q => FXSET.match(B[q]) is { } qm && qm.g(1) == X).ToList();
+                if (re.match(@"^a\d+$", X) is not null) { if (B.Count(l => l.StartsWith(X + " = ")) != 1) badiv = true; start[X] = X; continue; }        // a parameter: it starts with itself, its step is its only write
+                if (D.Count != 2 || D[0] >= d0) { badiv = true; continue; }
+                start[X] = FXSET.match(B[D[0]])!.g(2);
+            }
+            if (badiv) continue;
+            // inside a loop every stepped value and the count start anew in it, in front of the inner loop
+            if (outer >= 0 && steps.Keys.Append(C).Any(X => !Enumerable.Range(outer + 1, d0 - outer - 1).Any(q => B[q].StartsWith(X + " = ")))) continue;
+            // the lines of the body with every read of a stepped value at its value at the start of the pass
+            string fix(string l, int q) {
+                foreach (var (X, (at, by)) in steps) {
+                    if (q <= at) continue;
+                    string Xm = "QQ_" + X;      // a mark keeps what is moved from being moved again (review 15: an access at offset 0 behind the step)
+                    l = re.compile($@"\*\((\w+)\*\)\(s8\){X}\b").sub(m => $"*({m.g(1)}*)((s8){Xm} + {by}i64)", l);
+                    l = re.compile($@"\(s8\){X}(?: \+ (-?\d+)i64)?\)").sub(m => { long o = (on(m[1]) ? long.Parse(m.g(1)) : 0) + by; return o == 0 ? $"(s8){Xm})" : $"(s8){Xm} + {o}i64)"; }, l);
+                    l = re.compile($@"\(s8\){X}\b").sub(_ => $"((s8){Xm} + {by}i64)", l);
+                    l = l.Replace(Xm, X);
+                }
+                return l;
+            }
+            var tmp = new Dictionary<string, string>(); var acc = new List<(string S, string E)>(); bool bad = false;
+            foreach (int q in body) {
+                if (steps.Values.Any(v => v.at == q)) continue;
+                string l = fix(B[q], q);
+                foreach (var (tv, te) in tmp) l = word(tv).sub(_ => "(" + te + ")", l);
+                if (FDACC.match(l) is { } am && !tmp.ContainsKey(am.g(1))) {
+                    string ex = on(am[2]) ? am.g(2) : am.g(3);
+                    // the value made as wide as the sum: `(u8)(e)` of an 8-byte sum is e (the cast only reinterprets)
+                    if (re.match(@"^\((?:u8|s8|P)\)\(", ex) is not null && pclose(ex, ex.IndexOf(')') + 1) == ex.Length - 1) ex = ex[(ex.IndexOf(')') + 1)..];
+                    else if (re.match(@"^\((?:u8|s8|P)\)v\d+$", ex) is not null) ex = ex[(ex.IndexOf(')') + 1)..];
+                    acc.Add((am.g(1), ex));
+                }
+                else if (FXSET.match(l) is { } tm && !word(tm.g(1)).Has(tm.g(2))) tmp[tm.g(1)] = tm.g(2);
+                else { bad = true; break; }
+            }
+            long K = acc.Count;
+            if (bad || K < 2 || K > 4 || acc.Select(a => a.S).Distinct().Count() != K || acc.Any(a => steps.ContainsKey(a.S) || a.S == C)) continue;
+            // a read of a stepped value that is no access through it must be a whole-number value read as `(s8)X` or X; reads after its step were put back to the pass's start above
+            if (steps.Values.Any(v => v.by % K != 0)) continue;
+            if (tmp.Keys.Any(tv => Enumerable.Range(0, B.Count).Where(q => q <= d0 || q >= e).Any(q => word(tv).Has(B[q])))) continue;
+            if (steps.Keys.Append(C).Any(X => Enumerable.Range(e + 1, B.Count - e - 1).Any(q => word(X).Has(B[q])))) continue;      // read behind the loop
+            // read in front of the loop other than in its own start (it and its declaration go below: review 15, by reading)
+            if (steps.Keys.Append(C).Any(X => Enumerable.Range(0, d0).Any(q => word(X).Has(B[q]) && !(FXSET.match(B[q]) is { } qm && qm.g(1) == X) && !B[q].StartsWith(X + " = ")))) continue;
+            // every read of a stepped value in a form the shift below moves: a bare read would pass the comparison of the copies unmoved (review 15, finding 3)
+            if (acc.Any(a => steps.Keys.Any(X => word(X).Has(re.compile($@"\*\(\w+\*\)\(s8\){X}\b|\(\(s8\){X}(?: \+ -?\d+i64)?\)|\(s8\){X}\b").sub(_ => "", a.E))))) continue;
+            // copy j: every stepped value j steps further on
+            // one pass per value, a mark keeps what is done from being moved again: `*(T*)(s8)x`, an access `((s8)x + o)`, any other read `(s8)x`
+            string shift(string x, long j) {
+                if (j == 0) return x;
+                foreach (var (X, (_, by)) in steps) {
+                    long d = by / K * j; string Xm = "#" + X;
+                    x = re.compile($@"\*\((\w+)\*\)\(s8\){X}\b").sub(m => $"*({m.g(1)}*)((s8){Xm} + {d}i64)", x);
+                    x = re.compile($@"\(\(s8\){X}(?: \+ (-?\d+)i64)?\)").sub(m => { long o = (on(m[1]) ? long.Parse(m.g(1)) : 0) + d; return o == 0 ? $"((s8){Xm})" : $"((s8){Xm} + {o}i64)"; }, x);
+                    x = re.compile($@"\(s8\){X}\b").sub(_ => $"((s8){Xm} + {d}i64)", x);
+                    x = x.Replace(Xm, X);
+                }
+                return x;
+            }
+            string nx(string x) {
+                x = sp(kw(s, x));
+                for (string y = ""; y != x;) { y = x; x = re.sub(@"\((E\(v\d+\)|\(s8\)v\d+|v\d+|a\d+)\)", m => m.g(1), x); x = re.sub(@"\((\*\(\w+\*\)\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))\)", m => m.g(1), x); x = re.sub(@"\((\*\(\w+\*\)(?:\(s8\)|E)\w+)\)", m => m.g(1), x); x = re.sub(@"\((\*\(\w+\*\)E\(\w+\))\)", m => m.g(1), x); }
+                return string.Join("+", nterms(x) ?? new List<string> { x });
+            }
+            int first = -1; var order = new int[K];
+            for (int c = 0; c < K && first < 0; c++) {
+                var used = new HashSet<int> { c }; bool all = true; order[0] = c;
+                for (long j = 1; j < K && all; j++) {
+                    int hit = Enumerable.Range(0, (int)K).FirstOrDefault(x => !used.Contains(x) && nx(acc[x].E) == nx(shift(acc[c].E, j)), -1);
+                    if (hit < 0) all = false; else { used.Add(hit); order[j] = hit; }
+                }
+                if (all) first = c;
+            }
+            if (first < 0) { if (WHY) Console.Error.WriteLine($"sums fixed down refused: {string.Join(" | ", acc.Select(a => nx(a.E)))} || {nx(shift(acc[0].E, 1))}"); continue; }
+            string S0 = acc[first].S; var others = acc.Select(a => a.S).Where(v => v != S0).ToList();
+            static bool zero(string x) => bare(x).TrimEnd('i', '6', '4', 'u').TrimEnd('u') == "0";
+            bool zeroed(string v) { var D = Enumerable.Range(0, B.Count).Where(q => FXSET.match(B[q]) is { } qm && qm.g(1) == v).ToList(); var outside = D.Where(q => q < d0 || q > e).ToList(); return outside.Count == 1 && outside[0] < d0 && zero(FXSET.match(B[outside[0]])!.g(2)); }
+            if (!acc.All(a => zeroed(a.S))) continue;
+            int meet = Enumerable.Range(e + 1, B.Count - e - 1).FirstOrDefault(q => acc.Any(a => word(a.S).Has(B[q])), -1); if (meet < 0) continue;
+            string ml = B[meet]; string head = ml.StartsWith("return ") ? "return " : FXSET.match(ml) is { } mm ? mm.g(1) + " = " : ""; if (head == "" || !ml.EndsWith(";")) continue;
+            string X2 = ml[head.Length..^1]; string rest = bare(X2).Replace("+", ""); foreach (var v in acc.Select(a => a.S)) { int at0 = rest.IndexOf(v, StringComparison.Ordinal); if (at0 < 0) { rest = "!"; break; } rest = rest.Remove(at0, v.Length); }
+            if (rest.Trim('(', ')') != "" || acc.Any(a => Enumerable.Range(e + 1, B.Count - e - 1).Any(q => q != meet && word(a.S).Has(B[q])))) continue;
+            // the element with the index: each stepped value as its start plus i times its step per element
+            string ix = s.@new(); string E0 = acc[first].E; var keptstart = new HashSet<string>();
+            foreach (var (X, (_, by)) in steps) {
+                // a mark keeps the start (which may be the parameter itself) from being replaced again
+                // a start that calls or loads stays in front of the loop, and the variable, no longer stepped, holds it (review 15, finding 2: the call ran in every pass)
+                bool keep = re.search(@"FUN_|\*\(\w+ ?\*\)", start[X]) is not null; if (keep) keptstart.Add(X);
+                long d = by / K; string st = (keep ? X : re.sub(@"^\(P\)", "", start[X])).Replace(X, "QQ_" + X); string st8 = re.match(@"^(?:QQ_)?[av]\d+$", st) is not null ? $"(s8){st}" : $"(s8)({st})";
+                string times = d == 1 ? "" : $" * {d}";
+                E0 = re.compile($@"\*\((\w+)\*\)\(s8\){X}\b").sub(m => $"*({m.g(1)}*)({st8} + (s8){ix}{times})", E0);
+                E0 = re.compile($@"\(\(s8\){X}(?: \+ (-?\d+)i64)?\)").sub(m => $"({st8} + (s8){ix}{times}" + (on(m[1]) ? $" + {m.g(1)}i64" : "") + ")", E0);
+                E0 = re.compile($@"\(s8\){X}\b").sub(_ => $"({st8} + (s8){ix}{times})", E0);
+                E0 = word(X).sub(_ => $"({st} + {ix}{times})", E0);
+                E0 = E0.Replace("QQ_" + X, X);
+            }
+            string lead = RDLEAD.match(X2) is { } ld ? ld.g(1) : "";
+            var o = s.copy(); var L = o.body;
+            for (int q = d0; q <= e; q++) L[q] = "";
+            L[d0] = $"{ix} = 0;\nwhile ({ix} < {M * K}) {{\n{S0} = {S0} + {E0};\n{ix} = {ix} + 1;\n}}";
+            L[meet] = head + lead + S0 + ";";
+            o.decl = new(o.decl.Append($"    s4 {ix};"));
+            foreach (var v in others.Concat(tmp.Keys).Concat(steps.Keys.Where(X => re.match(@"^a\d+$", X) is null && !keptstart.Contains(X))).Append(C).Distinct()) { o.decl = new(o.decl.Where(x => !re.compile($@"\b{v};$").Has(x.Strip()))); for (int q = 0; q < L.Count; q++) if (FXSET.match(L[q]) is { } dm && dm.g(1) == v) L[q] = ""; }
+            if (WHY) Console.Error.WriteLine($"sums fixed down {S0} x{K} {E0}");
+            o.body = new(L.Where(l => l != "").SelectMany(l => l.Split("\n"))); return sumsfixeddown(o);
+        }
+        return s;
+    }
+}
