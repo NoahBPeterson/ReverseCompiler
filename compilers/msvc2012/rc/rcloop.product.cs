@@ -52,11 +52,11 @@ public static partial class rcloop {
         }
         if (o is null) return s; o.body = new(o.body.Where(l => l != "").SelectMany(l => l.Split("\n"))); return o;
     }
-    static readonly Rx PJSTEP = re.compile(@"^(v\d+) = \(P\)\(\(s8\)\1 \+ (\d+)i64\);$"), PJINIT = re.compile(@"^(v\d+) = \(P\)(a\d+|v\d+);$"), PJDIFF = re.compile(@"^(v\d+) = \(P\)\((a\d+|v\d+) - (a\d+|v\d+)\);$"),
+    static readonly Rx PJSTEP = re.compile(@"^(v\d+) = \(P\)\(\(s8\)\1 \+ (\d+)i64\);$"), PJINIT = re.compile(@"^(v\d+) = \(P\)(a\d+|v\d+);$"), PJDIFF = re.compile(@"^(v\d+) = (?:\(P\))?\(?(a\d+|v\d+) - (a\d+|v\d+)\)?;$"),
         PJCNT = re.compile(@"^(v\d+) = \1 \+ 1;$"), PJWHILE = re.compile(@"^while \((v\d+) < (.+)\) \{$");
     /// <summary>The way back of LoptCombineInductionVariables 1015f1c0 (ch11a 11.153 step 2) in a loop the lifter wrote as a `while`: two stepped addresses of one step become one pointer p and the difference d of their starts,
     /// `*p` and `*(d + p)`; back to `a[i]` and `b[i]` with the counter i that steps by 1 from 0, p starting at a and d = b - a (probe runs/low/claude/leafold/vz.cpp z1: the scalar rest of a vectorized loop)</summary>
-    public static Src unjoined(Src s) {
+    public static Src unjoined(Src s, bool packed = false) {
         var B = s.body; Src? o = null; if (Environment.GetEnvironmentVariable("RC_WHY") == "unj") Console.Error.WriteLine(string.Join("\n", B));
         for (int h = 0; h < B.Count; h++) {
             if (PJWHILE.match(B[h]) is not { } wm) continue; string I = wm.g(1);
@@ -69,7 +69,8 @@ public static partial class rcloop {
             if (Enumerable.Range(pi + 1, h - pi - 1).Any(k => k != ci && (B[k].EndsWith("{") || B[k] == "}" || word(P).Has(B[k]) || word(I).Has(B[k])))) continue;
             // the counter's start, the pointer's start and the loop in one straight run, no label between (review 11, finding 7)
             if (Enumerable.Range(Math.Min(pi, ci) + 1, h - Math.Min(pi, ci) - 1).Any(k => B[k].EndsWith("{") || B[k] == "}" || B[k].EndsWith(":") || B[k].EndsWith(": ;"))) continue;
-            var dl = body.Concat(Enumerable.Range(0, h)).Where(k => PJDIFF.match(B[k]) is { } dm && dm.g(3) == A).Distinct().ToList(); if (dl.Count == 0) continue; var Ds = dl.Select(k => (D: PJDIFF.match(B[k])!.g(1), Bb: PJDIFF.match(B[k])!.g(2))).ToList();
+            // a single pointer without a difference: only in a function the vectorizer worked on, whose scalar rest loop got the pointer from the joined counters (a pointer of the source stays)
+            var dl = body.Concat(Enumerable.Range(0, h)).Where(k => PJDIFF.match(B[k]) is { } dm && dm.g(3) == A).Distinct().ToList(); if (dl.Count == 0 && !packed) continue; var Ds = dl.Select(k => (D: PJDIFF.match(B[k])!.g(1), Bb: PJDIFF.match(B[k])!.g(2))).ToList();
             if (Ds.Any(q => Enumerable.Range(0, B.Count).Count(k => B[k].StartsWith(q.D + " = ")) != 1) || Enumerable.Range(0, B.Count).Count(k => B[k].StartsWith(P + " = ")) != 2) continue;
             if (Enumerable.Range(e + 1, B.Count - e - 1).Any(k => word(P).Has(B[k]) || Ds.Any(q => word(q.D).Has(B[k])))) continue;
             // a difference is read nowhere but in the loop, and neither start is written from the pointer's start on (review 11, finding 7)
@@ -77,8 +78,10 @@ public static partial class rcloop {
             // the loop's own test reads neither, the counter is set only at its start and by its step, a difference set in front stands in the same straight run (review 12, finding 6)
             if (word(P).Has(B[h]) || Ds.Any(q => word(q.D).Has(B[h])) || Enumerable.Range(0, B.Count).Count(k => B[k].StartsWith(I + " = ")) != 2) continue;
             if (dl.Where(k => k < h).Any(k0 => Enumerable.Range(k0 + 1, h - k0 - 1).Any(k => B[k].EndsWith("{") || B[k] == "}" || B[k].EndsWith(":") || B[k].EndsWith(": ;")))) continue;
-            if (Enumerable.Range(Math.Min(pi, dl.Min()) , e - Math.Min(pi, dl.Min())).Any(k => k != pi && !dl.Contains(k) && (B[k].StartsWith(A + " = ") || Ds.Any(q => B[k].StartsWith(q.Bb + " = "))))) continue;
+            if (Enumerable.Range(Math.Min(pi, dl.DefaultIfEmpty(pi).Min()) , e - Math.Min(pi, dl.DefaultIfEmpty(pi).Min())).Any(k => k != pi && !dl.Contains(k) && (B[k].StartsWith(A + " = ") || Ds.Any(q => B[k].StartsWith(q.Bb + " = "))))) continue;
             string ix = $"(s8){I} * {SZ}"; bool ok = true; var nb = new Dictionary<int, string>();
+            // 1-byte elements as a subscript: only `a[i]` carries the product the vectorizer reads as an element address, `*(a + i)` has none (VECT_LoopIsGoodCandidate 10163320, 09.32: all addresses understood; probe runs/low/claude/pa/kx/z3h.cpp h3 against h1, h2, z3i.cpp h4 to h6)
+            string elem(string T, string bas) => $"(({T}*)(s8){bas})[{I}]";
             foreach (int k in body) {
                 if (k == ps[0] || dl.Contains(k) || k == cs[0]) continue; string l = B[k];
                 // behind the pointer's step the access carries -size (the scheduler's correction, SchmdBreakDep 100e5fa0): the element of the pass, while the counter is not yet stepped (probe vz.cpp z2)
@@ -86,7 +89,10 @@ public static partial class rcloop {
                 if (k > ps[0] && word(P).Has(l)) { ok = false; break; }
                 // behind the counter's step the access belongs to i - 1: not written as a[i] (review 11, finding 1: runs/low/review11/uj.cpp j2)
                 if (k > cs[0] && (word(P).Has(l) || Ds.Any(q => word(q.D).Has(l)))) { ok = false; break; }
-                foreach (var q in Ds) l = l.Replace($"((s8){q.D} + (s8){P})", $"((s8){q.Bb} + {ix})"); l = re.compile($@"(\*\(\w+\*\))\(s8\){P}\b").sub(m => m.g(1) + $"((s8){A} + {ix})", l);
+                // the two operands in either order, the difference with or without its extension (it is 8 bytes wide already: probe vz.cpp z4)
+                foreach (var q in Ds) foreach (var f in new[] { $"((s8){q.D} + (s8){P})", $"((s8){P} + (s8){q.D})", $"((s8){P} + {q.D})", $"({q.D} + (s8){P})" }) l = l.Replace(f, $"((s8){q.Bb} + {ix})"); l = re.compile($@"(\*\(\w+\*\))\(s8\){P}\b").sub(m => m.g(1) + $"((s8){A} + {ix})", l);
+                // only an access of one byte is the element a[i] of a step of one (review 13, finding 8: `*(s4*)(a + i)` is not `((s4*)a)[i]`)
+                if (SZ == "1") l = re.compile($@"\*\(([su]1|bool)\*\)\(\(s8\)(\w+) \+ \(s8\){I} \* 1\)").sub(m => elem(m.g(1), m.g(2)), l);
                 if (word(P).Has(l) || Ds.Any(q => word(q.D).Has(l))) { ok = false; break; } nb[k] = l;
             }
             if (!ok || nb.Count == 0) continue;

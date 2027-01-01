@@ -955,7 +955,7 @@ public static partial class rcloop {
             var (L, i, _) = W[W.Count - 1 - skip];            // the inner loops first
             string key = L[i].z!, why; Src? o;
             if (only is long pick && skip != pick) { if (skip++ > pick) return s; continue; }
-            try { o = back(s, t, L, i, use, out why); }
+            try { o = back(s, t, L, i, use, out why); if (env("RC_WHY") == "back" && o is not null) Console.Error.WriteLine("--- back before\n" + s.text() + "\n--- back after\n" + o.text()); }
             catch (Exception e) when (isValue(e) || e is KeyError or IndexError) { (o, why) = (null, errname(e)); }
             if (WHY) Console.Error.WriteLine($"loop {FOR.Value} {key} {(o is null ? "stays: " + why : "back")}");
             if (o is null) { skip++; log?.Add((key, why)); }

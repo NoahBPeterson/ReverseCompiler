@@ -1283,7 +1283,7 @@ public static partial class rclow {
             string mn = x.rep ? x.mn.Words()[-1] : x.mn;
             if (mn is "cmp" or "test" or "push" or "jmp" or "ret" or "bt" || mn.StartsWith("comis", "ucomis") ||
                     mn[0] == 'j' && rcfn.CC.Has(mn.Cut(1))) return [];
-            if (mn == "call") return rcfn.VOLATILE;
+            if (mn == "call") return rcfn.kept(ins, ins.IndexOf(x), x.ops.Count == 1 && x.ops[0].k == "i" ? x.ops[0].val : null) is { } KP ? new Lst<string>(rcfn.VOLATILE.Where(r => !KP.Contains(r))) : rcfn.VOLATILE;      // LoAddCallScratchRegs 100be5f0
             Lst<string> @out = Py.on(x.ops) && x.ops[0].k == "r" ? [x.ops[0].reg!] : [];
             if (mn is "cdq" or "cqo") @out = ["rdx"];
             else if (mn is "cdqe" or "cwde") @out = ["rax"];
@@ -1416,7 +1416,7 @@ public static partial class rclow {
                     if (i >= 4) {
                         if (rsp is null) throw new rcfn.Unsupported("stack argument of a tail call");
                         var w = x.sw!.Opt(i);
-                        L.Add((new Tup("s", rsp + 0x20 + 8 * (i - 4)), Py.on(w) ? (t.Item1, fdiv(w.Value, 8)) : t));
+                        L.Add((new Tup("s", rsp + (x.tail ? 0x28 : 0x20) + 8 * (i - 4)), Py.on(w) ? (t.Item1, fdiv(w.Value, 8)) : t));      // a tail jump's: the caller's own parameter slots
                     } else {
                         if (kind == "x" && t.Item1 != 5) t = (5, 4);      // vectors are handed over by address: a register holds a float
                         if (kind != "x" && T(pt) is null && t != (0, 8) && (opts.Get("arg8") != "0" && moved8(k, rcfn.ARG_G[i]) || lastwrite(rcfn.ARG_G[i], k, B0[blk[k]].start) is long mx && umax(mx))) t = (0, 8);                    // the value went through memory in a narrower type (a union)
@@ -1774,6 +1774,11 @@ public static partial class rclow {
             low -= mod(low + 8, 16);
             foreach (var (n, e) in enumerate(E)) {
                 if (e >= 8) {
+                    // a home slot (8 bytes at rsp+8n+8) holds a local from its start (MdmInitParamShadowUsage 1008f910, 18.3; the smallest locals first): an address that escapes from the middle of a slot
+                    // whose front part is read or written as well is a member of one object over the slot.  The whole object leaves the function with it (ProcessOprGoingGlobal 100d0ba0 marks the base,
+                    // 05.7.12), so its other members are stored in front of a call and loaded behind it (probe runs/low/claude/leafold/ag.cpp ag5).  The start at the slot: not verified in the code
+                    long b = e & ~7L;
+                    if (b != e && opts.Get("slotobj") != "0" && acc.Any(a => b <= a && a < e) && !homed.Has(b) && !saves.Has(b)) { objs[b] = 8; continue; }
                     objs[e] = 8;
                     continue;
                 }

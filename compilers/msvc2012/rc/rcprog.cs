@@ -167,7 +167,8 @@ public static class rcprog {
     /// <summary>build the program table of a binary (and of its debug file, when given)</summary>
     public static void build(string name, string image, string? pdb) {
         double t0 = time();
-        var im = new rcpe.Image(image); var b = im.b; long B = im.@base;
+        // an outside project or a probe (RCEXT): its DLL as the reader sees it, moved to the game's base, so that the table's addresses are the reader's
+        var im = env("RCEXT") is { Length: > 0 } pj && string.Equals(System.IO.Path.GetFullPath(image), System.IO.Path.GetFullPath(winpath.P(rcext.BUILD, pj, "link", pj + ".dll")), StringComparison.OrdinalIgnoreCase) ? rcext._image(pj) : new rcpe.Image(image); var b = im.b; long B = im.@base;
         // the import table: slot rva -> name
         var imp = new Dict<long, string>(); var seh = new Set<long>();
         static bool sehname(string n) => n is "__C_specific_handler" or "__GSHandlerCheck_SEH";

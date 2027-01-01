@@ -1750,7 +1750,8 @@ public static partial class rcread {
         if (rcloop.WHY) rcloop.FOR.Value = L.addr;
         if (O.Get("block") != "0" && (t.Contains("__stos") || t.Contains("FUN_"))) { rcloop.EXTENDED.Value = L.fillsign; t = rcloop.blocks(new Src(t)).text(); }       // loops given to one block operation
         if (O.Get("walk") != "0" && (t.Contains("while (") || t.Contains("do {"))) t = rcloop.walked(new Src(t)).text();
-        if (O.Get("red") != "0" && t.Contains("do {")) { var s1 = new Src(t); var s2 = rcloop.sums(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // the rest of an unrolled sum (LurUnrollReduction 1016ff90), option red
+        if (env("RC_WHY") == "red") Console.Error.WriteLine(t);                          // the text the sum rules see
+        if (O.Get("red") != "0" && t.Contains("do {")) { var s1 = new Src(t); var s2 = rcloop.sums(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); if (env("RC_WHY") == "red") Console.Error.WriteLine("--- after sums\n" + t); }       // the rest of an unrolled sum (LurUnrollReduction 1016ff90), option red
         if (lp != "0" && O.Get("loopix") != "0" && t.Contains("do {")) t = rcloop.natural(new Src(t), w => w == "vec" ? L.fn.packed && L.opts.Get("unr") != "0" : (w == "size" ? O.Get("lp_size") == "1" : O.Get("lp_" + w) != "0") && !(lp is "c" or "p" && w == "elem") && !(lp == "p" && w == "move")).text();     // "c": the constant stays in the stepped address
         if (ix != "0" && O.Get("idx") != "0" && t.Contains("do {")) t = rcloop.indexed(new Src(t)).text();
         if (O.Get("elem") != "0" && t.Contains("while (")) t = rcloop.elements(new Src(t)).text();
@@ -1758,9 +1759,10 @@ public static partial class rcread {
         if (t.Contains("do {")) { var s1 = new Src(t); var s2 = rcloop.inits(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // a start inside a guard that the code behind it reads
         if (O.Get("prod") != "0" && (t.Contains("do {") || O.Get("prod") == "any")) { var s1 = new Src(t); var s2 = rcloop.products(s1, O.Get("prod") == "any"); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // a stepped product of the counter (LoptStrengthReduce 1015e900), option prod
         if (O.Get("rot") != "0" && t.Contains("do {")) { var s1 = new Src(t); var s2 = rcloop.rotated(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // a loop tested at the top (LoptCalcLoopCount 1015d1e0 counts only those), option rot
-        if (O.Get("unj") != "0" && t.Contains("while (")) { var s1 = new Src(t); var s2 = rcloop.unjoined(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // two stepped addresses joined into one pointer and a difference (LoptCombineInductionVariables 1015f1c0), option unj
+        if (O.Get("unj") != "0" && t.Contains("while (")) { var s1 = new Src(t); var s2 = rcloop.unjoined(s1, L.fn.packed); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // two stepped addresses joined into one pointer and a difference (LoptCombineInductionVariables 1015f1c0), option unj
         // a signed quotient or remainder by 2^k still in its lowered form (LoDivOrRemByPow2 1014d5f0): back to / and % (rcpow2), behind the loop rules, which compare the copies of an unrolled body in the lowered form
         if (O.Get("pw2") != "0" && (t.Contains(" >> 31 & ") || t.Contains(" >> 63) & ") || t.Contains(" & -21474836"))) { var s1 = new Src(t); var s2 = rcpow2.inline(rcpow2.apply(s1)); if (!ReferenceEquals(s1, s2)) t = s2.text(); }
+        if (O.Get("vset") != "0" && (t.Contains("_mm_unpacklo_ps(") || t.Contains("_mm_unpacklo_pd(") || t.Contains("_mm_unpacklo_epi32("))) t = rcvecset.sets(t);       // a vector built from its elements (CgiMMCombineArgsUsingUnpack 1014cba0, 13.81)
         if (p.Get("mm") != "0" && t.Contains("*(__m128*)")) t = rcagg.vectors(t, mm, L.ins);
         string van = p.StrOr("van") is { Length: > 0 } vn ? vn : "25";
         if (van != "0" && on(rckeep.empty(L.fn))) t = rckeep.objects(new Src(t), DEF, CALL, block, opens, simple, int64(van)).text();

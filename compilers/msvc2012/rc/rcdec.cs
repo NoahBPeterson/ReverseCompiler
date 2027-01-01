@@ -1305,7 +1305,9 @@ public static partial class rcdec {
             }
             Lst<Lst<Val>> args = [];
 
-            V? slot(long i) => rsp is not null ? argv.Get(new Tup("s", rsp + 0x20 + 8 * (i - 4))) : null;
+            // a tail jump hands on stack arguments only inside the caller's own parameter area (LoCheckCallRetToJmp 1016cfe0, 20.45 step 2: an area larger than the caller's own
+            // parameter slots makes no jump); the callee's parameters beyond it are ones it does not read (MscParamIsDead 1016d9d0), whatever the caller's source gave them
+            V? slot(long i) => c.call.tail ? (i < @params.Count ? argv.Get(new Tup("t", i)) : null) : rsp is not null ? argv.Get(new Tup("s", rsp + 0x20 + 8 * (i - 4))) : null;
 
             (V?, string) pick(long i, string kind) {
                 if (i >= 4) return (slot(i), "r");
@@ -1372,9 +1374,12 @@ public static partial class rcdec {
                     // the call and nothing else reads before the call is an argument all the same: the compiler
                     // writes no dead code, the callee just ignores that parameter (an unused `this`)
                     long keep = args.Count - 1;
+                    // a register the callee leaves alone that the code behind the call reads was loaded to be kept across it, not for the callee (LoAddCallScratchRegs 100be5f0, 13.53;
+                    // review 13 probe kl.cpp k6: `mov rdx, rcx; call rec; add eax, [rdx+4]`)
+                    var KC = c.call.target is long kt ? rcfn.kept(fn.ins, (long)c.ins!, kt) : null;
                     foreach (var i in range(args.Count, last + 1))
                         foreach (var reg in (Lst<string>)[ARG_G[i], ARG_X[i]])
-                            if (wr.TryGet(reg, out long w) && !any(range(w + 1, (long)c.ins!), k => _mentions(fn.ins[k], reg) && (!_arg_copy(fn.ins[k], reg) || inplace(fn.ins[w], reg)))) keep = i;
+                            if (wr.TryGet(reg, out long w) && !(KC is not null && KC.Contains(reg) && rcfn.carries(fn.ins, (long)c.ins!, [reg])) && !any(range(w + 1, (long)c.ins!), k => _mentions(fn.ins[k], reg) && (!_arg_copy(fn.ins[k], reg) || inplace(fn.ins[w], reg)))) keep = i;
                     last = keep;
                 }
                 foreach (var i in range(args.Count, last + 1)) {
@@ -1386,7 +1391,7 @@ public static partial class rcdec {
                     long i = args.Count;
                     while (true) {
                         V? raw = slot(i);
-                        if (raw is null || is_undef(raw)) break;
+                        if (raw is null || is_undef(raw) || c.call.tail && raw.op == "ent") break;       // a tail jump with no signature: only the slots written for it
                         args.Add([raw, "r", new Tup("?")]);
                         i += 1;
                     }
@@ -1403,7 +1408,7 @@ public static partial class rcdec {
             // dword / qword stores for unsigned char / short / int / __int64 parameters, also for constants)
             Dict<long, long> sw = new();
             foreach (var i in range(4, args.Count))
-                if (rsp is not null && wr.TryGet(new Tup("s", rsp + 0x20 + 8 * (i - 4)), out long k) && on(fn.ins[k].ops) && fn.ins[k].ops[0].k == "m") sw[i] = fn.ins[k].ops[0].w;
+                if (rsp is not null && wr.TryGet(new Tup("s", rsp + (c.call.tail ? 0x28 : 0x20) + 8 * (i - 4)), out long k) && on(fn.ins[k].ops) && fn.ins[k].ops[0].k == "m") sw[i] = fn.ins[k].ops[0].w;
             c.call.sw = sw;
         }
 

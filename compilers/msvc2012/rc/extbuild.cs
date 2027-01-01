@@ -261,15 +261,38 @@ public static partial class extbuild {
     /// stubs (.text). Each unresolved external gets its own address and its PDB public name, so distinct callees stay
     /// distinct (the kit has no CRT / Windows import libraries).</summary>
     // extbuild.py:276
-    public static void stub_obj(string path, Set<string> names) {
-        var imp = sorted(names.Where(n => n.StartsWith("__imp_")));
-        var code = sorted(names.Where(n => !n.StartsWith("__imp_")));
-        byte[] text = new byte[16 * code.Count], data = new byte[8 * imp.Count];
+    /// <summary>names the objects reference as undefined data (external, section 0, type not "function"): a probe's `extern int A[64]` must become data, not a code stub, or the reader takes the array
+    /// for a function (probe runs/low/claude/leafold/ul.cpp k3).  Objects in the big format are not read</summary>
+    public static Set<string> data_externs(IEnumerable<string> objs) {
+        Set<string> R = new();
+        foreach (var f in objs) {
+            byte[] b; try { b = File.ReadAllBytes(f); } catch (IOException) { continue; }
+            if (b.Length < 20 || BitConverter.ToUInt16(b, 0) != 0x8664) continue;
+            long ps = BitConverter.ToUInt32(b, 8), ns = BitConverter.ToUInt32(b, 12), st = ps + 18 * ns;
+            if (ps <= 0 || st > b.Length) continue;
+            for (long k = 0; k < ns; k++) {
+                long o = ps + 18 * k; short sec = BitConverter.ToInt16(b, (int)o + 12); ushort ty = BitConverter.ToUInt16(b, (int)o + 14); byte cls = b[o + 16], aux = b[o + 17];
+                uint val = BitConverter.ToUInt32(b, (int)o + 8);
+                if (sec == 0 && cls == 2 && val == 0 && (ty & 0x20) == 0) {
+                    string n; if (BitConverter.ToUInt32(b, (int)o) == 0) { long so = st + BitConverter.ToUInt32(b, (int)o + 4); int e = (int)so; while (e < b.Length && b[e] != 0) e++; n = System.Text.Encoding.Latin1.GetString(b, (int)so, e - (int)so); }
+                    else { int e = 0; while (e < 8 && b[o + e] != 0) e++; n = System.Text.Encoding.Latin1.GetString(b, (int)o, e); }
+                    R.Add(n);
+                }
+                k += aux;
+            }
+        }
+        return R;
+    }
+    public static void stub_obj(string path, Set<string> names, Set<string>? dataNames = null) {
+        var imp = sorted(names.Where(n => n.StartsWith("__imp_") || dataNames is not null && dataNames.Has(n)));
+        var code = sorted(names.Where(n => !n.StartsWith("__imp_") && !(dataNames is not null && dataNames.Has(n))));
+        long DSTEP = dataNames is not null && imp.Any(n => dataNames.Has(n)) ? 0x100000 : 8;  // data of a probe may be an array: room for it (review 13: 4 KB let an array of 1,500 ints run into the next stub; review 14: 64 KB one of 16,384)
+        byte[] text = new byte[16 * code.Count], data = new byte[DSTEP * imp.Count];
         Array.Fill(text, (byte)0xcc);
         long hdr_end = 20 + 40 * 2;
         List<byte> syms = [], strtab = [0, 0, 0, 0];
         long nsyms = 0;
-        foreach (var (sec, lst, step, typ) in new[] { (1L, code, 16L, 0x20L), (2L, imp, 8L, 0L) })
+        foreach (var (sec, lst, step, typ) in new[] { (1L, code, 16L, 0x20L), (2L, imp, DSTEP, 0L) })
             foreach (var (i, n) in enumerate(lst)) {
                 var nb = n.Encode("latin-1");
                 if (nb.Count <= 8) syms.AddRange([.. nb.b, .. new byte[8 - nb.Count]]);
@@ -317,7 +340,7 @@ public static partial class extbuild {
                 bool tls = unres.Has("_tls_index");
                 if (tls) { objs = objs + [tls_obj(@out, cl, cenv)]; unres.Discard("_tls_index"); }
                 if (!on(unres) && !tls) break;
-                if (on(unres)) stub_obj(stub, unres);
+                if (on(unres)) stub_obj(stub, unres, data_externs(objs));
             }
             left = found;
         }

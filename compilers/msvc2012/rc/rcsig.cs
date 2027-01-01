@@ -24,7 +24,7 @@ public static partial class rcsig {
     /// <summary>where the jump through a table at `at` goes in the function va (LoSwitch 10155030 writes it); null when it is no such jump.  A parameter that only the cases of a switch read was not seen without
     /// this, and what stands in its register then counted as 0</summary>
     // probe: runs/low/claude/pr/B_sw3.cpp t1, t2 (k is read behind the table only)
-    static Set<long>? tables(long va, long at) {
+    internal static Set<long>? tables(long va, long at) {
         try {
             if (rctruth.size_of(Fmt.F("0x%x", va)) is not long size || at < va || at >= va + size) return null;
             var f = new rcfn.Fn(va, size);
@@ -111,18 +111,24 @@ public static partial class rcsig {
                     written.Update(_ARGS); addr += ins.size; continue;
                 }
                 if (mn == "call") {
+                    // what a callee reads counts only in front of the first call: behind a call the registers a later callee reads may be kept across a known callee, but the scan of
+                    // that later callee is not exact enough to name parameters of this function (c891: a function of 1,107 bytes got two made-up parameters); "@call" marks the way
                     if (on(ops) && ops[0].type == capstone.X86_OP_IMM && depth < 2) {
                         var (cr, _, _) = live_in(ops[0].imm, depth + 1);
-                        reads.Update(new Lst<string>(cr.Where(r => !written.Has(r))));
+                        if (!written.Has("@call")) reads.Update(new Lst<string>(cr.Where(r => !written.Has(r))));
                     } else if (on(ops) && ops[0].type == capstone.X86_OP_IMM) complete = false;
                     else complete = false;                                                                             // an indirect call may take any register still unwritten
-                    written.Update(_ARGS);
+                    // a callee of this binary destroys only the registers its code writes (LoAddCallScratchRegs 100be5f0, 13.53): a parameter read behind it is still the caller's own (review 13)
+                    if (on(ops) && ops[0].type == capstone.X86_OP_IMM && rcfn.kills(ops[0].imm) is { } KS) written.Update(new Lst<string>(_ARGS.Where(r => KS.Contains(rcfn.full(r)))));
+                    else written.Update(_ARGS);
+                    written.Add("@call");
                     addr += ins.size;
                     continue;
                 }
                 if (mn == "jmp") {
                     if (on(ops) && ops[0].type == capstone.X86_OP_IMM) {
-                        // a tail call (the frame is gone) or a jump inside the function: follow it either way
+                        // a tail call (the frame is gone) or a jump inside the function: follow it either way.  Behind a call, the code of another function counts as a callee's (above)
+                        if (written.Has("@call") && (ops[0].imm < va || rctruth.size_of(Fmt.F("0x%x", va)) is not long fsz || ops[0].imm >= va + fsz)) written.Update(_ARGS);
                         addr = ops[0].imm;
                         continue;
                     }

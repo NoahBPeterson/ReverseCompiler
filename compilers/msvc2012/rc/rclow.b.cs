@@ -11,6 +11,8 @@ file static class LiftB {
 
 public static partial class rclow {
     public partial class Lift {
+        /// <summary>the scratch registers a call destroys: for a direct call of a function of this binary only those its code writes (LoAddCallScratchRegs 100be5f0, ch13 13.53), rax always</summary>
+        IEnumerable<string> killed(N e) => e.call is { } c && rcfn.kept(ins, c.k, c.t) is { } KP ? rcfn.VOLATILE.Where(r => !KP.Contains(r)) : rcfn.VOLATILE;
         // integer
         // rclow.py:2044
         public void i_nop(rcfn.Ins x, long k) { }
@@ -1123,7 +1125,7 @@ public static partial class rclow {
                                 }
                         if (s.kind == "def") {
                             if (s.e!.op == "call")
-                                foreach (string r in rcfn.VOLATILE) st.Pop(r, null!);
+                                foreach (string r in killed(s.e)) st.Pop(r, null!);
                             st[s.dd.loc] = [s.dd];
                         }
                     }
@@ -1203,19 +1205,30 @@ public static partial class rclow {
             foreach (string r in rcfn.SAVED) ent.SetDefault(r, new Set<Def> { new Def(r, 8, null, entry: -1) });
             Set<Def> U = [UND];
 
+            var carried = new HashSet<Def>();                   // definitions in scratch registers that a call of a function of this binary left standing
             Dict<Val, Set<Def>> run(Blk b, Dict<Val, Set<Def>> st, bool rec) {
+                var via = new Dictionary<string, long>();       // scratch registers a call of a function of this binary left standing, by its target
                 foreach (var s in b.S) {
                     if (rec)
                         foreach (var n in s.nodes())
-                            if (n.op == "r") n.d = st.Get(n.x, U);
+                            if (n.op == "r") { n.d = st.Get(n.x, U); if (n.x.IsStr && via.TryGetValue((string)n.x, out long vt) && !n.d.Has(UND)) rcfn.knownby(fn.va, vt); }
                     if (s.kind == "def") {
+                        HashSet<string>? KC = null;
                         if (s.e!.op == "call") {
-                            foreach (string r in rcfn.VOLATILE) st[r] = U;
+                            var K = KC = killed(s.e).ToHashSet();
+                            foreach (string r in K) st[r] = U;
+                            if (s.e.call is { } cc && cc.t is long ct && ct > 0xffff) {
+                                // the code behind the call relies on the callee's own register set (rcfn.kept, on every way on): the compiler knew the callee (review 13, finding 6: a read in another block)
+                                if (K.Count < rcfn.VOLATILE.Count) rcfn.knownby(fn.va, ct);
+                                foreach (string r in rcfn.VOLATILE) if (!K.Contains(r) && st.Has(r)) { via[r] = ct; foreach (var dd0 in st[r]) carried.Add(dd0); }
+                            }
                             st["fl"] = U;
-                            st["xmm0"] = [s.altd!];
+                            if (K.Contains("xmm0")) st["xmm0"] = [s.altd!];
                         }
-                        if (rec) s.x = Val.Of(st.Get(s.dd.loc, U));    // what a partial write leaves standing
-                        st[s.dd.loc] = [s.dd];
+                        // what a partial write leaves standing; the rest of a register a call only left alone is of no meaning (`setbe r8b` behind the call does not read r8's old value)
+                        if (rec) s.x = Val.Of(st.Get(s.dd.loc, U) is var sd && sd.Any(carried.Contains) ? U : sd);
+                        // a callee that does not write rax has no result: rax keeps the value in front of the call (review 13)
+                        if (KC is null || !(s.dd.loc.IsStr && (string)s.dd.loc is "rax" or "xmm0" && !KC.Contains((string)s.dd.loc))) { st[s.dd.loc] = [s.dd]; if (s.dd.loc.IsStr) via.Remove((string)s.dd.loc); }
                     }
                 }
                 return st;

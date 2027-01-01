@@ -30,7 +30,7 @@ public static class rctu {
                 using var c = rcprog.open(rcprog.USE);
                 var obj = new Dict<long, string>();
                 foreach (var r in c.rows("select addr, obj from fn where obj != ''")) obj[(long)r[0]] = (string)r[1];
-                foreach (var r in c.rows("select distinct fn, target from call where kind = 'call'")) {
+                foreach (var r in c.rows("select distinct fn, target from call where kind in ('call', 'jmp')")) {       // a tail jump to a function of the same file as well (review 13, finding 6)
                     long f = (long)r[0], t = (long)r[1];
                     if (f != t && obj.TryGet(f, out var o) && obj.TryGet(t, out var q) && o == q) D.SetDefault(f, () => []).Add(t);
                 }
@@ -88,9 +88,13 @@ public static class rctu {
 
     /// <summary>a definition for one declaration of FUN_x (its declared types) that calls x's own body k_x::kbody, kept from expansion; null when an argument or the
     /// result would change class</summary>
-    static string? wrapper(string ret, long x, Lst<string> pars, (string ret, Lst<string> pars) own, bool c) {
+    static string? wrapper(string ret, long x, Lst<string> pars, (string ret, Lst<string> pars) own, bool c, bool stat = false) {
+        // a caller that drops the result declares the callee void; the callee keeps its own result, so the wrapper does too (its declaration goes: review 13, k8)
+        if (ret.Trim() == "void" && own.ret.Trim() != "void" && (stat || !c)) ret = own.ret;
         if (pars.Count != own.pars.Count || cls(ret) != cls(own.ret) || cls(ret) == "s" || range(pars.Count).Any(i => cls(pars[i]) != cls(own.pars[i]) || cls(pars[i]) == "s")) return null;
         string ns = $"k_{x:x}", args = string.Join(", ", range(pars.Count).Select(i => $"({qualify(own.pars[i], ns)})a{i}")), call = $"{ns}::kbody({args})";
+        // a callee the caller relied on to leave scratch registers alone was a static function of the file (class 4, LoAddCallScratchRegs 100be5f0): static, C++ linkage
+        if (stat) return $"static __declspec(noinline) {ret} FUN_{x:x}({string.Join(", ", range(pars.Count).Select(i => $"{pars[i]} a{i}"))}) {{ {(ret == "void" ? call + ";" : $"return ({ret}){call};")} }}";
         return $"{(c ? "extern \"C\" " : "")}__declspec(noinline) {ret} FUN_{x:x}({string.Join(", ", range(pars.Count).Select(i => $"{pars[i]} a{i}"))}) {{ {(ret == "void" ? call + ";" : $"return ({ret}){call};")} }}";
     }
 
@@ -119,23 +123,36 @@ public static class rctu {
             if (gret is not null && gpars is not null) T[g] = (gret, gpars, body);
         }
         var front = new Lst<string>(); var done = new Set<long>();
+        // a callee the caller relies on has a register set of its own only when every function it calls was known to the compiler as well (the set of a call to an unknown
+        // function is all scratch registers: LoAddCallScratchRegs 100be5f0, 13.53): the closure of the static callees over their own calls is static too (review 13, k5: `tj` jumps on to `divr`)
+        var stat0 = rcfn.KNOWNBY.TryGetValue(va, out var kb0) ? kb0 : new HashSet<long>();
+        var need = new HashSet<long>(stat0.Where(T.Has));
+        for (bool grew = true; grew;) {
+            grew = false;
+            foreach (long g in need.ToList()) foreach (string l in T[g].body)
+                if (DECL_IN.Match(l) is { Success: true } mm && Convert.ToInt64(mm.Groups[2].Value[4..], 16) is long xx && T.Has(xx) && need.Add(xx)) grew = true;
+        }
         foreach (long g in order.AsEnumerable().Reverse()) {                                 // the deepest first: a member's callees stand in front of it
             if (!T.TryGet(g, out var t)) continue;
             front.Add($"namespace k_{g:x} {{");
             foreach (string l in t.body) {
                 if (DECL_IN.Match(l) is { Success: true } m && !m.Groups[3].Value.Contains("...") && Convert.ToInt64(m.Groups[2].Value[4..], 16) is long x && done.Has(x)
-                    && wrapper(m.Groups[1].Value, x, types(m.Groups[3].Value), (T[x].ret, T[x].pars), false) is string w) front.Add(w);
+                    && wrapper(m.Groups[1].Value, x, types(m.Groups[3].Value), (T[x].ret, T[x].pars), false, need.Contains(g) && need.Contains(x)) is string w) front.Add(w);
                 else front.Add(l);
             }
             front.Add("}");
             done.Add(g);
         }
-        var lines = text.Split('\n');
+        var lines = text.Split('\n'); var stat = rcfn.KNOWNBY.TryGetValue(va, out var kb) ? kb : new HashSet<long>();
+        var wrote = new HashSet<long>();                                                     // the static callees whose wrapper was written
         foreach (string l0 in lines) {                                                       // the caller's own declarations of members
             string l = l0.TrimEnd('\r');
             if (DECL.Match(l) is { Success: true } m && !m.Groups[3].Value.Contains("...") && Convert.ToInt64(m.Groups[2].Value[4..], 16) is long x && done.Has(x)
-                && wrapper(m.Groups[1].Value, x, types(m.Groups[3].Value), (T[x].ret, T[x].pars), true) is string w) front.Add(w);
+                && wrapper(m.Groups[1].Value, x, types(m.Groups[3].Value), (T[x].ret, T[x].pars), true, stat.Contains(x)) is string w) { front.Add(w); if (stat.Contains(x)) wrote.Add(x); }
         }
+        // the extern "C" declaration of a callee made static goes: a static definition may not follow it.  Only where the wrapper was written (review 13: a caller that passes
+        // other arguments or ignores the result gets no wrapper, and then keeps its declaration)
+        if (wrote.Count > 0) lines = lines.Where(l => !(DECL.Match(l.TrimEnd('\r')) is { Success: true } m2 && !m2.Groups[3].Value.Contains("...") && Convert.ToInt64(m2.Groups[2].Value[4..], 16) is long x2 && wrote.Contains(x2))).ToArray();
         // the caller's own declarations (types, the members' extern "C" declarations) come first: the definitions go behind the last declaration line
         int last = -1;
         for (int i = 0; i < lines.Length; i++) { string l = lines[i].TrimEnd('\r'); if (DEF.IsMatch(l)) break; last = i; }

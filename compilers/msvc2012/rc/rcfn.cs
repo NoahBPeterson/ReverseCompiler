@@ -44,6 +44,104 @@ public static partial class rcfn {
         if (re.match(@"^FUN_([0-9a-f]+)$", f) is not { } m) return GONE.match(f) is not null;
         return rcpe.called(int64(m.g(1), 16)) is { } n && GONE.match(n) is not null;
     }
+    /// <summary>callers and the callees whose calls left a scratch register standing that the caller reads behind the call: the compiler knew those callees as static functions of the same file
+    /// compiled before the caller (LoAddCallScratchRegs 100be5f0 asks for a function symbol of class 4 with call-graph information: probes runs/low/claude/pa/kx/k1.cpp, k2.cpp, only `static` callees)</summary>
+    public static readonly System.Collections.Concurrent.ConcurrentDictionary<long, HashSet<long>> KNOWNBY = new();
+    public static void knownby(long caller, long callee) { var S = KNOWNBY.GetOrAdd(caller, _ => new()); lock (S) S.Add(callee); }
+    /// <summary>does the code behind the call at ins[k] read a scratch register the callee leaves alone before writing it?  Only then did the compiler rely on the callee's register set (13.53): a
+    /// register no one reads behind the call is of no meaning there, and leaving it standing would only tie unrelated values together (partial writes, arguments of later calls).  The ways on: both
+    /// sides of a conditional jump (review 13: a read on the taken side only), at most 96 instructions, up to `ret`, a jump through a register, or the next call or tail jump, which read a kept
+    /// argument register when the callee's own scan says it reads it (review 13: a kept register handed on as an argument)</summary>
+    public static bool carries(Lst<Ins> ins, long k, HashSet<string> kept) {
+        if (kept.Count == 0) return false;
+        var at = new Dictionary<long, int>(); for (int q = 0; q < ins.Count; q++) at[ins[q].addr] = q;
+        var work = new Stack<(long j, HashSet<string> done)>(); work.Push((k + 1, new HashSet<string>()));
+        var seen = new HashSet<long>(); int steps = 0;
+        bool hands(long tgt, HashSet<string> done) {                          // a later call or tail jump takes a kept register as an argument
+            try { var (R, _, _) = rcsig.live_in(tgt); return R.Any(r => kept.Contains(r) && !done.Contains(r)); } catch (Exception) { return false; }
+        }
+        while (work.Count > 0) {
+            var (j0, done) = work.Pop();
+            for (long j = j0; j < ins.Count && steps < 96; j++, steps++) {
+                if (!seen.Add(j)) break;
+                var x = ins[(int)j]; string mn = x.rep ? x.mn.Words()[-1] : x.mn;
+                if (mn == "ret") break;      // rax at the return: of meaning only when the function has a result, which is decided later; not taken as a reason
+                if (mn is "call" or "jmp") {
+                    bool direct = x.ops.Count == 1 && x.ops[0].k == "i";
+                    if (direct && (mn == "call" || !at.ContainsKey(x.ops[0].val)) && hands(x.ops[0].val, done)) return true;
+                    if (mn == "jmp" && direct && at.TryGetValue(x.ops[0].val, out int to)) { j = to - 1; continue; }
+                    break;
+                }
+                bool pure = mn is "mov" or "movzx" or "movsx" or "movsxd" or "lea" or "movss" or "movsd" or "movaps" or "movups" or "movd" or "movq" or "cvtsi2ss" or "cvtsi2sd" || mn.StartsWith("set");
+                // `xor r, r` and its kin read nothing: they write a zero (k12 of review 13 was taken for a read of ecx)
+                if (mn is "xor" or "sub" or "pxor" or "xorps" or "xorpd" && x.ops.Count == 2 && x.ops[0].k == "r" && x.ops[1].k == "r" && full(x.ops[0].reg!) == full(x.ops[1].reg!)) { done.Add(full(x.ops[0].reg!)); continue; }
+                for (int q = 0; q < x.ops.Count; q++) {
+                    var o = x.ops[q];
+                    if (o.k == "m") { foreach (var r in new[] { o.@base, o.index }) if (r is not null && full(r) is var fr && kept.Contains(fr) && !done.Contains(fr)) return true; continue; }
+                    if (o.k != "r") continue; string f = full(o.reg!);
+                    if ((q > 0 || !pure) && kept.Contains(f) && !done.Contains(f)) return true;
+                }
+                if (mn[0] == 'j' && x.ops.Count == 1 && x.ops[0].k == "i" && at.TryGetValue(x.ops[0].val, out int t2)) work.Push((t2, new HashSet<string>(done)));
+                if (x.ops.Count > 0 && x.ops[0].k == "r" && (x.ops[0].w >= 32 || x.ops[0].reg!.StartsWith("xmm"))) done.Add(full(x.ops[0].reg!));
+            }
+        }
+        return false;
+    }
+    /// <summary>the scratch registers that keep their value across the call at ins[k] to tgt: those the callee's code does not write (kills), and only when the code behind the call reads
+    /// one of them (carries); null: all are destroyed.  rax and xmm0 are never kept: a read of them behind a call is its result, no sign that the caller relied on the callee's set, and a
+    /// callee whose code the decode does not see whole (a part elsewhere, a shared end) would lose its result (c890: 46 of the 400 big look functions further, a test of a call's bool
+    /// result read as `0 != 0`).  The compiler keeps a value in rax across a callee without result (review 13, cs2): not reversed, noted</summary>
+    public static HashSet<string>? kept(Lst<Ins> ins, long k, long? tgt) {
+        if (tgt is not long t || t <= 0xffff) return null;
+        var K = kills(t); var S = VOLATILE.Where(r => r != "rax" && r != "xmm0" && !K.Contains(r)).ToHashSet();
+        return S.Count > 0 && carries(ins, k, S) ? S : null;
+    }
+    static (object im, Dict<long, HashSet<string>> D)? _KILLS;
+    internal static string full(string r) => r switch {
+        "eax" or "ax" or "al" or "ah" => "rax", "ecx" or "cx" or "cl" or "ch" => "rcx", "edx" or "dx" or "dl" or "dh" => "rdx",
+        "r8d" or "r8w" or "r8b" => "r8", "r9d" or "r9w" or "r9b" => "r9", "r10d" or "r10w" or "r10b" => "r10", "r11d" or "r11w" or "r11b" => "r11",
+        _ when r.StartsWith("ymm") => "xmm" + r[3..], _ => r };
+    /// <summary>the scratch registers (VOLATILE) the function at va may change, its own callees included; all of them when it cannot be read (an import, a jump through memory, code it cannot decode).
+    /// LoAddCallScratchRegs 100be5f0 (ch13 13.53): when the callee is known to the compiler (its code made earlier in the same file), the call's register set names only the registers the callee really
+    /// changes, so a value stays in rcx, rdx, r8 .. across the call (probe runs/low/claude/leafold/cs.cpp cs1: `mov ecx, [rcx]; call pure3; add eax, ecx`).  A caller that did not know the callee reads no
+    /// scratch register behind the call, so the set read from the callee's bytes only serves the reads the code has</summary>
+    public static HashSet<string> kills(long va, int depth = 0) {
+        var im = rcpe.image(); if (_KILLS is not { } t || !ReferenceEquals(t.im, im)) _KILLS = t = (im, new());
+        if (t.D.TryGet(va, out var known)) return known; var ALL = VOLATILE.ToHashSet();
+        if (depth > 4 || env("RC_KILLS") == "0") return ALL;
+        t.D[va] = new HashSet<string>();                              // a call back into the function adds nothing to what its own code writes (review 13: a recursive callee)
+        var got = kills_of(va, depth, im, ALL); t.D[va] = got; if (env("RC_WHY") == "kills") Console.Error.WriteLine($"kills {va:x}: {string.Join(" ", got)}"); return got;
+    }
+    static HashSet<string> kills_of(long va, int depth, rcpe.Image im, HashSet<string> ALL) {
+        try {
+            long rva = va - im.@base; if (rva <= 0 || rcpe.imports().Has(va)) return ALL;
+            long i = im.rf_begin.IndexOf(rva); long size = i >= 0 ? im.rf[(int)i].Item2 - rva : rcprog.size($"0x{va:x}") ?? 512;
+            var W = new HashSet<string>(); long far = va;
+            foreach (var x in MD.disasm(im.read(va, size), va)) {
+                Ins y; try { y = _ins(x, 0); } catch (Exception) { return ALL; }
+                string mn = y.rep ? y.mn.Words()[-1] : y.mn;
+                if (mn == "call") { if (y.ops.Count == 1 && y.ops[0].k == "i") W.UnionWith(kills(y.ops[0].val, depth + 1)); else return ALL; continue; }
+                if (mn[0] == 'j' && y.ops.Count == 1 && y.ops[0].k == "i") {
+                    long g = y.ops[0].val;
+                    if (mn == "jmp" && (g < va || g >= va + size)) { W.UnionWith(kills(g, depth + 1)); if (x.address + x.size > far) break; continue; }      // a tail jump, forward or back
+                    if (g > far) far = g;
+                    if (mn == "jmp" && x.address + x.size > far) break;        // a jump back with nothing ahead: the function ends here (review 13: a leaf without unwind record)
+                    continue;
+                }
+                if (mn == "jmp") { if (rcsig.tables(va, x.address) is not null) continue; return ALL; }     // a switch: its cases lie in the function's own bytes; other jumps through a register: unknown
+                if (mn == "ret") { if (x.address + x.size > far) break; continue; }
+                if (mn is "cmp" or "test" or "push" or "bt" or "nop" or "int3" || mn.StartsWith("comis") || mn.StartsWith("ucomis")) continue;
+                if (mn is "cdq" or "cqo") W.Add("rdx"); else if (mn is "cdqe" or "cwde") W.Add("rax");
+                else if (mn is "mul" or "div" or "idiv" || mn == "imul" && y.ops.Count == 1) W.UnionWith(["rax", "rdx"]);
+                else if (mn is "movs" or "stos" or "movsb" or "movsd" or "movsq" or "stosb" or "stosd" or "stosq" && y.rep) W.UnionWith(["rcx", "rsi", "rdi", "rax"]);
+                else if (mn is "cpuid" or "rdtsc" or "rdtscp" or "syscall" or "xgetbv") return ALL;
+                if (y.ops.Count > 0 && y.ops[0].k == "r") W.Add(full(y.ops[0].reg!));
+                if (mn is "xchg" or "xadd" && y.ops.Count > 1 && y.ops[1].k == "r") W.Add(full(y.ops[1].reg!));
+                if (mn == "cmpxchg") W.Add("rax");
+            }
+            W.IntersectWith(ALL); return W;
+        } catch (Exception) { return ALL; }
+    }
     static (object im, Dict<long, bool> D)? _NEVER;
     /// <summary>does the function at va never come back?  No `ret` of it can be reached: every way ends in a call that does not come back itself (`throw`, a runtime function declared so), or a loop.
     /// The compiler knows it from the declaration (symbol +0x20 bit 7) or from the body it has compiled before (BottomUpInformation::get_ipIsNoReturn), and RdrFunction 1014a5a0 puts the jump 0x54e behind

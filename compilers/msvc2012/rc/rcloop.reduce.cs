@@ -183,7 +183,7 @@ public static partial class rcloop {
             foreach (var t in body.Select(k => RDSET.match(B[k])?.g(1)).Where(t => t is not null && t != S1 && t != S2 && t != I).Concat(rtemps.Keys)) o.decl = new(o.decl.Where(x => !re.compile($@"\b{t};$").Has(x.Strip())));
             o.body = new(L.Where(l => l != "").SelectMany(l => l.Split("\n"))); return sums(o);
         }
-        return sumsdown(s);
+        return sumsjoined(sumsdown(s));
     }
     static readonly Rx RDPINIT = re.compile(@"^(v\d+) = \(P\)\(\(s8\)(\w+) \+ (.+) \* (\d+)\);$"), RDCNT = re.compile(@"^(v\d+) = \(P\)\(s8\)\(\(\(u8\)(.+) \+ 18446744073709551614ui64 >> 1\) \+ 1ui64\);$"),
         RDREST = re.compile(@"^(v\d+) = \(u8\)\(\(s8\)(v\d+) \+ \(s8\)\2\);$"), RDLD0 = re.compile(@"^(v\d+) = \1 \+ (\*\((\w+)\*\)\(s8\)(v\d+));$"), RDLD1 = re.compile(@"^(v\d+) = \1 \+ \*\((\w+)\*\)\(\(s8\)(v\d+) \+ (\d+)i64\);$"),
@@ -227,4 +227,115 @@ public static partial class rcloop {
         }
         return s;
     }
+
+    static readonly Rx RJDIFF = re.compile(@"^(v\d+) = \(P\)\(\(s8\)(\w+) - \(s8\)(\w+)\);$"), RJPINIT = re.compile(@"^(v\d+) = \(P\)\(\(s8\)(\w+) \+ (\d+)i64\);$"),
+        RJCNT = re.compile(@"^(v\d+) = (?:\(P\)\(s8\)\()?\(\(u8\)(.+?) (?:- 2ui64|\+ 18446744073709551614ui64) >> 1\) \+ 1ui64\)?;$"),
+        RJREST = re.compile(@"^(v\d+) = (?:(v\d+) \* 2ui64|\(u8\)\(\(s8\)(v\d+) \+ \(s8\)\3\));$"),
+        RJPSTEP = re.compile(@"^(v\d+) = \(P\)\(\(s8\)\1 \+ (\d+)i64\);$"), RJCSTEP = re.compile(@"^(v\d+) = (?:\1 - 1ui64|\(P\)\(\(s8\)\1 - 1i64\));$"),
+        RJCEND = re.compile(@"^\} while \((?:\(s8\))?(v\d+) != (?:\(u8\))?0(?:u)?i64\);$"),
+        RJACC = re.compile(@"^(v\d+) = (?:\1 \+ (.+)|\((?:P|s8|u8|s4|u4)\)\(\((?:s8|u8)\)\1 \+ (.+)\));$"), RJTMP = re.compile(@"^(v\d+) = (.+);$");
+
+    /// <summary>The same as sumsdown when the element reads two arrays that LoptCombineInductionVariables 1015f1c0 (11.153 step 2) joined into one stepped pointer p over the one array and
+    /// the difference d of the other to it (ch11b 11.281, 11.340 with 11a): behind `n - k >= 2` the count c = (n - k - 2) / 2 + 1 and the rest's index r = 2c; the body adds E(2j) to one
+    /// sum and E(2j + 1) to a second (through temporaries or not), where every access of E goes through p (the array p started on, p = base + C) or d + p (the other array), steps p by two
+    /// elements (where the scheduler put the step: the accesses behind it carry its correction, SchmdBreakDep 100e5fa0) and counts c down to 0; the one pass adds E(r) to a third sum when
+    /// r &lt; n.  Back to one loop over the rest's own element E(r) with r as the index from 0.  Probes runs/low/claude/leafold/vr2.cpp vs3 (the rest of a vectorized dot product),
+    /// vr3.cpp (sums the vectorizer does not take)</summary>
+    public static Src sumsjoined(Src s) {
+        var B = s.body;
+        for (int i = 0; i + 1 < B.Count; i++) {
+            if (RDGUARD.match(B[i]) is not { } gm) continue; string N = gm.g(1);
+            int d = 1, e = i + 1; for (; e < B.Count; e++) { if (B[e].EndsWith("{")) d++; if (B[e] == "}" || B[e].StartsWith("} ")) { d--; if (d == 0) break; } } if (e >= B.Count || B[e] != "}") continue;
+            int dol = Enumerable.Range(i + 1, e - i - 1).FirstOrDefault(q => B[q] == "do {", -1); if (dol < 0) continue;
+            // in front of the loop, in any order: the differences, the pointer's start, the count, the rest's index
+            var diffs = new Dictionary<string, (string X, string Y)>(); string? P = null, bas = null, C = null, R = null, CN = null; long C0 = 0; bool badpre = false;
+            for (int q = i + 1; q < dol; q++) {
+                if (RJDIFF.match(B[q]) is { } dm) diffs[dm.g(1)] = (dm.g(2), dm.g(3));
+                else if (P is null && RJPINIT.match(B[q]) is { } pm) { P = pm.g(1); bas = pm.g(2); C0 = long.Parse(pm.g(3)); }
+                else if (C is null && RJCNT.match(B[q]) is { } cm) { C = cm.g(1); CN = cm.g(2); }
+                else if (R is null && RJREST.match(B[q]) is { } rm) { R = rm.g(1); if ((on(rm[2]) ? rm.g(2) : rm.g(3)) != C) badpre = true; }
+                else badpre = true;
+            }
+            if (badpre || P is null || C is null || R is null || bas is null || diffs.Values.Any(q => q.Y != bas)) continue;
+            // the count's limit may stand in a variable set once in front (`v5 = (s8)a2`)
+            string once(string x) => RDTOK.sub(m => Enumerable.Range(0, i).Where(q => RDSET.match(B[q]) is { } qm && qm.g(1) == m.g(0)).ToList() is { Count: 1 } one && Enumerable.Range(0, B.Count).Count(q => RDSET.match(B[q]) is { } qm2 && qm2.g(1) == m.g(0)) == 1 ? "(" + RDSET.match(B[one[0]])!.g(2) + ")" : m.g(0), x);
+            if (bare(once(CN!)) != bare(once(N)) && bare(CN!) != bare(N)) continue;
+            // the body: sum lines and temporaries, the pointer's step anywhere, the count's step, the end
+            int b0 = dol + 1, de = Enumerable.Range(b0, e - b0).FirstOrDefault(q => B[q].StartsWith("} while"), -1);
+            if (de < 0 || RJCEND.match(B[de]) is not { } ce || ce.g(1) != C || de + 1 != e || RJCSTEP.match(B[de - 1]) is not { } cs || cs.g(1) != C) continue;
+            var steps = Enumerable.Range(b0, de - 1 - b0).Where(q => RJPSTEP.match(B[q]) is { } pq && pq.g(1) == P).ToList(); if (steps.Count != 1) continue;
+            int pst = steps[0]; long step = long.Parse(RJPSTEP.match(B[pst])!.g(2));
+            // behind the step an access through p reads offset + step of the pass's p in front of it
+            var PO = re.compile($@"\(s8\){P}(?: \+ (-?\d+)i64)?\)");
+            string fixoff(string l) => PO.sub(m => { long o = (on(m[1]) ? long.Parse(m.g(1)) : 0) + step; return o == 0 ? $"(s8){P})" : $"(s8){P} + {o}i64)"; }, l);
+            var body = new List<string>(); for (int q = b0; q < de - 1; q++) if (q != pst) body.Add(q > pst ? fixoff(B[q]) : B[q]);
+            var tmp = new Dictionary<string, string>(); var acc = new List<(string S, string E)>(); bool bad = false;
+            foreach (var l0 in body) {
+                string l = l0;
+                foreach (var (tv, te) in tmp) l = word(tv).sub(_ => "(" + te + ")", l);
+                if (RJACC.match(l) is { } am) { acc.Add((am.g(1), on(am[2]) ? am.g(2) : am.g(3))); }
+                else if (RJTMP.match(l) is { } tm && !word(tm.g(1)).Has(tm.g(2))) tmp[tm.g(1)] = tm.g(2);
+                else { bad = true; break; }
+            }
+            if (bad || acc.Count != 2 || acc[0].S == acc[1].S) continue;
+            // every temporary was read by the sums only
+            if (tmp.Keys.Any(tv => Enumerable.Range(0, B.Count).Where(q => q < b0 || q >= de).Any(q => word(tv).Has(B[q])))) continue;
+            // the one pass: E(r) into a third sum
+            if (e + 3 >= B.Count || !B[e + 1].StartsWith($"if ((s8){R} < ") || B[e + 3] != "}" || RDSET.match(B[e + 2]) is not { } r3) continue;
+            string S3 = r3.g(1), E3 = r3.g(2);
+            if (RDLEAD.match(E3) is { } e3z && E3.StartsWith(e3z.g(1) + "(") && pclose(E3, e3z.g(1).Length) == E3.Length - 1) E3 = E3[e3z.g(1).Length..];
+            if (re.match(@"^\(?(?:\((?:s|u)[1248]\))?0(?:u?i64)? \+ (.+?)\)?$", E3) is { } z3 && (E3[0] != '(' || pclose(E3, 0) == E3.Length - 1)) E3 = z3.g(1);       // the third sum's start 0 added to its element
+            if (RDLEAD.match(E3) is { } e3c && E3.StartsWith(e3c.g(1) + "(") && pclose(E3, e3c.g(1).Length) == E3.Length - 1) E3 = E3[e3c.g(1).Length..];     // the third sum's own cast
+            var AX = re.compile($@"\*\((\w+)\*\)\(\(s8\)(\w+) \+ \(s8\){R} \* (\d+)\)");
+            long SZ = -1; bool okx = true;
+            string at(string e3, long j) => AX.sub(m => {
+                long sz = long.Parse(m.g(3)); if (SZ < 0) SZ = sz; if (sz != SZ) okx = false;
+                long off = j * sz - C0; string o = off == 0 ? "" : $" + {off}i64";
+                string X = m.g(2);
+                if (X == bas) return off == 0 ? $"*({m.g(1)}*)(s8){P}" : $"*({m.g(1)}*)((s8){P}{o})";
+                var dv = diffs.FirstOrDefault(q => q.Value.X == X).Key; if (dv is null) { okx = false; return m.g(0); }
+                return $"*({m.g(1)}*)((s8){dv} + (s8){P}{o})";
+            }, e3);
+            string x0 = at(E3, 0), x1 = at(E3, 1);
+            if (!okx || SZ <= 0 || step != 2 * SZ || !AX.Has(E3)) continue;
+            // the two copies: the same expression for the elements 2j and 2j + 1, in either sum; compared as sums of terms with parentheses opened (the temporaries were put in as groups)
+            // a value alone in parentheses needs none: a load put in for a temporary, `(E(v))` from `((s8)v)`
+            string nx(string x) {
+                x = sp(kw(s, x));
+                for (string y = ""; y != x;) { y = x; x = re.sub(@"\((E\(v\d+\)|\(s8\)v\d+)\)", m => m.g(1), x); x = re.sub(@"\((\*\(\w+\*\)\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))\)", m => m.g(1), x); }
+                return string.Join("+", nterms(x) ?? new List<string> { x });
+            }
+            int which = nx(acc[0].E) == nx(x0) && nx(acc[1].E) == nx(x1) ? 0 : nx(acc[1].E) == nx(x0) && nx(acc[0].E) == nx(x1) ? 1 : -1;
+            if (which < 0) { if (WHY) Console.Error.WriteLine($"sums joined refused: {nx(acc[0].E)} | {nx(x0)} | {nx(acc[1].E)} | {nx(x1)}"); continue; }
+            string S1 = acc[which].S, S2 = acc[1 - which].S; if (S3 == S1 || S3 == S2) continue;
+            static bool zero(string x) => bare(x).TrimEnd('i', '6', '4', 'u').TrimEnd('u') == "0";
+            bool zeroed(string v) { var D0 = Enumerable.Range(0, B.Count).Where(q => RDSET.match(B[q]) is { } qm && qm.g(1) == v).ToList(); var outside = D0.Where(q => q < i || q > e + 3).ToList(); return outside.Count == 1 && outside[0] < i && zero(RDSET.match(B[outside[0]])!.g(2)); }
+            if (!zeroed(S1) && !zeroed(S2) || !zeroed(S2) || !zeroed(S3) || !zeroed(R)) continue;
+            var w1 = word(S1); var w2 = word(S2); var w3 = word(S3);
+            int meet = Enumerable.Range(e + 4, B.Count - e - 4).FirstOrDefault(q => w1.Has(B[q]) || w2.Has(B[q]) || w3.Has(B[q]), -1); if (meet < 0) continue;
+            string ml = B[meet]; string head = ml.StartsWith("return ") ? "return " : RDSET.match(ml) is { } mm ? mm.g(1) + " = " : ""; if (head == "" || !ml.EndsWith(";")) continue;
+            string X2 = ml[head.Length..^1]; string rest = bare(X2).Replace("+", ""); foreach (var v in new[] { S1, S2, S3 }) { int at0 = rest.IndexOf(v, StringComparison.Ordinal); if (at0 < 0) { rest = "!"; break; } rest = rest.Remove(at0, v.Length); }
+            if (rest.Trim('(', ')') != "" || new[] { S1, S2, S3 }.Any(v => Enumerable.Range(e + 4, B.Count - e - 4).Any(q => q != meet && word(v).Has(B[q])))) continue;
+            var gone = new List<string> { P, C }; gone.AddRange(diffs.Keys);
+            if (gone.Append(R).Any(v => Enumerable.Range(e + 4, B.Count - e - 4).Any(q => word(v).Has(B[q])) || Enumerable.Range(0, i).Any(q => word(v).Has(B[q]) && !(RDSET.match(B[q]) is { } qm && qm.g(1) == v)))) continue;
+            if (new[] { S1, S2, S3 }.Any(v => Enumerable.Range(0, i).Any(q => word(v).Has(B[q]) && !(RDSET.match(B[q]) is { } qm && qm.g(1) == v && !word(v).Has(qm.g(2)))))) continue;
+            string lead = RDLEAD.match(X2) is { } ld ? ld.g(1) : "";
+            var o = s.copy(); var L = o.body; for (int q = i; q <= e + 3; q++) L[q] = "";
+            // the compiler's copy of the first test (LgZtripTest1 100496c0) may already enclose the block: `if (0 < n) { .. }` around it asks the same, and a second guard is none of the source's
+            int g0 = -1; for (int q = i - 1, dq = 0; q >= 0; q--) { if (B[q] == "}" || B[q].StartsWith("} ")) dq++; if (B[q].EndsWith("{")) { if (dq == 0) { g0 = q; break; } dq--; } }
+            bool guarded = g0 >= 0 && re.match(@"^if \(0 < (.+)\) \{$", B[g0]) is { } gg && bare(gg.g(1)) == bare(N);
+            // the element's address reads the index with a sign, `(s8)r`: the source's index had one; r is declared so (the rest's own `r = c * 2` made it unsigned)
+            bool signedix = E3.Contains($"(s8){R}");
+            string loop = $"do {{\n{S1} = {S1} + {E3};\n{R} = {R} + 1i64;\n}} while ({(signedix ? "" : "(s8)")}{R} < {N});";
+            L[i] = guarded ? loop : $"if (0 < {N}) {{\n{loop}\n}}";
+            L[meet] = head + lead + S1 + ";";
+            var drop = new List<string> { S2, S3 }; drop.AddRange(gone); drop.AddRange(tmp.Keys);
+            foreach (var v in drop.Distinct()) { o.decl = new(o.decl.Where(x => !re.compile($@"\b{v};$").Has(x.Strip()))); for (int q = 0; q < L.Count; q++) if (RDSET.match(L[q]) is { } dm2 && dm2.g(1) == v) L[q] = ""; }
+            if (signedix) { o.decl = new(o.decl.Select(x => re.compile($@"^\s*(?:u8|P) {R};$").Has(x) ? re.compile($@"(?:u8|P) {R};").sub($"s8 {R};", x) : x)); for (int q = 0; q < L.Count; q++) if (RDSET.match(L[q]) is { } zq && zq.g(1) == R && zero(zq.g(2))) L[q] = $"{R} = 0i64;"; }
+            if (WHY) Console.Error.WriteLine($"sums joined {S1} {E3}");
+            o.body = new(L.Where(l => l != "").SelectMany(l => l.Split("\n"))); return sumsjoined(o);
+        }
+        return s;
+    }
+
 }

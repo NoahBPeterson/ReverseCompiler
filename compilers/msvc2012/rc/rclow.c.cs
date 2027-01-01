@@ -1595,7 +1595,7 @@ public static partial class rclow {
                     if (flags && (y.mn.At(0) == 'j' && y.mn != "jmp" || y.mn.StartsWith(["set", "cmov"]) || y.mn is "adc" or "sbb") ||
                         value && (reads(y).Has(r) || y.mn == "ret" && r == "rax" && ret is not null)) return false;
                     flags = flags && (y.mn.StartsWith("mov", StringComparison.Ordinal) || y.mn is "lea" or "push" or "pop" or "jmp" or "nop" or "xchg");
-                    value = value && !written(y).Contains(r) && !(y.mn == "call" && rcfn.VOLATILE.Contains(r));
+                    value = value && !written(y).Contains(r);             // a call destroys what `written` says: the callee's own set when the code behind it relies on it (13.53)
                     k += 1;
                 }
                 if (value || flags)

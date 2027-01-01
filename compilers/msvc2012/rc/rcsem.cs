@@ -188,7 +188,8 @@ public static partial class rcsem {
                     } else if (mn == "lea" && o[0].w == 64 && o[1].index is null && st.Has(o[1].@base!)) {
                         if (o[0].reg != "rsp") st[o[0].reg!] = st[o[1].@base!] + o[1].disp;
                     } else if (mn == "call") {
-                        foreach (var v in rcfn.VOLATILE) st.Pop(v, 0);
+                        var KP = rcfn.kept(fn.ins, k, o.Count == 1 && o[0].k == "i" ? o[0].val : null);
+                        foreach (var v in rcfn.VOLATILE) if (KP is null || !KP.Contains(v)) st.Pop(v, 0);
                     } else if (mn == "pop") {
                         st.Pop(o[0].reg!, 0);
                     } else if (mn is "mul" or "imul" or "div" or "idiv" or "cdq" or "cqo" or "cmpxchg" or "xadd" or "xchg" or "rdtsc") {
@@ -1397,7 +1398,9 @@ public static partial class rcsem {
             foreach (var r in rcfn.ARG_G + rcfn.ARG_X) argv[r] = get(r);
             long? rsp = cur_rsp;
             if (tail) {
-                // the epilogue has run: stack arguments of a tail call are the caller's own (not modelled)
+                // the epilogue has run: a tail jump's stack arguments lie in the caller's own parameter slots.  LoCheckCallRetToJmp 1016cfe0 (20.45 step 2) asks for a store of each one into
+                // its slot, and the caller's own parameter handed on in its own place leaves no instruction (probe runs/low/claude/leafold/t5.cpp tf1): the cells as they stand at the jump
+                if (rsp is long r0 && env("RC_TAILARGS") != "0") foreach (long i in range(4, 12)) argv[new Tup("t", i)] = get(slot(r0 + 0x28 + 8 * (i - 4)));
             } else
                 foreach (long s in argslots) {
                     var v = st.Get(slot(s));
@@ -1405,12 +1408,15 @@ public static partial class rcsem {
                 }
             var c = new V("call", fnv is not null ? [fnv] : [], 64, "i", new CallX { target = tgt, argv = argv, tail = tail, wr = wr.Copy(), rsp = rsp }, k, true);
             effect(c);
+            // a callee of the same binary changes only the scratch registers its code writes (LoAddCallScratchRegs 100be5f0, 13.53: the compiler keeps values in the others when it knew the callee)
+            var KP = !tail ? rcfn.kept(fn.ins, k, tgt) : null;
             foreach (var r in rcfn.VOLATILE) {
+                wr.Pop(r, 0);                                   // written for this call: a register the callee leaves standing is still no argument of the next call
+                if (KP is not null && KP.Contains(r)) continue;
                 st[r] = new("undef", null, 64, "i", new Tup("call", k), k);
-                wr.Pop(r, 0);
             }
-            st["rax"] = new("ret", [c], 64, "i", "rax", k);
-            st["xmm0"] = new("ret", [c], 128, "v", "xmm0", k);
+            if (KP is null || !KP.Contains("rax")) st["rax"] = new("ret", [c], 64, "i", "rax", k);      // a callee that writes neither has no result: rax keeps its value (review 13)
+            if (KP is null || !KP.Contains("xmm0")) st["xmm0"] = new("ret", [c], 128, "v", "xmm0", k);
             st["fl"] = new("undef", null, 64, "fl", "call", k);
             if (!tail) {
                 foreach (long s in argslots) st[slot(s)] = new("undef", null, 64, "i", new Tup("call", k), k);

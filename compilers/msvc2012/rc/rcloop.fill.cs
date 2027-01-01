@@ -1,7 +1,7 @@
 /// <summary>rcloop, third part: loops the compiler gave to one block operation</summary>
 public static partial class rcloop {
     static readonly Rx FILLS = re.compile(@"^__stos([bwdq])\((.*)\);$"), MOVES = re.compile(@"^(?:\(void\))?(?:\([^()]*\(\*\)\([^()]*\)\))?\(?FUN_([0-9a-f]+)\)?\((.*)\);$"),
-        DOWNBY = re.compile(@"^(.*) >> (\d)$"), MASKED = re.compile(@"\((v\d+) & (?:1152921504606846975|576460752303423487|288230376151711743)(?:i64|ui64)\)"), HELD2 = re.compile(@"\*\(\w+ ?\*\)|FUN_"), HELD = re.compile(@"\*\(|\bDAT_|FUN_|&");
+        DOWNBY = re.compile(@"^(.*) >> (\d)$"), MASKED = re.compile(@"\((?:\(u8\)(?:\(u4\))?)?([va]\d+) & (?:1152921504606846975|576460752303423487|288230376151711743)(?:i64|ui64)\)"), HELD2 = re.compile(@"\*\(\w+ ?\*\)|FUN_"), HELD = re.compile(@"\*\(|\bDAT_|FUN_|&");
     /// <summary>how the value of every `rep stos` was made as wide as the register, in the order of the code: "s" with its sign, "u" without, "" not to be seen</summary>
     public static readonly ThreadLocal<Lst<string>> EXTENDED = new(() => []);
 
@@ -36,7 +36,9 @@ public static partial class rcloop {
             var B = L[at].b!; long k0 = next(range(B.Count).Where(k => B[k].line && FILLS.Has(B[k].h)), -1L);
             bool moves = k0 < 0;
             if (moves) k0 = next(range(B.Count).Where(k => B[k].line && MOVES.match(B[k].h) is M m && int64(m.g(1), 16) is var f && f != 0 && (f == mc || f == mm)), -1L);
-            if (k0 < 0 || B.Cut(0, k0).Any(y => !rcalt.isset(y) || HELD.Has(rcalt.DEF.match(y.h)!.g(2)))) return null;
+            // in front of the fill only copies; a float put into the bytes of a whole number is the value of a fill of floats (below)
+            static bool pun(Nd y) => y.line && re.match(@"^\*\(f[48]\*\)&v\d+ = [^;]*;$", y.h) is not null;
+            if (k0 < 0 || B.Cut(0, k0).Any(y => !pun(y) && (!rcalt.isset(y) || HELD.Has(rcalt.DEF.match(y.h)!.g(2))))) return null;
             if (compared(rcalt.cond(L[at])) is not var (l, rel, r)) return null;
             if (rel is ">" or ">=") (l, rel, r) = (r, TURN[rel], l);
             if (rel == "!=" && NIL0.Is(plain(l))) (l, r) = (r, l);
@@ -64,12 +66,15 @@ public static partial class rcloop {
                 if (DOWNBY.match(len) is M q && outer(q.g(1)) is var o1 && !o1.Contains(" >> ") && 1L << (int)int64(q.g(2)) == U) (len, by) = (q.g(1), 1);
                 len = MASKED.sub(_ => _.g(1), len);
                 if (linear(s, len, true) is not Lin X || X.at.Count == 0) return null;
-                if (T == "s4" && (O[2].Contains("(u8)(u4)") || O[2].Contains("(u8)((u4)"))) return null;               // a count without a sign behind a guard with one: no address read (s8)i, `while (n > 0) { *p++ = 0; n--; }` (probe q1 e18)
                 X = new Lin().add(X, by); Int S = X.at.Values.First().n;
+                // a count without a sign behind a guard with one: no address read (s8)i, `while (n > 0) { *p++ = 0; n--; }` (probe q1 e18).  Around an inner loop of constant length the outer
+                // count is made without a sign all the same (probe runs/low/claude/leafold/sb.cpp sb2): only a fill of one element per pass is refused
+                bool nosign = T == "s4" && (O[2].Contains("(u8)(u4)") || O[2].Contains("(u8)((u4)"));
                 string pk = X.at.Items.First().k;
                 if (!P.at.TryGet(pk, out var pv) || pv.n == 0 || mod(S, pv.n) != 0) return null;
                 S = fdiv(S, pv.n);
                 if (S <= 0 || S > 4096 || !new Lin().add(P, S).same(X) || mod(S, U) != 0) return null;
+                if (nosign && S == U) return null;
                 Lin? at1(string p) => linear(s, re.sub(@"^\((?:unsigned )?\w+(?: \w+)* \*\)", "", p)) is Lin D ? D.add(A, -S) : null;
                 string? place(string p, Int off, string more = "") {
                     if (at1(p) is not Lin D) return null;
@@ -84,7 +89,21 @@ public static partial class rcloop {
                     string sg = signs.Count == s0.body.Count(y => FILLS.Has(y)) && s.body.Count(y => FILLS.Has(y)) is var left && nth + signs.Count - left is var z0 && z0 >= 0 && z0 < signs.Count ? signs[z0] : "";
                     string Te = (sg == "u" ? "u" : "s") + U, val = open(re.sub(@"^\((?:unsigned )?\w+(?: \w+)*\)", "", O[1]));
                     string x = val;
-                    if (NUMB.match(val) is not M w0 || w0.end() != val.Length) {
+                    // a fill of floats goes through the bits of the float (LoptGenerateBlockMoveInit 10157e20: the value is stored and loaded as a whole number of its size); the reader prints
+                    // that as a variable whose only definition is the float put into its bytes: the element is the float (probe runs/low/claude/leafold/sb.cpp sb2)
+                    string? fl = U == 4 ? "f4" : U == 8 ? "f8" : null; string? punned = null;
+                    // The float is read once: a plain variable or parameter stands for itself; anything else (a call, a load, a computation) is put into a variable of its own in front
+                    // of the loop, and only when the line that put it into the bytes stands between the guard and the fill, where the loop takes its place (review 14, finding 1: `getf()`
+                    // was called in every pass)
+                    if (fl is not null && ISV.Is(val) && s.body.Where(y => y.StartsWith($"*({fl}*)&{val} = ")).ToLst() is { Count: 1 } PD && !s.body.Any(y => y.StartsWith(val + " = "))
+                        && s.body.Count(y => word(val).Has(y)) == 2) {
+                        string X0 = PD[0].Cut(($"*({fl}*)&{val} = ").Length, -1); bool inpad = B.Cut(0, k0).Any(y => y.line && y.h == PD[0]);
+                        if (re.match(@"^[av]\d+$", plain(X0)) is not null || NUMB.match(X0) is M nb && nb.end() == X0.Length) { x = plain(X0); Te = fl; punned = val; }
+                        // a load or a call would run on the way that skips the loop as well
+                        else if (inpad && !HELD2.Has(X0) && !HELD.Has(X0)) { string v = "v" + str(fresh++); extra.Add($"{fl} {v};"); front.Add(new Nd($"{v} = {X0};")); x = v; Te = fl; punned = val; }
+                        // otherwise the whole number with the float's bits is the element, read once where it stands (as before)
+                    }
+                    if (punned is null && (NUMB.match(val) is not M w0 || w0.end() != val.Length)) {
                         string tv = @typeof(s, val) ?? "";
                         if (!(ISV.Is(val) || ISAR.Is(val)) || tv != Te) {      // read once, in front of the loop: a load inside it would be read again after every store
                             string v = "v" + str(fresh++); extra.Add($"{Te} {v};"); front.Add(new Nd($"{v} = {(tv == Te ? val : $"({Te})" + (ISV.Is(val) || ISAR.Is(val) ? val : $"({val})"))};")); x = v;
@@ -117,7 +136,7 @@ public static partial class rcloop {
                 if (tail.Count == 1 && rest.Count > 0 && given(tail[0]) is string g1 && given(rest[0]) is string g2 && linear(s, g1, true) is Lin G1 && G1.same(N) && linear(s, g2, true) is Lin G2 && G2.same(A)) gives = true;
                 else if (!ends(tail, rest, ReferenceEquals(L, t))) return null;
             }
-            foreach (var y in B.Cut(0, k0)) if (tail.Count > 0 && !gives && rcalt.lines(tail).Any(z => word(rcalt.DEF.match(y.h)!.g(1)).Has(z))) return null;
+            foreach (var y in B.Cut(0, k0)) if (!pun(y) && tail.Count > 0 && !gives && rcalt.lines(tail).Any(z => word(rcalt.DEF.match(y.h)!.g(1)).Has(z))) return null;
             body.Add(new Nd($"{i} = {i} + {ONE[T]};"));
             var put = new Lst<Nd>(front) { new Nd($"{i} = {a1};"), new Nd($"while ({i} {rel} {typed(s, e, T)}) {{", body, null, "}") };
             if (gives) { rest[0] = new Nd($"return {i};"); }
