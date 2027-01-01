@@ -1754,9 +1754,13 @@ public static partial class rcread {
         if (lp != "0" && O.Get("loopix") != "0" && t.Contains("do {")) t = rcloop.natural(new Src(t), w => w == "vec" ? L.fn.packed && L.opts.Get("unr") != "0" : (w == "size" ? O.Get("lp_size") == "1" : O.Get("lp_" + w) != "0") && !(lp is "c" or "p" && w == "elem") && !(lp == "p" && w == "move")).text();     // "c": the constant stays in the stepped address
         if (ix != "0" && O.Get("idx") != "0" && t.Contains("do {")) t = rcloop.indexed(new Src(t)).text();
         if (O.Get("elem") != "0" && t.Contains("while (")) t = rcloop.elements(new Src(t)).text();
+        if (O.Get("empt") != "0" && (t.Contains(" > 0) {") || t.Contains("if (0 < "))) { var s1 = new Src(t); var s2 = rcloop.emptied(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // a loop that only stepped, gone with its final values (LoptHoistFinalValues 10157220), option empt
         if (t.Contains("do {")) { var s1 = new Src(t); var s2 = rcloop.inits(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // a start inside a guard that the code behind it reads
         if (O.Get("prod") != "0" && (t.Contains("do {") || O.Get("prod") == "any")) { var s1 = new Src(t); var s2 = rcloop.products(s1, O.Get("prod") == "any"); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // a stepped product of the counter (LoptStrengthReduce 1015e900), option prod
         if (O.Get("rot") != "0" && t.Contains("do {")) { var s1 = new Src(t); var s2 = rcloop.rotated(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // a loop tested at the top (LoptCalcLoopCount 1015d1e0 counts only those), option rot
+        if (O.Get("unj") != "0" && t.Contains("while (")) { var s1 = new Src(t); var s2 = rcloop.unjoined(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }       // two stepped addresses joined into one pointer and a difference (LoptCombineInductionVariables 1015f1c0), option unj
+        // a signed quotient or remainder by 2^k still in its lowered form (LoDivOrRemByPow2 1014d5f0): back to / and % (rcpow2), behind the loop rules, which compare the copies of an unrolled body in the lowered form
+        if (O.Get("pw2") != "0" && (t.Contains(" >> 31 & ") || t.Contains(" >> 63) & ") || t.Contains(" & -21474836"))) { var s1 = new Src(t); var s2 = rcpow2.inline(rcpow2.apply(s1)); if (!ReferenceEquals(s1, s2)) t = s2.text(); }
         if (p.Get("mm") != "0" && t.Contains("*(__m128*)")) t = rcagg.vectors(t, mm, L.ins);
         string van = p.StrOr("van") is { Length: > 0 } vn ? vn : "25";
         if (van != "0" && on(rckeep.empty(L.fn))) t = rckeep.objects(new Src(t), DEF, CALL, block, opens, simple, int64(van)).text();
@@ -1895,6 +1899,8 @@ public static partial class rcread {
             else if (make(with(cur, "ends", "0")) != best.t) (A["ends"], cur["ends"]) = (["", "0"], "");
             if (L0.opts.Get("rko") != "0" && make(with(cur, "rko", "0")) != best.t) (A["rko"], cur["rko"]) = (["", "0"], "");     // a register given out of turn (Lift.ranked, NColPrioritizeCandidates 10184d70): inferred from the order of the lives, the search may take it back
             if (make(with(cur, "rot", "0")) != best.t) (A["rot"], cur["rot"]) = (["", "0"], "");     // the loop tested at the top, or as the bytes stand
+            // the loop rules that give one source form of several: both forms tried (review 11, finding 6: `if (n > 0) { i = n; s = n * k; }` may be the source's own text)
+            foreach (string rk in new[] { "red", "empt", "unj", "pw2" }) if (make(with(cur, rk, "0")) != best.t) (A[rk], cur[rk]) = (["", "0"], "");
             if (best.t.Contains("while (") && make(with(cur, "prod", "any")) != best.t) (A["prod"], cur["prod"]) = (["", "any"], "");     // a stepped product of the counter where the reader wrote a while: the pad is not visible there
             if (best.t.Contains("_mm_cvtsi128_si32(") && make(with(cur, "vpart", "is")) != best.t) (A["vpart"], cur["vpart"]) = (["", "is"], "");     // parts of a vector variable read in place (ExtractSubreg 100cc9a0): the extracts come in another order than the intrinsics give
             if (L0.vstats != 0 && make(with(cur, "vst", "i")) != best.t) (A["vst"], cur["vst"]) = (["", "i", "im"], "");     // vector results as statements of their own (Lift.fold, GoptSingleUseCopyProp 1010c770)

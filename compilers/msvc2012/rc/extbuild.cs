@@ -312,13 +312,30 @@ public static partial class extbuild {
             var found = set(UNRES.findall2(p.stdout).Select(q => on(q.Item1) ? q.Item1 : q.Item2));
             if (attempt == 0) {
                 unres = found;
-                if (!on(unres)) break;
-                stub_obj(stub, unres);
+                // thread-local variables: the image needs a directory of its own, which the CRT's tlssup makes (RdrTLSAccess 101e2430 reads gs:[0x58][_tls_index] + the variable's
+                // place in .tls): without it the reader cannot tell the index load from any other (probe runs/low/claude/leafold/tl.cpp)
+                bool tls = unres.Has("_tls_index");
+                if (tls) { objs = objs + [tls_obj(@out, cl, cenv)]; unres.Discard("_tls_index"); }
+                if (!on(unres) && !tls) break;
+                if (on(unres)) stub_obj(stub, unres);
             }
             left = found;
         }
         if (!Path.Exists(dll)) throw new RuntimeError("link failed: " + p.stdout.Cut(-2000));
         return (dll, pdb, objs.Count, (unres.Count, on(unres) ? left.Count : 0), unres);
+    }
+    /// <summary>an object that gives a linked image the thread-local directory the CRT's tlssup gives it: the start and end of .tls, the index variable, the directory itself</summary>
+    static string tls_obj(string dir, string cl, Dict<string, string> cenv) {
+        string src = dir + "\\tlssup.c", obj = dir + "\\tlssup.obj";
+        save(src, string.Join("\n", [
+            "#pragma section(\".tls\", read, write)", "#pragma section(\".tls$ZZZ\", read, write)",
+            "__declspec(allocate(\".tls\")) char _tls_start = 0;", "__declspec(allocate(\".tls$ZZZ\")) char _tls_end = 0;",
+            "unsigned long _tls_index = 0;",
+            "typedef struct { unsigned __int64 s, e, i, c; unsigned long z, ch; } TD;",
+            "const TD _tls_used = { (unsigned __int64)&_tls_start, (unsigned __int64)&_tls_end, (unsigned __int64)&_tls_index, 0, 0, 0 };", ""]));
+        var p = Py.run([cl, "/nologo", "/c", "/GS-", "/TC", "/Fo" + obj, src], env: cenv.Items, timeout: 300, enc: System.Text.Encoding.Latin1);
+        if (p.returncode != 0 || !Path.Exists(obj)) throw new RuntimeError("tlssup failed: " + p.stdout.Cut(-1000));
+        return obj;
     }
     /// <summary>Name to look for at the declarator: last scope component without template arguments.</summary>
     // extbuild.py:333

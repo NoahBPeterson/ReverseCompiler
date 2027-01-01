@@ -99,6 +99,59 @@ public static partial class rcloop {
         return c.StartsAt(" && ", k + 1) ? (c.Cut(1, k), c.Cut(k + 5)) : (null, c);
     }
 
+    static readonly System.Text.RegularExpressions.Regex COPY1 = new(@"^(v\d+) = ((?:\((?:s|u)[1248]\)|\(P\))*[av]\d+);$");
+    /// <summary>the casts of two conditions that may change a value (narrower, the other sign at the same width, a signed value widened without sign, anything cast from an expression but a widening with
+    /// sign), copies made once written out and casts that give a variable its own type again taken away: a guard and a loop test that differ in them are two tests whatever their linear forms say
+    /// (LgZtripTest1 100496c0 copies the test as it is; review 10, review 11 finding 3: casts on expressions, on a definition written out, on another cast)</summary>
+    static bool castsdiffer(Src s, string g, string t) {
+        string? ty(string v) => v[0] == 'a' ? s.formals().Get(v) : s.type(v).Item1;
+        static int wid(string? t) => t switch { "s1" or "u1" => 1, "s2" or "u2" => 2, "s4" or "u4" => 4, "s8" or "u8" or "P" => 8, _ => 0 };
+        static bool uns(string t) => t[0] == 'u' || t == "P";
+        string ex(string x) {
+            for (int round = 0; round < 3; round++) foreach (var l in s.body) if (COPY1.Match(l) is { Success: true } m && word(m.Groups[1].Value).Has(x) && s.body.Count(z => z.StartsWith(m.Groups[1].Value + " = ")) == 1) x = word(m.Groups[1].Value).sub("(" + m.Groups[2].Value + ")", x);
+            x = x.Replace(" ", ""); string y;
+            do {
+                y = x; x = System.Text.RegularExpressions.Regex.Replace(x, @"(?<![\w\]])\(((?:\((?:s|u)[1248]\)|\(P\))*[av]\d+)\)", "$1");
+                x = System.Text.RegularExpressions.Regex.Replace(x, @"\((s[1248]|u[1248]|P)\)((?:\((?:s8|u8|P)\))*)([av]\d+)\b", m => ty(m.Groups[3].Value) == m.Groups[1].Value && (m.Groups[2].Value == "" || m.Groups[1].Value is "s4" or "u4") ? m.Groups[3].Value : m.Value);      // 8-byte casts between extend a 4-byte value by its own type: the low half is the value again
+            } while (x != y);
+            return x;
+        }
+        HashSet<string> odd(string x0) {
+            string x = ex(x0); var R = new HashSet<string>();
+            for (int k = 0; k < x.Length; k++) {
+                if (CAST1.Match(x, k) is not { Success: true } cm || cm.Index != k) continue;
+                string c = cm.Groups[1].Value; int o = k + cm.Length; string opnd;
+                // the operand: further casts, then a variable, a number or a group in parentheses
+                int o2 = o; while (CAST1.Match(x, o2) is { Success: true } c2 && c2.Index == o2) o2 += c2.Length;
+                if (o2 < x.Length && x[o2] == '(') { int d = 0, q = o2; for (; q < x.Length; q++) { if (x[q] == '(') d++; else if (x[q] == ')' && --d == 0) break; } opnd = x[o..Math.Min(q + 1, x.Length)]; }
+                else { int q = o2; while (q < x.Length && (char.IsLetterOrDigit(x[q]) || x[q] == '_')) q++; opnd = x[o..q]; }
+                // casts to 1, 2 or 4 bytes: a narrower value, or the other sign at the same width; an 8-byte cast of a variable only when it changes the sign (review 12: `v < (u8)a0` for an 8-byte a0, d5)
+                bool lone = RDIDB.IsMatch(opnd); string? tv = lone ? ty(opnd) : null; int wc = wid(c), wv = wid(tv);
+                if (wc == 8) { if (lone && wv == 8 && uns(c) != uns(tv!) || lone && wv is 1 or 2 or 4 && tv![0] == 's' && uns(c)) R.Add(c + opnd); continue; }
+                if (wc is not (1 or 2 or 4)) continue;
+                if (!lone || wv == 0 || wc < wv || wc == wv && uns(c) != uns(tv!)) R.Add(c + opnd);
+            }
+            return R;
+        }
+        // a sum or difference computed in 4 bytes on one side and in 8 on the other: two tests, whatever their linear forms (review 12: `a0 + 1 > 0` against `(s8)a0 + 1i64`, d3, d8)
+        HashSet<int> widths(string x0) {
+            string x = ex(x0); var W = new HashSet<int>();
+            foreach (var side in System.Text.RegularExpressions.Regex.Split(x, @"<=|>=|==|!=|<|>|&&|\|\|")) {
+                string t = side; while (t.StartsWith("(") && t.EndsWith(")") && rcloop_pclose(t, 0) == t.Length - 1) t = t[1..^1];
+                var terms = new List<string>(); int d = 0, st = 0;
+                for (int k = 0; k <= t.Length; k++) { if (k < t.Length) { char ch = t[k]; if (ch == '(') d++; else if (ch == ')') d--; if (d != 0 || !(ch is '+' or '-') || k == st || t[k - 1] is '*' or '/' or '(') continue; } terms.Add(t[st..k]); st = k + 1; }
+                if (terms.Count < 2) continue;
+                bool e8(string u) => System.Text.RegularExpressions.Regex.IsMatch(u, @"^\((?:s8|u8|P)\)") || u.EndsWith("i64") || RDIDB.IsMatch(u) && wid(ty(u)) == 8;
+                W.Add(terms.Any(e8) ? 8 : 4);
+            }
+            return W;
+        }
+        var wg = widths(g); var wt = widths(t);
+        if (wg.Count > 0 && wt.Count > 0 && !wg.SetEquals(wt)) return true;
+        return !odd(g).SetEquals(odd(t));
+    }
+    static int rcloop_pclose(string e, int open) { int d = 0; for (int i = open; i < e.Length; i++) { if (e[i] == '(') d++; else if (e[i] == ')' && --d == 0) return i; } return -1; }
+    static readonly System.Text.RegularExpressions.Regex CAST1 = new(@"\(((?:s|u)[1248]|P)\)"), RDIDB = new(@"^[av]\d+$");
     static readonly Rx FRONT = re.compile(@"^\((?:s8|u8|s4|u4)\)(?=\()"), ONEMORE = re.compile(@"^(.*) \+ 1(?:u|i64|ui64)?$"), BYSTEP = re.compile(@"^(.*) (>>|/) (\d+)(?:u|i64|ui64)?$");
     /// <summary>the count of a loop with a step d above 1 (LoptCountCalculator 1008b4c0): (n - a - 1) / d + 1 without a sign, d a power of two as a shift; for `<=` with a constant start (n - a + d) / d.
     /// -> (what is divided, what makes it the count of the loop with step 1, d)</summary>
@@ -162,6 +215,7 @@ public static partial class rcloop {
                 foreach (long k in range(1, known.Length + 1)) {   // the index's start alone, then the limit's definition as well: on both sides
                     string c = c0, n1 = n;
                     foreach (var (v, e) in known.Take((int)k)) { var rx = word(v); (c, n1) = (rx.sub(_ => $"({e})", c), rx.sub(_ => $"({e})", n1)); }
+                    if (castsdiffer(s, c, $"{a} {rl} {n1}")) continue;         // review 10: a cast that changes a variable's value on one side only makes two tests (runs/low/review10/rt.cpp q2-q5, rt4.cpp p6-p9)
                     if (difference(s, c) is var (x, gr) && linear(s, a, true) is Lin A && linear(s, n1, true) is Lin N && alike((x, gr), (A.add(N, -1), rl), pos)) return (true, f);
                 }
             }

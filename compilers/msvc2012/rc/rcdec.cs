@@ -1583,6 +1583,9 @@ public static partial class rcdec {
                 } else if (!on(defined)) rt = sk.Has("return") && sk.Get("return") == "void" ? null : on(defined) ? new Tup("i", 0, Val.None) : null;
                 else rt = new Tup("i", 0, Val.None);
             }
+            // without a debug record rax only held a value the code read itself (a loop counter compared before the `ret`), while xmm0 is unread behind its last write and read by nothing but its own next
+            // value: the one variable GdfModifyLoopBottomLiveOut 1009cd10 would have taken out unless it is the result (`_xmm0_selfonly`; probes runs/low/claude/leafold/ur.cpp u4, dp.cpp; review 8 vf.cpp w7, review 10 vf4.cpp x9)
+            if (rt == new Tup("i", 0, Val.None) && !sk.Has("return") && own_ret == new Tup("?") && !_rax_transfer(rets) && _xmm0_transfer(rets, true) != 0 && _xmm0_selfonly()) rt = null;
             if (rt is null && _rax_transfer(rets)) {
                 // R transfer: the compiler emits no dead code, so a write of rax that nothing reads before the `ret`
                 // is the return value, whatever the PDB prototype says (constructors that return `this`)
@@ -1610,7 +1613,8 @@ public static partial class rcdec {
                     bool cst = any(rets.Where(e => e.retn.tail is null), e => has_const(e.retn.xmm0!, []));
                     (string, Val) key = ("retfloat", max(rets.Select(e => (long)e.ins!)));
                     if (cst) sites[key] = "xmm0 written before every ret: a float return value, or void";
-                    if (flip.Has(key) == cst) {
+                    bool strictx = cst && _xmm0_transfer(rets, true) != 0 && _xmm0_selfonly();       // nothing reads or stores it behind its last write: the result unless the search flips it
+                    if (strictx ? !flip.Has(key) : flip.Has(key) == cst) {
                         rt = new Tup("f", fw);
                         notes.Add("float return value from the xmm0 transfer (no debug record)");
                     }
@@ -1747,7 +1751,7 @@ public static partial class rcdec {
         /// <summary>32 / 64 when every own `ret` is reached with xmm0 written by a non-call instruction after the block's
         /// last call and not read again (the same width everywhere), else 0</summary>
         // rcdec.py:1664
-        public long _xmm0_transfer(Lst<V> rets) {
+        public long _xmm0_transfer(Lst<V> rets, bool strict = false) {
             Lst<V> own = new(rets.Where(e => e.retn.tail is null));
             if (!on(own)) return 0;
             Set<long> ws = [];
@@ -1765,7 +1769,7 @@ public static partial class rcdec {
                     if (w is long at && (!on(calls) || at > max(calls))) {
                         // later reads of xmm0 may only be stores of it (`xorps xmm0, xmm0; movss [r], xmm0`: one 0.0
                         // for a local and the return)
-                        if (any(range(at + 1, blk.end), k => _mentions(fn.ins[k], "xmm0") && !(fn.ins[k].mn is "movss" or "movsd" or "movaps" or "movups" && fn.ins[k].ops[0].k == "m"))) return 0;
+                        if (any(range(at + 1, blk.end), k => _mentions(fn.ins[k], "xmm0") && (strict || !(fn.ins[k].mn is "movss" or "movsd" or "movaps" or "movups" && fn.ins[k].ops[0].k == "m")))) return 0;
                         string mn = fn.ins[at].mn;
                         if (!mn.StartsWith("movs", "cvt", "adds", "subs", "muls", "divs", "sqrts", "mins", "maxs", "xorps", "movaps")) return 0;
                         ws.Add(mn.EndsWith("sd") || mn is "cvtss2sd" or "cvtsi2sd" ? 64 : 32);
@@ -1777,6 +1781,54 @@ public static partial class rcdec {
                 }
             }
             return ws.Count == 1 ? ws.Pop() : 0;
+        }
+
+        /// <summary>is xmm0 read by nothing but its own next value (every instruction that reads it writes it, no store, compare, copy elsewhere or call)?  GdfModifyLoopBottomLiveOut 1009cd10 (ch07 07.76)
+        /// takes out a user variable that a loop only uses to compute its own next value, unless it is live behind an exit of the loop; two variables that feed each other stay.  So such a value in xmm0
+        /// at the `ret` is the result (probe runs/low/claude/leafold/dp.cpp d1, d2: the sum leaves no instruction; d3 returns it).  A loop that compares xmm0 (review 10, runs/low/review10/vf4.cpp x9),
+        /// a store of it (review 8, vf.cpp w7) or a copy into another register says nothing</summary>
+        public bool _xmm0_selfonly() {
+            if (fn.ins.Any(x => x.mn == "call")) return false;
+            // the routine acts on a regular loop only (loop +0x4c bit 0 clear: one entry, LgFindLoops) and on a value computed from itself: an accumulation must be there, and no loop with a second entry
+            // (review 11, finding 4: runs/low/review11/xg.cpp g1, g2 with a goto into the loop keep the dead float; a volatile load never read, xm.cpp x1, x2, is no accumulation)
+            bool acc = fn.ins.Any(x => x.ops.Count >= 2 && x.ops[0].k == "r" && x.ops[0].reg == "xmm0" && !(x.mn.StartsWith("comis") || x.mn.StartsWith("ucomis") || x.mn.StartsWith("ptest"))
+                && x.mn is not ("movss" or "movsd" or "movaps" or "movups" or "movapd" or "movupd" or "movd" or "movq" or "cvtsi2ss" or "cvtsi2sd" or "cvtss2sd" or "cvtsd2ss" or "sqrtss" or "sqrtsd" or "xorps" or "xorpd" or "pxor"));
+            if (!acc || !_reducible()) return false;
+            foreach (var x in fn.ins) {
+                if (x.ops.Count == 0) continue;
+                var o0 = x.ops[0]; bool dst0 = o0.k == "r" && o0.reg == "xmm0";
+                bool noWrite = x.mn.StartsWith("comis") || x.mn.StartsWith("ucomis") || x.mn.StartsWith("ptest");
+                bool writesOnly = !noWrite && (x.mn is "movss" or "movsd" or "movaps" or "movups" or "movapd" or "movupd" or "movd" or "movq" or "cvtsi2ss" or "cvtsi2sd" or "cvtss2sd" or "cvtsd2ss" or "sqrtss" or "sqrtsd"
+                    || x.mn is "xorps" or "xorpd" or "pxor" && x.ops.Count == 2 && x.ops[1].k == "r" && x.ops[1].reg == "xmm0");
+                for (int j = 0; j < x.ops.Count; j++)
+                    if (x.ops[j].k == "r" && x.ops[j].reg == "xmm0" && (j > 0 || !writesOnly) && !(dst0 && !noWrite)) return false;
+            }
+            return true;
+        }
+
+        /// <summary>is every loop of the function entered at its head only?  Every jump back of a depth-first walk goes to a block that dominates its source (dominators by the plain iteration)</summary>
+        public bool _reducible() {
+            var ids = B.Keys.OrderBy(k => B[k].start).ToList(); if (ids.Count == 0) return true; long en = fn.blocks[0].idx;
+            var all = new HashSet<long>(ids); var dom = ids.ToDictionary(k => k, k => k == en ? new HashSet<long> { en } : new HashSet<long>(all));
+            for (bool ch = true; ch;) {
+                ch = false;
+                foreach (long k in ids) {
+                    if (k == en) continue; HashSet<long>? nd = null;
+                    foreach (long p in B[k].pred) if (dom.TryGetValue(p, out var dp)) { if (nd is null) nd = new HashSet<long>(dp); else nd.IntersectWith(dp); }
+                    nd ??= new HashSet<long>(); nd.Add(k); if (!nd.SetEquals(dom[k])) { dom[k] = nd; ch = true; }
+                }
+            }
+            // a jump back (to a block on the way of the depth-first walk from the entry) to a block that does not dominate its source: a second entry
+            var onst = new HashSet<long>(); var seen = new HashSet<long>(); var st = new Stack<(long b, int i)>(); st.Push((en, 0)); onst.Add(en); seen.Add(en);
+            while (st.Count > 0) {
+                var (b0, i0) = st.Pop(); var sc = B[b0].succ;
+                if (i0 < sc.Count) {
+                    st.Push((b0, i0 + 1)); long q = sc[i0]; if (!B.Has(q)) continue;
+                    if (onst.Contains(q)) { if (!dom[b0].Contains(q)) return false; }
+                    else if (seen.Add(q)) { onst.Add(q); st.Push((q, 0)); }
+                } else onst.Remove(b0);
+            }
+            return true;
         }
 
         /// <summary>every `ret` is reached with a whole vector in xmm0 that an instruction behind the last call wrote: a result of 16 bytes</summary>
