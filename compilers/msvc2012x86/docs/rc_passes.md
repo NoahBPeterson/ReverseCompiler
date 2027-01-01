@@ -254,7 +254,7 @@ At `/O2`:
 
 - `c` over 900: no.
 - `d = c - 30 for every comparison in the callee that a constant argument decides`. `inl|argument|constant` is expanded, `inl|argument|variable` is not.
-- `d` under 14: yes. For a static callee `d / 3` is compared if it has one call, `d - d / 2n` if it has `n`. This is the only place where `static` counts at `/O2`.
+- `d` under 14: yes. For a static callee `d / 3` is compared if it has one call, `d - d / (2 * n)` if it has `n`. This is the only place where `static` counts at `/O2`.
 - Otherwise the score decides.
 
 ### 4.4 The score
