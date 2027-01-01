@@ -92,7 +92,6 @@ Passing it on unchanged does not count: `ra|slot|parameter|a` against `|b`, wher
 
 - Splitting (`NColBestCoverage`), and what `MeasureBytePressure` 50eb3c60 does.
 - The x87 stack (`/arch:IA32`), vector code, `/O1` beyond single tests.
-- Inlining.
 
 ## 2. Stack slots of locals (`StackPack`), 2026-12-29
 
@@ -208,3 +207,123 @@ test is not here (read; none of the functions tried shows it). Memory against a 
 ### 3.6 Open
 
 `DagBuildGraph`; `SchmdDepIsBreakable` 50db8870, which lets an address change pass an access when the distance is corrected (read, but taken from the recording in the replay); `/favor:ATOM`; the flags in front of `Schedule`.
+
+## 4. Which calls are expanded (`Inline` 50e9a290), 2026-12-29
+
+This is about the decision only. What an expanded call leaves in the list (sections 14 and 21 for x64) was not looked at.
+
+### 4.1 How it was checked
+
+Every call the inliner weighed was recorded with the numbers that go in (size of the callee, savings, weight of the block, counts) and the answer, and the rules of 4.2 to 4.6 replayed on them. The recorder and the first description of the cost model
+are again those of c2scope. 390 files from a random generator, each with 5 to 8 helpers and 4 to 7 callers; 150 of them were made after the rules were written down.
+
+| Options | Files | Decisions right | Of |
+|---|---:|---:|---:|
+| `/O2` | 390 | 8,974 | 8,974 |
+| `/O1` | 390 | 7,958 | 7,958 |
+| `/Ob1 /O2` | 150 | 1,268 | 1,268 |
+| `/Ox` | 150 | 3,454 | 3,454 |
+| `/O2 /Oy-` | 150 | 3,460 | 3,460 |
+| `/O2 /arch:SSE2 /EHsc /GS-` | 150 | 3,454 | 3,454 |
+
+At `/O2` the score of 4.4 was right for all 6,968 calls that got that far. `/Ox` and the last row gave the same decisions as `/O2`. The exception of 4.5 decided 37 of the 8,974 calls. The refusals of 4.6 and the limits for locals do not occur in
+the random files; 85 calls in hand-written files have them, and those are right too.
+
+Input, not predicted: the size, the savings, the block weights, and whether 4.6 refuses. Calls that are never weighed or are thrown out later (`_alloca`, `try`, varargs, dllimport) were not studied. As before the scripts are outside this repository and small functions show the limits (`inl|..`).
+
+### 4.2 The order of the tests
+
+`ShouldInlineCallTuple` 50ea74b0, for a call at any depth. Callees are compiled before their callers where that is possible, so the size of the callee is usually known.
+
+1. `__forceinline`: yes.
+2. Deeper than `inline_depth`: no.
+3. The callee is not compiled yet, which happens in a recursion: yes if the size counted by the front end is at most 40 or fits a budget, and the caller is not over 35,000. Read; one call in the tests.
+4. The caller has grown over 70,000: no. Read, not reached in a test.
+5. Otherwise `InlCallGraphDecision` 50ea6f30, which is the rest of this section.
+
+It begins with the locals of the callee: over 8,192 bytes no, and over 4,096 bytes no when the caller calls itself (`inl|buffer|recursive`: a call; `inl|buffer|not_recursive`: expanded).
+
+### 4.3 The cost
+
+`c = size - 1 - 2 per ordinary argument - 5 per constant or address - 10 if the callee has no branch and no call with side effects`
+
+The size (`InlExtractFuncSize` 50ea6ee0) is close to the bytes of the finished callee without `ret` and without saving registers: at most 3 bytes away for 100 of 144 helpers, 33 at worst. How it is computed was not read. In a very large
+caller (over 9,000 together with the callee) a part of the size is added again; read only.
+
+At `/O2`:
+
+- `c` over 900: no.
+- `d = c - 30 for every comparison in the callee that a constant argument decides`. `inl|argument|constant` is expanded, `inl|argument|variable` is not.
+- `d` under 14: yes. For a static callee `d / 3` is compared if it has one call, `d - d / (2 * n)` if it has `n`. This is the only place where `static` counts at `/O2`.
+- Otherwise the score decides.
+
+### 4.4 The score
+
+`w` is the weight of the block of the call: 1 for straight-line code. Seen: half for an `if`, and for every early `return` above the call; about 5 per loop level, 9 to 10 for `while` and `do`; 1/4 for a `switch` of three cases, 1/14 for one of six. The share of the callee that lies in loops is
+first added to `d`, as a part of its size.
+
+- `w` up to 1: `v = (d / w + 6 d) / 7`
+- `w` over 1: `v = (d / w + 2 d) / 3`
+
+**Expanded if `v` is under 82.** `inl|line|29_stores` is expanded, `inl|line|30_stores` is not. `inl|returns|none` against `|two`: the same helper is no longer expanded behind two early returns.
+
+### 4.5 The exception for loops
+
+A call with `v` of 82 or more is expanded all the same if
+
+- its block is hotter than straight-line code,
+- it stands in the function itself, not in something that was expanded into it,
+- the caller has fewer than 80 instructions so far,
+- and no other function that the caller calls has more than 5 instructions (as the inliner counts them: a store is one).
+
+"Other function" means one that is defined in the file and could be expanded: a `noinline` function and one that is only declared do not count. So the definition of a neighbour changes what happens to a helper:
+`inl|loop|other_defined` is a call, `inl|loop|other_noinline` is expanded, and `other` is called in both. Calls before the loop use up the 80 instructions: with 68 pushes and calls in front the helper was still expanded, with 70 not.
+
+Visual C++ 2003, 2005 and 2008 (x86) do not have the exception.
+
+### 4.6 Two refusals after a yes
+
+`InlBadCandidate` 50ea6e80, only for a callee without side effects:
+
+- **The call is in a loop and its arguments do not change there**, and the callee has a branch: it stays a call, so that it can be moved in front of the loop. `inl|invariant|same_arguments`: one call and no loop left; `|changing`: expanded.
+- **The result is not used**, and the callee has a loop or calls something: it stays a call and is then removed. Seen in the recording only; the code is the same.
+
+Two more refusals in front of the score, for a flag of the callee and for a callee that never returns, were read and did not come up in a test.
+
+### 4.7 `/O1`
+
+No score: expanded if `c` is under 9, after
+
+- 7 less for the keyword `inline` (`inl|o1_keyword|inline` and `|plain`; at `/O2` the keyword does nothing),
+- 45 less for a static callee with one call, 90 if the block runs at least as often as straight-line code; with `n` calls, up to 9, `(5 + c) / n` less. `inl|o1_static|one_caller` and `|two_callers`.
+
+### 4.8 The limits in numbers, and x64
+
+The largest helper that is still expanded, made of `n` stores `p->x = i` through a volatile pointer, sizes 1 to 59 and then in steps of 10 (`/O2`, not static). x64 is cl 17.00.61030 for x64, compiled only:
+
+| Place of the call | x86 2003, 2005, 2008 | x86 2012 | x64 2012 |
+|---|---:|---:|---:|
+| straight line | 26 | 29 | 57 |
+| one `if` | 23 | 26 | 54 |
+| two `if`, or behind two early returns | 19 | 21 | 49 |
+| `switch` of three | 19 | 21 | 49 |
+| `switch` of six | 10 | 11 | 38 |
+| loop | 35 | 300 | 320 |
+| loop, another function of 6 stores is called too | 35 | 39 | 60 |
+| `/O1`, straight line | 4 | 5 | 34 |
+
+So x64 has the exception of 4.5, with the same condition: a neighbour of 6 stores ends it, one of 5 stores, a `noinline` one or one that is only declared does not, and a second caller of the helper elsewhere in the file does not either. The 80 instructions are
+the same as well (68 against 70 pushes and calls).
+c2scope describes that condition for x64 as "no other caller of the callee"; these tests say that it is the other callees of the caller. Its limits for x64 are other numbers in the same formula: 100 instead of 82, 37 instead of 14, and 10 instead of 7
+as divisor.
+
+### 4.9 What a call or an expanded body says about the source
+
+- A big helper expanded in a loop in the target, a call in yours: look at the other functions the caller calls. Declare them only, or mark them `noinline` (4.5).
+- A small helper that stays a call in a loop: it has a branch and no side effects, and its arguments do not change there (4.6).
+- A helper expanded in one caller and called in another: count the `if`s and early `return`s above the call (4.4).
+- `/O1`: a block in the middle size expanded once means a static helper with one caller; a small one that is a call where yours is expanded, a missing `inline` (4.7).
+
+### 4.10 Open
+
+How `WGWeightFG` 50e55670 makes the weights; how the size is estimated; `InlInvariantArgs` 50efb910; what throws a call out before and after the decision.
