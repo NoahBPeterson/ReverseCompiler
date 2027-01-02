@@ -927,7 +927,8 @@ public static partial class rcobj {
                 foreach (long j in range(1, G.Count - 1)) {
                     if (re.match(@"^mov qword ptr \[rsp \+ (\w+)\], (\w+)$", G[j]) is not { } x || re.match(@"^mov qword ptr \[rsp \+ (\w+)\], (\w+)$", G[j + 1]) is not { } y) continue;
                     if (x.g(2) != y.g(2) || !(x.g(1) == C[0] && y.g(1) == C[1] || x.g(1) == C[1] && y.g(1) == C[0])) continue;
-                    if (G[j - 1].StartsWith("call") || re.match($@"^\w+ {x.g(2)}(?:,|$)", G[j - 1]) is not null) return false;
+                    long k = j - 1; while (k > 0 && re.match($@"^mov \w+, {x.g(2)}$", G[k]) is not null) k--;             // the value copied on into other registers
+                    if (G[k].StartsWith("call") || re.match($@"^\w+ {x.g(2)}(?:,|$)", G[k]) is not null) return false;
                     pairs++;
                 }
                 return pairs > 0;
