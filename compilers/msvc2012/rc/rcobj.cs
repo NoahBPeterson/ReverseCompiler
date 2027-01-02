@@ -597,7 +597,8 @@ public static partial class rcobj {
                 own = own.Cut(h);
             }
             Lst<string> M = [], init = [], A = [], par = []; long at = 0;
-            Lst<long> E = [0];
+            // fields in front of the first member with a destructor, set before it is built: members of their own, as between two members (`this - 8` in the constructor of the member behind them has another address; option RCOBJ_firstplain)
+            Lst<long> E = [sub.Count > 0 && sub[0].Item1.add > 0 && rcdtor.on("firstplain") ? outside(sub[0].Item2, me, sub[0].Item1.add, null) : 0];
             foreach (var (j, (s, seg)) in enumerate(sub.Cut(1))) E.Add(outside(seg, me, s.add, j + 2 < sub.Count ? sub[j + 2].Item1.add : null));
             foreach (var (j, (s, segment)) in enumerate(sub)) {
                 var seg = segment;
@@ -917,9 +918,22 @@ public static partial class rcobj {
         /// <summary>is the place p of a new expression a copy of a parameter?  The cleanup code reads the place from a cell; a parameter itself is stored into its home in front of the prologue (MdmAdjustRegParams
         /// 1015d430).  No such store, and the cell filled in the body: the place was a variable set from the parameter (that of an expanded helper, `construct(void* p, ..)`).  Option RCOBJ_unhomed</summary>
         bool unhomed(State s, string p) {
-            if (!rcdtor.on("unhomed") || s.kind != "delete" || re.match(@"^a([0-3])$", p) is not { } m) return false;
-            long i = int64(m.g(1)); string reg = new[] { "rcx", "rdx", "r8", "r9" }[i];
+            if (!rcdtor.on("unhomed") || s.kind != "delete") return false;
             var G = rccmp.game(va, rctruth.size_of(hex(va)) ?? 0).Select(g => str(g).Words(1)[1]).ToLst();
+            if (re.match(@"^v\d+$", p) is not null) {
+                // a local pointer that is the place itself goes into its cell where it is set; both cells filled side by side further down, behind an instruction that does not make the value: a copy of it
+                if (s.place is not long pl || !s.cell.IsInt) return false;
+                long d = rceh.depth(va); var C = new[] { hex(pl + d), hex((long)s.cell + d) }; long pairs = 0;
+                foreach (long j in range(1, G.Count - 1)) {
+                    if (re.match(@"^mov qword ptr \[rsp \+ (\w+)\], (\w+)$", G[j]) is not { } x || re.match(@"^mov qword ptr \[rsp \+ (\w+)\], (\w+)$", G[j + 1]) is not { } y) continue;
+                    if (x.g(2) != y.g(2) || !(x.g(1) == C[0] && y.g(1) == C[1] || x.g(1) == C[1] && y.g(1) == C[0])) continue;
+                    if (G[j - 1].StartsWith("call") || re.match($@"^\w+ {x.g(2)}(?:,|$)", G[j - 1]) is not null) return false;
+                    pairs++;
+                }
+                return pairs > 0;
+            }
+            if (re.match(@"^a([0-3])$", p) is not { } m) return false;
+            long i = int64(m.g(1)); string reg = new[] { "rcx", "rdx", "r8", "r9" }[i];
             long z = next(range(G.Count).Where(j => G[j].StartsWith("sub rsp, ")), -1);
             return z >= 0 && !G.Cut(0, z).Any(g => re.match($@"^mov qword ptr \[rsp \+ (?:0x)?[0-9a-f]+\], {reg}$", g) is not null);
         }
