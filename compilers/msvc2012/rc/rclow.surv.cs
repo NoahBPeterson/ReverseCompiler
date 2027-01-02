@@ -47,6 +47,15 @@ public static partial class rclow {
         public long volats;
         /// <summary>how many places loadedtwice() read as volatile</summary>
         public long vlds;
+        /// <summary>frame cells read as volatile locals (the frame scan in rclow.cs) and how many accesses volframe() marked</summary>
+        public Set<long> volcells = []; public long vlos;
+        void volframe() {
+            vlos = 0; if (volcells.Count == 0) return;
+            foreach (var s in sts().ToList()) {
+                if (s.kind == "store" && s.dn is { op: "m" } dm && dm.mem.so is long ds && volcells.Contains(ds)) { s.x = "vol"; vlos++; }       // the store is volatile too (rclow.c.cs: store x "vol")
+                foreach (var n in s.nodes().ToList()) if (n is { op: "m" } && n.mem.so is long so && volcells.Contains(so) && !(s.kind == "store" && ReferenceEquals(n, s.dn))) { n.set(new N("vol", [n.copy()], n.T)); vlos++; }
+            }
+        }
         /// <summary>A global place loaded by a `mov` of its own while the value of an earlier load of it in the same block still stands in that load's register, with nothing between that writes memory: the compiler read it again although the
         /// value was there.  The optimizer's value numbering joins two reads of a place nobody writes in between, and the allocator never reloads a value that a register still holds (NColExtraLoad 100c9bc0 loads only a value without a register);
         /// a volatile read keeps its own load (MscConvertVolatileOps 100974a0, Volatilize 10099400: ch12 12.4, 12.8).  All reads of the place are volatile then.  Probe runs/low/claude/leafold/vo.cpp v1.  A fence ends the stretch; `_ReadWriteBarrier`

@@ -272,6 +272,8 @@ public static partial class rclow {
     public static bool issign(rclow.N n, rclow.N x) => n.op == "b" && n.i == SHR && n.T.c == 1 && n.a[1]!.op == "c" && n.a[1]!.x == 8 * n.T.n - 1 && alike(n.a[0]!, x);
 
     static readonly bool LIKE0 = env("RC_LK") == "0";
+    /// <summary>the volatile frame cells of the function being lifted (the frame scan), for the folds that must not join two of their reads</summary>
+    public static readonly ThreadLocal<Set<long>> VOLC = new(() => []);
     // rclow.py:359
     public static rclow.N? products(rclow.N n, rclow.N l, rclow.N r) {
         long z = n.T.n;
@@ -295,7 +297,8 @@ public static partial class rclow {
             // twice (a memory read, which SsaAliasedRewrite 10158960 joined later; row 08).  Option lk=0: every such sum folded as before.  Probe runs/low/claude/leafold/ss.cpp e1
             static bool sc(Int k) => k == 2 || k == 4 || k == 8;
             bool one = n.i == ADD && (alike(l, r) || (p == 1 && sc(q) && (l.op != "b" || l.i is not (MUL or SHL))) || (q == 1 && sc(p) && (r.op != "b" || r.i is not (MUL or SHL))));
-            if (alike(x, y) && c != 0 && !any(x.walk(), o => o.op is "call" or "in") && (one || LIKE0)) return product(x, c, z);
+            // two reads of a volatile place are two loads (review 23: `x + x` of a volatile local was one read times 2)
+            if (alike(x, y) && c != 0 && !any(x.walk(), o => o.op is "call" or "in" or "vol" || o.op == "m" && o.mem.so is long vso && VOLC.Value!.Contains(vso)) && (one || LIKE0)) return product(x, c, z);
         } else if (n.i == SHL && r.op == "c" && scaled(n).Item2 > 1 || n.i == MUL && r.op == "c") {
             Int c = n.i == SHL ? shl(1, r.i) : (Int)r.x;
             var (x, p) = scaled(l);
@@ -663,7 +666,7 @@ public static partial class rclow {
                 init(addr, new Obj(this.opts.Items) { ["np"] = need }, this.dec);
                 return;
             }
-            unread(); loadedtwice();
+            unread(); loadedtwice(); volframe();
             pcopy();
             pfirst();
             asked();
@@ -1719,6 +1722,43 @@ public static partial class rclow {
                     if (x.mn == "mov" && x.ops[0].k == "m" && x.ops[1].k == "r" && T.Has(x.ops[1].reg!) && soff(x.ops[0], k) is not null)
                         { fn.wall.Add(soff(x.ops[0], k)!.Value); threads.Add(soff(x.ops[0], k)!.Value); }
             pushed = [];
+            // volatile locals: a frame cell loaded again while the register its value was stored from (or loaded into) still holds it, with no call and no store to memory between.  Store
+            // forwarding would have taken the known value (GoptOptimizeInstr 1005a7a0, 10.50.1); a volatile access keeps its own load (Volatilize 10099400, MscConvertVolatileOps 100974a0: 12.4, 12.8).
+            // The cell stays in memory as an object, its accesses volatile (volframe).  Option vlo: "0" off.  Probe runs/low/claude/leafold/vq.cpp q1 to q3
+            volcells = []; var rmw = new Set<long>();
+            // not next to setjmp: its frame object keeps the locals already (review 23, vj.cpp j4: a flagged cell there lost the object and forwarded values from before the setjmp)
+            bool sjmp = rcpe.setjmps() is { Count: > 0 } SJ && ins.Any(y => y.mn == "call" && y.ops.Count == 1 && (y.ops[0].k == "i" ? SJ.Has(y.ops[0].val) : y.ops[0].target is long yt && SJ.Has(yt)));
+            if (opts.Get("vlo") != "0" && !sjmp)
+                foreach (var b in fn.blocks) {
+                    var held = new Dictionary<(long, long), string>();
+                    foreach (var k in range(b.start, b.end)) {
+                        var x = ins[k];
+                        // plain `mov` loads into another register only: the same register, movsx/movzx/movss/movsd counted as well gave 11 further of 22 changed big functions (review 23's widening, withdrawn)
+                        if (x.mn == "mov" && x.ops.Count == 2 && x.ops[0].k == "r" && x.ops[1].k == "m" && x.ops[1].index is null && soff(x.ops[1], k) is long lo) {
+                            var key = (lo, x.ops[1].w); if (held.TryGetValue(key, out var hr) && hr != x.ops[0].reg) volcells.Add(lo);
+                            foreach (var q in held.Where(q => q.Value == x.ops[0].reg).Select(q => q.Key).ToList()) held.Remove(q);
+                            held[key] = x.ops[0].reg!; continue;
+                        }
+                        if (x.mn == "mov" && x.ops.Count == 2 && x.ops[0].k == "m" && x.ops[0].index is null && x.ops[1].k == "r" && soff(x.ops[0], k) is long so) {
+                            foreach (var q in held.Keys.Where(q => q.Item1 < so + x.ops[0].w / 8 && so < q.Item1 + q.Item2 / 8).ToList()) held.Remove(q);
+                            held[(so, x.ops[0].w)] = x.ops[1].reg!; continue;
+                        }
+                        // an update in place of a cell (Opeq 1004dde0, 12.2, only for a variable in memory; a local whose address is not taken is a register candidate, GrgIdentifyCandidates, 12.10 step 9)
+                        if (x.mn is "inc" or "dec" or "add" or "sub" or "and" or "or" or "xor" or "neg" or "not" or "shl" or "sar" or "shr" && x.ops.Count >= 1 && x.ops[0].k == "m" && x.ops[0].index is null && soff(x.ops[0], k) is long uo && !x.@lock) rmw.Add(uo);
+                        if (x.mn is "call" or "jmp" || x.@lock || x.rep || x.ops.Count > 0 && x.ops[0].k == "m" && x.mn is not ("cmp" or "test" or "bt")) { held.Clear(); continue; }
+                        foreach (var r in written(x)) foreach (var q in held.Where(q => q.Value == r).Select(q => q.Key).ToList()) held.Remove(q);
+                    }
+                }
+            // an update in place counts only for a cell whose address goes nowhere (no lea of it, no index, no call argument: those are objects kept in memory anyway)
+            // only where no frame address is taken at all: a member of an object whose start escapes is updated in place as well (measured: 15 of 27 changed big functions further when any
+            // cell not escaping itself counted)
+            bool anyaddr = esc.Count > 0 || ins.Any(y => y.mn == "lea" && y.ops.Count == 2 && y.ops[1].k == "m" && y.ops[1].@base is "rsp" or "rbp");
+            // off by default: the allocator's spill code updates spill slots in place as well (probes runs/low/claude/leafold/h2.cpp gp 4 -> 47, r1.cpp spill1 41 -> 57 rows); RC_VLORMW=1 on
+            if (Environment.GetEnvironmentVariable("RC_VLORMW") == "1" && !anyaddr)
+                foreach (var c in rmw) volcells.Add(c);
+            if (Environment.GetEnvironmentVariable("RC_VLOHELD") == "0") volcells = volcells.Where(c => rmw.Has(c)).ToSet();
+            foreach (var c in volcells) esc.Add(c);
+            VOLC.Value = volcells;
             var stacked = new Dict<long, Set<(long, long)?>>(@params.Where(q => q.Item1.IsTup && q.Item2 is null).Select(q => ((long)q.Item1[1], new Set<(long, long)?>())));
             foreach (var b in fn.blocks) {
                 dirty = had[b.idx].Copy();
