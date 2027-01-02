@@ -1811,7 +1811,7 @@ public static partial class rclow {
                 }
             foreach (var e in objs)                           // only its address is used and a cell of the compiler follows, which
                 if (!said.Has(e) && objs[e] <= 8 && !any(acc, a => e <= a && a < e + objs[e]) &&
-                        (e >= 8 ? Py.on(fn.copies) : fn.wall.Has(e + objs[e])))
+                        (e >= 8 ? Py.on(fn.copies) || HOMECELL && any(fn.homecells, c => c > e) : fn.wall.Has(e + objs[e])))
                     objs[e] = 1;                              // is no smaller: StackPack gives out the area by ascending size,
             //                                                   and the home cells of parameters too
             if (opts.Get("asc") != "0") {                     // the same without such a cell: ColorStackElements gives the home cells
@@ -2008,6 +2008,8 @@ public static partial class rclow {
             look?.Invoke(this, off);
             return null;
         }
+        /// <summary>an address for the cleanup code in a home cell above an object of which only the address is used: the object is smaller than its 8 bytes as well (RC_HOMECELL=0: off)</summary>
+        static readonly bool HOMECELL = env("RC_HOMECELL") != "0";
         /// <summary>called for every offset that lies in no object (script outside)</summary>
         public static Action<Lift, long>? look;
         /// <summary>the object an address belongs to: the end of an array (a loop's bound) is no place of its own when a saved register or

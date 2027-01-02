@@ -289,6 +289,8 @@ public static partial class rcfn {
         public Set<long> wall;
         /// <summary>those that hold copies for the cleanup code (8 bytes) or a flag</summary>
         public Set<long> copies;
+        /// <summary>home cells of parameters that hold an address for the cleanup code, filled behind the prologue</summary>
+        public readonly Set<long> homecells = [];
         public Dict<long, Dict<string, long>> alias;
         public Dict<long, Switch> switches = null!;
         public Set<long> sw_ins = null!;
@@ -500,6 +502,7 @@ public static partial class rcfn {
                     }
                     foreach (var (x, _) in U) {
                         if (x.ops[1].k == "r" && x.ops[1].reg == arg.Get(e) && rsp.Get(x.idx) == 0) continue;       // the parameter itself, stored in front of the prologue
+                        if (e >= 8) homecells.Add(e);
                         if (P.Contains(e) && x.ops[1].k == "r") eh.pin[x.idx] = (P.Index(e), x.ops[1].reg!);
                         if (x.ops[1].k == "r") (eh.cell ??= new())[x.idx] = (x.ops[1].reg!, fdiv(x.ops[1].w, 8));
                         (x.mn, x.ops) = ("nop", []);
