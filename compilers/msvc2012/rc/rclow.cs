@@ -34,7 +34,7 @@ public static partial class rclow {
     public static readonly Dict<string, long> _TLS = new();
     public static (long, long)? _IAT;
     public static Dict<long, Lst<Val>>? _FVARS;
-    public static readonly Lst<string> SIDE = ["_Inter", "_mm_mfence", "_mm_pref", "_m_pref", "_mm_pause", "__debugbreak", "__rdtsc", "vupd"];
+    public static readonly Lst<string> SIDE = ["_Inter", "_mm_mfence", "_mm_pref", "_m_pref", "_mm_pause", "__debugbreak", "__rdtsc", "vupd", "_setjmp"];      // _setjmp(ex): a call of the library (review 22)
     public static readonly Dict<string, Lst<Obj>> _VEC = new();
     public static readonly Dict<string, long> _INTR = new();
     /// <summary>a statement of this number marks a loop that was not rotated</summary>
@@ -271,16 +271,31 @@ public static partial class rclow {
     // rclow.py:353
     public static bool issign(rclow.N n, rclow.N x) => n.op == "b" && n.i == SHR && n.T.c == 1 && n.a[1]!.op == "c" && n.a[1]!.x == 8 * n.T.n - 1 && alike(n.a[0]!, x);
 
+    static readonly bool LIKE0 = env("RC_LK") == "0";
     // rclow.py:359
     public static rclow.N? products(rclow.N n, rclow.N l, rclow.N r) {
         long z = n.T.n;
         // `lea d, [x*2 + c]; add d, x`: a three-part lea x + x*2 + c split in two (PpSsaSplitComplexLea 100e7920, LoFinalLower 100b00b0), of the product x*3 + c that Mul2Shift 1004dc70 wrote as x + x*2 (probe runs/low/claude/leafold/ur.cpp u5)
         if (n.i == ADD && l.op == "b" && l.i == ADD && l.a[1]!.op == "c" && l.a[0]!.op != "c" && r.op != "c" && products(new N("b", [l.a[0], r], n.T, ADD), l.a[0]!, r) is { } lp) return new N("b", [lp, l.a[1]], n.T, ADD);
         if (n.i == ADD && r.op == "b" && r.i == ADD && r.a[1]!.op == "c" && r.a[0]!.op != "c" && l.op != "c" && products(new N("b", [l, r.a[0]], n.T, ADD), l, r.a[0]!) is { } rp) return new N("b", [rp, r.a[1]], n.T, ADD);
+        // `lea t, [x + s]; lea d, [t + x*2]`: BuildAddr 10062950 (12.7, the exchange) behind Mul2Shift 1004dc70: for `s + x*3` = `s + (x + x*2)` it moves s into the definition of x + x*2, so the sum
+        // reads `(x + s) + x*2`.  Back: the two parts of x that stand apart are one product again, the other term stays (integers only; probes runs/low/claude/leafold/ur2.cpp u9, runs/low/review16/h1.cpp h3)
+        if (n.i == ADD && n.T.c is 0 or 1 or 2 && l.op == "b" && l.i == ADD && r.op != "c" && scaled(r).Item2 > 1) {
+            var (x, _) = scaled(r);
+            for (int side = 0; side < 2; side++) {
+                var (pp, qq) = (l.a[side]!, l.a[1 - side]!);
+                if (pp.op != "c" && qq.op != "c" && alike(scaled(pp).Item1, x) && products(new N("b", [pp, r], n.T, ADD), pp, r) is { } lp2) return new N("b", [lp2, qq], n.T, ADD);
+            }
+        }
         if (n.i is ADD or SUB && l.op != "c" && r.op != "c") {
             var ((x, p), (y, q)) = (scaled(l), scaled(r));
             Int c = n.i == ADD ? p + q : p - q;
-            if (alike(x, y) && c != 0 && !any(x.walk(), o => o.op is "call" or "in")) return product(x, c, z);
+            // Mul2Shift 1004dc70 (12.1) takes apart only +-1, 3, 5, 9 times a power of two, never with an addition or subtraction of a shifted value: `x + x*2`, `x*4`, `x*8` in one lea and a doubling
+            // are one product; any other sum of two multiples of one value was two leaves when the expression optimizer ran, which FactVar 100aec40 would have joined as one variable: the source read it
+            // twice (a memory read, which SsaAliasedRewrite 10158960 joined later; row 08).  Option lk=0: every such sum folded as before.  Probe runs/low/claude/leafold/ss.cpp e1
+            static bool sc(Int k) => k == 2 || k == 4 || k == 8;
+            bool one = n.i == ADD && (alike(l, r) || (p == 1 && sc(q) && (l.op != "b" || l.i is not (MUL or SHL))) || (q == 1 && sc(p) && (r.op != "b" || r.i is not (MUL or SHL))));
+            if (alike(x, y) && c != 0 && !any(x.walk(), o => o.op is "call" or "in") && (one || LIKE0)) return product(x, c, z);
         } else if (n.i == SHL && r.op == "c" && scaled(n).Item2 > 1 || n.i == MUL && r.op == "c") {
             Int c = n.i == SHL ? shl(1, r.i) : (Int)r.x;
             var (x, p) = scaled(l);

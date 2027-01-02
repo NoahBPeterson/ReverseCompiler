@@ -12,6 +12,8 @@ file static class LiftB {
 public static partial class rclow {
     public partial class Lift {
         /// <summary>the scratch registers a call destroys: for a direct call of a function of this binary only those its code writes (LoAddCallScratchRegs 100be5f0, ch13 13.53), rax always</summary>
+        /// <summary>an intrinsic that is a call of the library in the code: `_setjmp` destroys the scratch registers as a call does (rclow.b.cs i_call)</summary>
+        static bool calls(N e) => e.op == "in" && e.s is "_setjmp" or "_setjmpex";
         IEnumerable<string> killed(N e) => e.call is { } c && rcfn.kept(ins, c.k, c.t) is { } KP ? rcfn.VOLATILE.Where(r => !KP.Contains(r)) : rcfn.VOLATILE;
         // integer
         // rclow.py:2044
@@ -719,6 +721,15 @@ public static partial class rclow {
             a.Extend(L.Select(q => rd(q.Item1, q.Item2.Item2, q.Item2.Item1)));
             Lst<N> m = loose.Has(k) || scanned.Has(k) ? new(range(L.Count, 4).Select(i => rd(rcfn.ARG_G[i], 8))) : [];
             if (loose.Has(k) && L.Count <= 4 && !tail) m.Extend(given(k));
+            // `_setjmp(jb)`: the front end's intrinsic (0xdb; 05.4.9), which the code generator gives the frame as a second argument (`mov rdx, rsp`): back to the intrinsic with its one argument,
+            // so the compiler makes its own choices for the locals wanted behind it (GetFuncSetjmpInterf 101a59b0).  Known by name only (the debug file, the imports).  Probe runs/low/claude/leafold/sj.cpp sj3
+            if (opts.Get("sjmp") != "0" && (t is long tt ? rcpe.setjmps().Get(tt) : o.k == "m" && o.@base == "rip" && o.target is long ts ? rcpe.setjmps().Get(ts) : null) is string sjn) {
+                // the buffer: the first argument, also when it was in rcx already (review 22, sjf.cpp h2)
+                var sj = new N("in", [L.Count >= 1 ? rd(L[0].Item1, 8, L[0].Item2.Item1) : rd("rcx", 8)], (1, 4), sjn);
+                var ss = wr("rax", 4, sj, k);
+                ss.alt = Val.Of(new Def("xmm0", 16, ss));                     // as behind a call: the scratch registers are the callee's
+                return;
+            }
             var c = new N("call", a + m, (0, 8), new Call(t, k, new(L.Select(q => (Ty)q.Item2)), m.Count));
             var tg = tagged(k, L);
             if (Py.on(tg)) c.call.tags = new(tg.Items.Select(q => ((long)q.k, (long)q.v)));
@@ -1124,7 +1135,7 @@ public static partial class rclow {
                                     }
                                 }
                         if (s.kind == "def") {
-                            if (s.e!.op == "call")
+                            if (s.e!.op == "call" || calls(s.e))
                                 foreach (string r in killed(s.e)) st.Pop(r, null!);
                             st[s.dd.loc] = [s.dd];
                         }
@@ -1214,7 +1225,7 @@ public static partial class rclow {
                             if (n.op == "r") { n.d = st.Get(n.x, U); if (n.x.IsStr && via.TryGetValue((string)n.x, out long vt) && !n.d.Has(UND)) rcfn.knownby(fn.va, vt); }
                     if (s.kind == "def") {
                         HashSet<string>? KC = null;
-                        if (s.e!.op == "call") {
+                        if (s.e!.op == "call" || calls(s.e)) {
                             var K = KC = killed(s.e).ToHashSet();
                             foreach (string r in K) st[r] = U;
                             if (s.e.call is { } cc && cc.t is long ct && ct > 0xffff) {

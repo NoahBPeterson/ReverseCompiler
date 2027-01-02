@@ -135,6 +135,12 @@ public static partial class rcpe {
             foreach (var (_, rva, vsz, raw, rsz) in im.secs.Where(q => q.Item1.StartsWith(".text")))
                 for (long i = 0; check == 0 && i + 8 <= Math.Min(vsz, rsz); i++)
                     if (b.U8(raw + i) == 0x48 && b.U8(raw + i + 1) == 0x3b && b.U8(raw + i + 2) == 0x0d && b.U8(raw + i + 7) == 0x75 && im.@base + rva + i + 7 + unchecked((int)b.U32(raw + i + 3)) == cookie) check = im.@base + rva + i;
+        // a program without the library's start-up code (the probes of readown) or without a load configuration: the debug file's names
+        if (EXT is not null) {
+            long find(string n) { if (EXT.symbols.TryGet(n, out long y)) return y; foreach (var (x, m) in EXT.stubs.Items) if (m == n) return x; return 0; }
+            if (cookie == 0) cookie = find("__security_cookie");
+            if (check == 0 && cookie != 0) check = find("__security_check_cookie");
+        }
         _GUARD = (im, cookie, check); return (cookie, check);
     }
 
@@ -195,6 +201,40 @@ public static partial class rcpe {
     /// WpaTupIsNoAliasCall 100cf940), so a store to an object that dies behind it is dead</summary>
     public static readonly Set<string> NOALIAS = ["free", "malloc", "calloc", "realloc", "_recalloc", "_aligned_free", "_aligned_malloc", "_aligned_offset_malloc", "_aligned_offset_realloc",
         "_aligned_offset_recalloc", "_aligned_realloc", "_aligned_recalloc"];
+
+    static (object im, Dict<long, string> D)? _SJ;
+    /// <summary>where this program has `_setjmp` / `_setjmpex` (the front end's intrinsics 0xdb, 0x11e: 05.4.9), address -> name: the function by the debug file's name, the import slots of that name,
+    /// and the linker's thunks `jmp [slot]` through them (review 22: the game's nine setjmp calls go through such a thunk)</summary>
+    public static Dict<long, string> setjmps() {
+        var im = image(); if (_SJ is { } t && ReferenceEquals(t.im, im)) return t.D;
+        var D = new Dict<long, string>();
+        foreach (string n in new[] { "_setjmp", "_setjmpex" }) {
+            if (EXT is not null) { foreach (var (x, m) in EXT.stubs.Items) if (m == n) D[x] = n; if (EXT.symbols.TryGet(n, out long y)) D[y] = n; }
+            foreach (var (x, m) in imports().Items) if (m == n) D[x] = n;
+        }
+        var slots = D.Items.Where(q => imports().Has(q.Item1)).ToList();
+        if (slots.Count > 0) {
+            var b = im.b;
+            foreach (var (_, rva, vsz, raw, rsz) in im.secs.Where(q => q.Item1.StartsWith(".text")))
+                for (long i = 0; i + 6 <= Math.Min(vsz, rsz); i++)
+                    if (b.U8(raw + i) == 0xff && b.U8(raw + i + 1) == 0x25) { long to = im.@base + rva + i + 6 + unchecked((int)b.U32(raw + i + 2)); foreach (var (sl, n) in slots) if (sl == to) D[im.@base + rva + i] = n; }
+        }
+        _SJ = (im, D); return D;
+    }
+
+    static (object im, long? a)? _ISA;
+    /// <summary>the address of the library's processor level variable `__isa_available`, which VECT_IsaRuntimeChecks 101b1280 compares in front of packed code: by its name in the debug file (the
+    /// program's public symbols; for the game its data symbols, data/flt_datasym.json).  Without a debug file (RC_NOPDB=1): unknown, so no processor check is recognised (finding the library's
+    /// start-up code that sets it: not done)</summary>
+    public static long? isalevel() {
+        var im = image(); if (_ISA is { } t && ReferenceEquals(t.im, im)) return t.a;
+        long? a = null;
+        if (EXT is not null) { if (EXT.symbols.TryGet("__isa_available", out long y)) a = y; else foreach (var (x, n) in EXT.stubs.Items) if (n == "__isa_available") a = x; }
+        else if (env("RC_NOPDB", "0") != "1" && rcpath.in_project("data/flt_datasym.json") is var f && File.Exists(f)) {
+            foreach (var (k, v) in Json.obj(f).Sub("sym").Items) if (v.As<Lst<Val>>() is { Count: > 0 } L && str(L[0]) == "__isa_available") { a = int64(k, 16); break; }
+        }
+        _ISA = (im, a); return a;
+    }
 
     static (object im, Set<long> S)? _THROW;
     /// <summary>where this program has _CxxThrowException: by its symbol, by the import and the jumps through it, or, in a program that holds the runtime library itself, the function that calls

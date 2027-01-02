@@ -1768,6 +1768,7 @@ public static partial class rcread {
         if (van != "0" && on(rckeep.empty(L.fn))) t = rckeep.objects(new Src(t), DEF, CALL, block, opens, simple, int64(van)).text();
         if (L.wides != 0) t = rckeep.truth(t, L.opts.Get("ret4") != "0");
         if (O.Get("iv") != "0" && t.Contains(" * ")) t = rckeep.product(new Src(t)).text();
+        if (O.Get("lkr") != "0" && L.opts.Get("lk") != "0") { var s1 = new Src(t); var s2 = rcalt.likeread(s1); if (!ReferenceEquals(s1, s2)) t = s2.text(); }      // an element read again where the bytes keep a sum of its multiples apart (row 08)
         if (p.Get("ended") != "0" && any(L.fn.blocks, b => b.term == "tail") && TAKEN.Has(t)) t = ended(new Src(t), p.Get("inner") != "0", O.Get("ends1") != "0").text();
         if (p.Get("fork") != "0" && env("RCOBJ_fork") != "0") {
             long n = rcjoin.diamonds(L.fn);
