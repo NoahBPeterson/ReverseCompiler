@@ -906,11 +906,22 @@ public static partial class rcobj {
                     }
                 structs.Add(F("struct %s { %s __forceinline %s(%s)%s { %s } %s };", c, " ".Join(M), c, ", ".Join(kp), init.Count > 0 ? " : " + ", ".Join(init) : "", tx, dele));
             }
-            string e = F("new ((void*)%s) %s(%s)", p, c, ", ".Join(args));
+            string q9 = unhomed(s, p) ? $"q{n}" : "", e = F("new ((void*)%s) %s(%s)", q9 != "" ? q9 : p, c, ", ".Join(args));
             if (on(@fixed)) pre = pre + [new Nd($"s8 v91 = {@fixed};")];                                       // a variable that holds the constant: the cleanup code has two cells
-            if (res is null) return pre + [new Nd(e + ";")] + tail;
+            (string o9, string z9) = q9 != "" ? ($"{{ void* {q9} = (void*){p}; ", " }") : ("", "");
+            if (res is null) return pre + [new Nd(o9 + e + ";" + z9)] + tail;
             string? ty = res == "return" ? ret : type.Get(res);
-            return pre + [new Nd(F("%s(%s)%s;", res == "return" ? "return " : res + " = ", ty, e))] + tail;
+            return pre + [new Nd(o9 + F("%s(%s)%s;", res == "return" ? "return " : res + " = ", ty, e) + z9)] + tail;
+        }
+
+        /// <summary>is the place p of a new expression a copy of a parameter?  The cleanup code reads the place from a cell; a parameter itself is stored into its home in front of the prologue (MdmAdjustRegParams
+        /// 1015d430).  No such store, and the cell filled in the body: the place was a variable set from the parameter (that of an expanded helper, `construct(void* p, ..)`).  Option RCOBJ_unhomed</summary>
+        bool unhomed(State s, string p) {
+            if (!rcdtor.on("unhomed") || s.kind != "delete" || re.match(@"^a([0-3])$", p) is not { } m) return false;
+            long i = int64(m.g(1)); string reg = new[] { "rcx", "rdx", "r8", "r9" }[i];
+            var G = rccmp.game(va, rctruth.size_of(hex(va)) ?? 0).Select(g => str(g).Words(1)[1]).ToLst();
+            long z = next(range(G.Count).Where(j => G[j].StartsWith("sub rsp, ")), -1);
+            return z >= 0 && !G.Cut(0, z).Any(g => re.match($@"^mov qword ptr \[rsp \+ (?:0x)?[0-9a-f]+\], {reg}$", g) is not null);
         }
 
         /// <summary>is the variable v 0 where the line h sets it?  Its only other assignment is a zero in front of h, and nothing reads it between the two (option RCOBJ_newz)</summary>
@@ -1115,7 +1126,8 @@ public static partial class rcobj {
             foreach (var (_, v) in zip(kp, args)) if (!others().Contains(v)) throw new Fail("a local in front of the bases");
             if (copied) {                                     // expanded one level down, as a member
                 var (bp, ba, tx) = body(write(own), "a0", 0, "");
-                if (bp.Count == 0) {
+                if (bp.Count == 0 || rcdtor.on("copiedpar") && ba.All(others().Contains)) {        // what the body reads of the constructor's parameters is handed on (option RCOBJ_copiedpar)
+                    foreach (var (x, v) in zip(bp, ba)) if (!args.Contains(v)) { args.Add(v); kp.Add(x); }
                     n += 1;
                     string c = $"B{n}";
                     structs.Add(F("struct %s { %s __forceinline %s(%s)%s { %s } };", c, " ".Join(M), c, ", ".Join(kp), init.Count > 0 ? " : " + ", ".Join(init) : "", tx));
