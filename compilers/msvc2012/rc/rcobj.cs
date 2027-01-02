@@ -230,6 +230,7 @@ public static partial class rcobj {
             if (env("RCOBJ_byval") == "1") tree = valued(tree);                      // off: written on 29 December, not measured yet
             unused();
             if (rcdtor.on("still") && !STILL_OFF) { ghosts = false; haunt(tree); }
+            if (rcdtor.on("check") && !STILL_OFF) check(tree, string.Join("\n", B));
             sig = null;
             used = new();
             (@void, quiet) = (false, false);
@@ -288,6 +289,21 @@ public static partial class rcobj {
         /// <summary>the second try, without the rule</summary>
         [ThreadStatic] internal static bool STILL_OFF;
 
+        static readonly Rx ADDRVAR = re.compile(@"^(v\d+) = \(s8\)\w+ \+ \d+i64;$");
+        /// <summary>an address in a variable that is read once, by the call right behind it, goes back into the call, and the argument further right is calculated first.  It stays in front when a branch
+        /// that is folded away later stood between the two, like a check that is empty in this build (option RCOBJ_check; probes: 14 forms without such a branch do not give the order, nine functions of
+        /// the game are exact with it).  Not for the first argument: five functions are exact without the branch there</summary>
+        void check(Lst<Nd> L, string tx) {
+            for (int i = 0; i < L.Count; i++) {
+                var n = L[i];
+                if (n is Region r) { check(r.L, tx); continue; }
+                if (n.block) { check(n.b!, tx); if (n.e is not null) check(n.e, tx); continue; }
+                if (!n.line || i + 1 >= L.Count || ADDRVAR.match(n.h) is not { } m || L[i + 1] is Region || !L[i + 1].line) continue;
+                string v = m.g(1), y = L[i + 1].h;
+                if (re.findall($@"\b{v}\b", tx).Count != 2 || re.search($@", ?{v}, .*\(s8\)\w+ \+ \d+i64[,)]", y) is null) continue;
+                L.Insert(i + 1, new Nd(GHOST)); ghosts = true; i++;
+            }
+        }
         /// <summary>EhSyncWalk 10097d20 marks every state that is open at a call that may throw, and EhSyncCleanDtor 10098b90 takes the unmarked ones out of the tables; both run behind the inliner
         /// and in front of every folding of constants (EhSynchronousCleanup 100996c0, called by dop2_InitialOptsAndSetup 100961b0).  So a state of the tables whose statements hold no call in the
         /// final code held one in a branch that was folded away later, like `if (allocator != other.allocator) clear(); else swap(..);` of the library.  The branch is written again at the start of
