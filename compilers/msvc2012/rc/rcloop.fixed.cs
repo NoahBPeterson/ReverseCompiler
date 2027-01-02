@@ -253,7 +253,85 @@ public static partial class rcloop {
     /// writes the loop up to n - 1 and one pass more when i &lt; n, with a sum of its own for the second copy and one for the pass (LurRenameReductions 101ac130, LurFinalReductionCode 101b1120);
     /// with constant ends the guard `n >= 2` and the limit n - 1 are decided and folded.  Back to `while (i &lt; n) { s += (e(i)); i++; }`; the meet keeps its casts with the other sums as 0.
     /// Inside a loop every sum and the counter start anew in it; a sum read anywhere but at its start, in its copy and where they meet is refused (review 16).  Probe ur4.cpp m13</summary>
+    /// <summary>sumsmodconst on the text as written; when it takes no loop, once more on a normalised copy, and only when it then takes one the copy is kept.  Normalised: compares of two constants
+    /// decided (FgSimpleFoldCmps 100b31b0, 03.12: the compiler folds them at set-up, so the text means and compiles the same), code behind a `return` of the same block dropped, `s = e + s` of an
+    /// integer sum written `s = s + e` (OptLeftWeightTree 100abf60 sorts the two the same way, 07.94), and a copy of the counter that only the rest test and the pass read replaced by the counter.
+    /// These forms come from a loop whose packed part was taken back (rcfn.cs unroll: its counter then starts at a constant): probe runs/low/claude/leafold/ur2.cpp u9</summary>
     public static Src sumsmodconst(Src s) {
+        var r = sumsmodconst0(s); if (!ReferenceEquals(r, s)) return r;
+        var n = normmod(s); if (ReferenceEquals(n, s)) return s;
+        var r2 = sumsmodconst0(n); return ReferenceEquals(r2, n) ? s : r2;
+    }
+
+    static readonly Rx CIF = re.compile(@"^if \((?:\(\w+\))?(-?\d+)(?:u?i64)? (<|<=|>|>=|==|!=) (?:\(\w+\))?(-?\d+)(?:u?i64)?\) \{$"),
+        SUMLAST = re.compile(@"^(v\d+) = (.+) \+ \1;$"), ZTERM = re.compile(@"(?<=[\w)]) [-+] 0(?:u?i64)?(?=[);,]| [<>=!])"), CCOPY = re.compile(@"^(v\d+) = ((?:\(s8\))?v\d+);$");
+
+    /// <summary>does x hold, outside parentheses, an operator that binds weaker than `+` (`k << x + s` is `k << (x + s)`: review 20)?</summary>
+    static bool weak(string x) {
+        int d = 0;
+        for (int i = 0; i < x.Length; i++) {
+            char c = x[i]; if (c == '(') d++; else if (c == ')') d--;
+            else if (d == 0 && (c is '<' or '>' or '&' or '|' or '^' or '?' or '=' or '!' or ',')) return true;
+        }
+        return false;
+    }
+
+    internal static Src normmod(Src s) {
+        var L = s.body.ToList(); bool changed = false;
+        // the end of the block opened at line i: its `}` or its `} else {` (review 20: `} else {` counts as a close and an open)
+        int close(int i) { int d = 1; for (int q = i + 1; q < L.Count; q++) { if (L[q] == "") continue; bool cl = L[q] == "}" || L[q].StartsWith("} "), op = L[q].EndsWith("{"); if (cl) { d--; if (d == 0) return q; } if (op) d++; } return -1; }
+        // compares of two constants
+        for (int i = 0; i < L.Count; i++) {
+            if (CIF.match(L[i]) is not { } m) continue;
+            int c = close(i); if (c < 0 || L[c] != "}" && L[c] != "} else {") continue;
+            int c2 = c; if (L[c] == "} else {") { c2 = close(c); if (c2 < 0 || L[c2] != "}") continue; }
+            long x = long.Parse(m.g(1)), y = long.Parse(m.g(3));
+            bool t = m.g(2) switch { "<" => x < y, "<=" => x <= y, ">" => x > y, ">=" => x >= y, "==" => x == y, _ => x != y };
+            if (Enumerable.Range(i + 1, c2 - i - 1).Any(q => L[q].EndsWith(":") || L[q].EndsWith(": ;"))) continue;
+            // true: the first branch stays, the else goes; false: the else stays
+            if (t) { L[i] = ""; for (int q = c; q <= c2; q++) L[q] = ""; if (c == c2) L[c] = ""; }
+            else { for (int q = i; q <= c; q++) L[q] = ""; if (c2 != c) L[c2] = ""; }
+            changed = true;
+        }
+        // code behind a return in the same block
+        for (int i = 0; i < L.Count; i++) {
+            if (!L[i].StartsWith("return ") && L[i] != "return;") continue;
+            int d = 0; var dead = new List<int>(); bool ok = true;
+            for (int q = i + 1; q < L.Count; q++) {
+                if (L[q] == "") continue;
+                if (d == 0 && (L[q] == "}" || L[q].StartsWith("} "))) break;
+                if (L[q].EndsWith(":") || L[q].EndsWith(": ;") || L[q].Contains("goto ")) { ok = false; break; }
+                if (L[q].StartsWith("} ") && L[q].EndsWith("{")) { } else if (L[q].EndsWith("{")) d++; else if (L[q] == "}") d--;
+                dead.Add(q);
+            }
+            if (ok && dead.Count > 0 && d == 0) { foreach (var q in dead) L[q] = ""; changed = true; }
+        }
+        var L2 = L.Where(l => l != "").ToList();
+        // a constant 0 added or taken away (the start of the rest, a constant once the packed part is gone): folded by the compiler as well (OptApplyIntArith 10061980, 07.12)
+        for (int i = 0; i < L2.Count; i++) { var y = ZTERM.sub("", L2[i]); if (y != L2[i]) { L2[i] = y; changed = true; } }
+        bool integer(string v) => s.decl.Any(x => re.match($@"^(?:s1|s2|s4|s8|u1|u2|u4|u8) {v};$", x.Strip()) is not null);
+        // a sum written last
+        for (int i = 0; i < L2.Count; i++)
+            if (SUMLAST.match(L2[i]) is { } m && integer(m.g(1)) && !word(m.g(1)).Has(m.g(2)) && !weak(m.g(2))) { L2[i] = $"{m.g(1)} = {m.g(1)} + ({m.g(2)});"; changed = true; }
+        // a copy of the counter behind a do loop, read only by the next test and its pass
+        for (int i = 1; i + 3 < L2.Count; i++) {
+            if (!L2[i - 1].StartsWith("} while (") || CCOPY.match(L2[i]) is not { } m) continue;
+            string v = m.g(1); int c = -1; int d = 0;
+            if (!L2[i + 1].StartsWith("if (") || !L2[i + 1].EndsWith("{")) continue;
+            for (int q = i + 2; q < L2.Count; q++) { if (L2[q].EndsWith("{")) d++; if (L2[q] == "}") { if (d == 0) { c = q; break; } d--; } }
+            if (c < 0) continue;
+            if (Enumerable.Range(0, L2.Count).Any(q => (q < i || q > c) && word(v).Has(L2[q])) || L2.Count(l => l.StartsWith(v + " = ")) != 1) continue;
+            // the counter itself is not changed up to the copy's last reader (review 21, nm2.cpp z4: `v8 = (s8)v1; if (..) { v1 = v1 * 5; b[v8] = v1; }`)
+            string cv = re.match(@"v\d+", m.g(2).Replace("(s8)", ""))!.g();
+            if (Enumerable.Range(i + 1, c - i).Any(q => L2[q].StartsWith(cv + " = ") || L2[q].Contains("&" + cv))) continue;
+            for (int q = i + 1; q <= c; q++) L2[q] = word(v).sub(_ => m.g(2), L2[q]);
+            L2[i] = ""; changed = true;
+        }
+        if (!changed) return s;
+        var o = s.copy(); o.body = new(L2.Where(l => l != "")); return o;
+    }
+
+    static Src sumsmodconst0(Src s) {
         var B = s.body;
         for (int d0 = 0; d0 < B.Count; d0++) {
             if (B[d0] != "do {") continue;
@@ -308,7 +386,13 @@ public static partial class rcloop {
             bool once(string v, bool constant) { var D = Enumerable.Range(0, B.Count).Where(q => FXSET.match(B[q]) is { } qm && qm.g(1) == v).ToList(); var outside = D.Where(q => q < d0 || q > e + 3).ToList(); return outside.Count == 1 && outside[0] < d0 && outside[0] >= lo && (!constant || re.match(@"^(?:\(\w+\))*\d+(?:u?i64)?$", FXSET.match(B[outside[0]])!.g(2)) is not null); }
             // a carried third sum: set once in front (its meet behind the loop adds to it again)
             bool oncefront(string v) => Enumerable.Range(lo, d0 - lo).Count(q => FXSET.match(B[q]) is { } qm && qm.g(1) == v) == 1 && Enumerable.Range(0, lo).All(q => !(FXSET.match(B[q]) is { } qm && qm.g(1) == v));
-            if (!zeroed(S1) || !zeroed(S2) || !(carried ? oncefront(S3) : zeroed(S3)) || !(zeroed(I) || carried && once(I, true))) continue;
+            // the pass's sum may be the source's own sum, which the meet adds the two copies' sums to (LurRenameReductions 101ac130 renames the copies only, LurFinalReductionCode 101b1120 writes
+            // `s = s + (w + v)`): it is set once more at the meet and read behind it as the result (probe runs/low/review19/p3.cpp t4)
+            int meet0 = Enumerable.Range(e + 4, B.Count - e - 4).FirstOrDefault(q => sums.Any(v => word(v).Has(B[q])), -1);
+            bool ownm = !carried && meet0 >= 0 && B[meet0].StartsWith($"{S3} = {S3} + ") && B[meet0].EndsWith(";") && bare(B[meet0][(S3.Length * 2 + 6)..^1]).Replace("+", "") is var om0 && (om0 == S1 + S2 || om0 == S2 + S1);
+            // the source's sum: set to 0 once in front, nothing between the loop and the meet; what the source does with it behind the meet is its own (review 20: o.cpp k12 `s ^= b[j]` behind)
+            bool zeroedx(string v) { var D = Enumerable.Range(0, B.Count).Where(q => FXSET.match(B[q]) is { } qm && qm.g(1) == v).ToList(); var front = D.Where(q => q < d0).ToList(); return front.Count == 1 && front[0] >= lo && zero(FXSET.match(B[front[0]])!.g(2)) && !D.Any(q => q > e + 3 && q < meet0); }
+            if (!zeroed(S1) || !zeroed(S2) || !(carried ? oncefront(S3) : zeroed(S3) || ownm && zeroedx(S3)) || !(zeroed(I) || carried && once(I, true))) continue;
             // the do loop runs at least once: a counter that starts at n - 1 or behind it would make the while loop skip a pass (review 18, by reading)
             if (carried && Enumerable.Range(0, d0).Where(q => B[q].StartsWith(I + " = ")).Select(q => re.match(@"(\d+)(?:u?i64)?;$", B[q])).LastOrDefault() is { } cs0 && long.Parse(cs0.g(1)) >= N - 1) continue;
             // in front of the loop a sum is read only where it is set
@@ -329,6 +413,19 @@ public static partial class rcloop {
                 oc.body = new(LC.Where(l => l != "").SelectMany(l => l.Split("\n")));
                 // only together with the packed part in front (review 18: the rest alone as one loop is unrolled or vectorized again by the compiler, rows grow)
                 var done = sumsmodconst(oc); var pp = packedprefix(done); if (ReferenceEquals(pp, done)) continue; return pp;
+            }
+            if (ownm && meet == meet0) {
+                // the copies' sums are read nowhere but at the meet; the counter not behind the loop
+                if (new[] { S1, S2 }.Any(v => Enumerable.Range(e + 4, B.Count - e - 4).Any(q => q != meet && word(v).Has(B[q])))) continue;
+                if (Enumerable.Range(e + 4, B.Count - e - 4).Any(q => word(I).Has(B[q]))) continue;
+                var ow = s.copy(); var LW = ow.body;
+                for (int q = d0; q <= e + 3; q++) LW[q] = "";
+                string stepw = B[ik].Contains("(P)") ? $"{I} = (P)((s8){I} + 1i64);" : $"{I} = {I} + 1;";
+                LW[d0] = $"while ((s8){I} < {N}i64) {{\n{S3} = {S3} + ({E3});\n{stepw}\n}}";
+                LW[meet] = "";
+                foreach (var v in new[] { S1, S2 }.Concat(tmp.Keys).Distinct()) { ow.decl = new(ow.decl.Where(x => !re.compile($@"\b{v};$").Has(x.Strip()))); for (int q = 0; q < LW.Count; q++) if (FXSET.match(LW[q]) is { } dm && dm.g(1) == v) LW[q] = ""; }
+                if (WHY) Console.Error.WriteLine($"sums modulo own {S3} {N} {E3}");
+                ow.body = new(LW.Where(l => l != "").SelectMany(l => l.Split("\n"))); return sumsmodconst(ow);
             }
             if (!sums.All(v => word(v).finditer(B[meet]).Count() == 1) || sums.Any(v => Enumerable.Range(e + 4, B.Count - e - 4).Any(q => q != meet && word(v).Has(B[q])))) continue;
             if (Enumerable.Range(e + 4, B.Count - e - 4).Any(q => word(I).Has(B[q]))) continue;

@@ -339,6 +339,7 @@ public static partial class rcfn {
             bool gs = env("RCOBJ_gs") != "0" && any(ins, x => any(x.ops, o => o.target == COOKIE));
             alias = cxx || gs ? _aliases() : new();
             if (gs) _cookie();
+            if (env("RC_SJMP") == "1" && rcpe.setjmps().Count > 0) _setjmpframe();       // off: the lifter would split the cells wanted behind setjmp (05.4.9) and drop their stores
             if (cxx) _states();
         }
 
@@ -420,6 +421,24 @@ public static partial class rcfn {
             if (o.k != "m" || on(o.index) || !on(o.@base) || rsp.Get(x.idx) is null) return null;
             long? a = o.@base == "rsp" ? rsp[x.idx] : alias.TryGet(x.idx, out var d) ? has(d, o.@base) : null;
             return a is null ? null : a + o.disp;
+        }
+
+        /// <summary>`_setjmp(jb)` (intrinsic 0xdb, 05.4.9): the code generator gives it the frame as a second argument, `mov rdx, rsp` (or the frame register) in front of the call.  That is no address
+        /// of a local the source took: the instruction goes, the lifter writes the intrinsic with its one argument (rclow.b.cs i_call).  Probe runs/low/claude/leafold/sj.cpp sj3</summary>
+        public void _setjmpframe() {
+            var S = rcpe.setjmps();
+            foreach (var (k, x) in enumerate(ins)) {
+                if (x.mn != "call" || x.ops.Count != 1) continue;
+                var o = x.ops[0]; long? t = o.k == "i" ? o.val : o.k == "m" && o.@base == "rip" ? o.target : null;
+                if (t is not long tv || !S.Has(tv)) continue;         // S: address -> name
+                for (long q = k - 1; q >= 0 && q >= k - 8; q--) {
+                    var y = ins[(int)q]; if (y.mn is "call" or "ret" || y.mn[0] == 'j') break;
+                    if (y.ops.Count == 2 && y.ops[0] is { k: "r", reg: "rdx" }) {
+                        if (y.mn == "mov" && y.ops[1] is { k: "r", reg: "rsp" or "rbp" } || y.mn == "lea" && y.ops[1] is { k: "m", @base: "rsp" or "rbp", index: null, disp: 0 }) (y.mn, y.ops) = ("nop", []);
+                        break;
+                    }
+                }
+            }
         }
 
         /// <summary>/GS: the copy of the cookie in the frame and its test in front of a return</summary>
@@ -780,7 +799,7 @@ public static partial class rcfn {
         /// A main loop is a region without a call or a return that is entered at the first guard only and left to the rest only, with a compare against a constant from 2 to 64 among its guards and a loop inside;
         /// the rest must have a loop of its own (LurDetermineDoUnrollAmount 10086ac0: 4 copies when the number of rounds is unknown)</summary>
         public void unroll(bool act) {
-            bool counts(Block b, long T) => b.term == "jcc" && b.succ.Contains(T) && ins[(int)b.end - 1].mn is "jl" or "jb" or "jle" or "jbe" or "jge" or "jae" or "jg" or "ja" && range(max(b.start, b.end - 4), b.end - 1).Any(k => ins[(int)k] is { mn: "cmp" } x && x.ops[1] is { k: "i" } i && 2 <= i.val && i.val <= 64);
+            bool counts(Block b, long T) => b.term == "jcc" && b.succ.Contains(T) && ins[(int)b.end - 1].mn is "jl" or "jb" or "jle" or "jbe" && range(max(b.start, b.end - 4), b.end - 1).Any(k => ins[(int)k] is { mn: "cmp" } x && x.ops[1] is { k: "i" } i && 2 <= i.val && i.val <= 64);
             unrolls = 0;
             for (bool again = true; again;) {
                 again = false;
@@ -793,11 +812,32 @@ public static partial class rcfn {
                         : M.Any(b => b.succ.Any(t => t <= g.idx)) ? "a way back in front of the guard" : M.Any(b => b.pred.Any(q => q < g.idx || q >= T)) ? "entered from elsewhere" : M.Any(b => range(b.start, b.end).Any(k => ins[(int)k].mn is "call")) ? "a call inside" : "passed so far"));
                     if (M.Count == 0 || !loops(g.idx + 1, T - 1) || M.Any(b => b.term is not ("jcc" or "jmp" or "fall") || b.succ.Any(t => t != T && (t <= g.idx || t > T)) || b.pred.Any(q => q < g.idx || q >= T))) continue;
                     if (M.Any(b => range(b.start, b.end).Any(k => ins[(int)k].mn is "call"))) continue;
-                    bool guard(Block b) => b.term == "jcc" && b.succ.Contains(T) && ins[(int)b.end - 1].mn is "jl" or "jb" or "jle" or "jbe" or "jge" or "jae" or "jg" or "ja" && range(max(b.start, b.end - 4), b.end - 1).Any(k => ins[(int)k] is { mn: "cmp" } x && x.ops[1] is { k: "i" } i && 2 <= i.val && i.val <= 64);
-                    if (!guard(g) && !M.Any(b => guard(b) && !loops(g.idx + 1, b.idx) && !L.Any(c => b.idx <= c.idx && c.idx < T && c.succ.Any(t => g.idx < t && t <= b.idx)))) continue;
+                    // the count guard as LurCreatePeelGuard writes it (11.273 step 6: `if (count < k) goto R`; the vectorizer's count guard `n < 4` likewise): only a less-than relation to the rest.  A test
+                    // `i >= n` to behind the loop is a zero-trip test, not a count guard (review 20: the rest of a known count behind `cmp rdx, 27; jge` was taken for a main region)
+                    bool guard(Block b) => b.term == "jcc" && b.succ.Contains(T) && ins[(int)b.end - 1].mn is "jl" or "jb" or "jle" or "jbe" && range(max(b.start, b.end - 4), b.end - 1).Any(k => ins[(int)k] is { mn: "cmp" } x && x.ops[1] is { k: "i" } i && 2 <= i.val && i.val <= 64);
+                    // VECT_IsaRuntimeChecks 101b1280 (09B, read): in front of a packed loop that needs SSE4.1 the compiler compares the library's processor level variable with 2 and jumps to the scalar loop when
+                    // it is lower; the scheduler may put moves between the compare and the jump.  Only that compare of that variable (its address from the debug file or the library, rcpe.isalevel: a source's own
+                    // `if (g >= 2)` has the same bytes, review 19; in the game a static-init fence is compared with 2 28,421 times), and only in front of packed instructions (probe leafold/ur2.cpp u9).
+                    // Other levels than 2: not verified in the code
+                    bool packedM = M.Any(b => range(b.start, b.end).Any(k => ins[(int)k].mn is "movups" or "movdqu" or "movupd" or "movdqa" or "addps" or "mulps" or "subps" or "paddd" or "pmulld" or "unpcklps" or "shufps"));
+                    bool isa(Block b) {
+                        if (!packedM || b.term != "jcc" || !b.succ.Contains(T) || ins[(int)b.end - 1].mn != "jl") return false;
+                        for (long k = b.end - 2; k >= b.start; k--) {
+                            var x = ins[(int)k];
+                            if (x.mn is "mov" or "lea" or "movsxd" or "movzx" or "movdqa" or "movaps" or "xorps" or "nop") continue;
+                            return x.mn == "cmp" && x.ops.Count == 2 && x.ops[0] is { k: "m", @base: "rip", w: 32 } m0 && x.ops[1] is { k: "i", val: 2 } && rcpe.isalevel() is long lv && m0.target == lv;
+                        }
+                        return false;
+                    }
+                    if (!guard(g) && !isa(g) && !M.Any(b => (guard(b) || isa(b)) && !loops(g.idx + 1, b.idx) && !L.Any(c => b.idx <= c.idx && c.idx < T && c.succ.Any(t => g.idx < t && t <= b.idx)))) continue;
                     // the rest: a test and a loop, no call in front of the loop
                     long h = -1; foreach (var b in L) if (b.idx >= T && b.succ.Any(t => T <= t && t <= b.idx)) { h = b.succ.Where(t => T <= t && t <= b.idx).Min(); break; }
                     if (h < 0 || L.Count(b => T <= b.idx && b.idx < h) > 3) continue;
+                    // the rest loop goes on from where the main region stopped (LurUnroll 100866b0; ch11b 11.273, the result of LurUnrollModuloDoLoop: the rest test and the old loop ask the same i the copies stepped;
+                    // LOOP_StripMine 101a6a10 likewise for the packed loop): an operand of the rest loop's test comes
+                    // from a register the region writes, through copies, extensions and sums in front of the loop; the source's next loop starts anew (review 19, finding 2: a vectorized loop of a known count
+                    // whose 2-copy rest was taken for a main region, with the source's next loop as its rest)
+                    if (env("RC_GOESON") != "0" && !goeson(L, M, T, h)) continue;
                     unrolls += 1;
                     if (!act) continue;
                     // the pointer of the rest loop: taken from a pointer that went on through the main loop, or made anew from the index
@@ -831,6 +871,37 @@ public static partial class rcfn {
                     break;
                 }
             }
+        }
+
+        bool goeson(Lst<Block> L, Lst<Block> M, long T, long h) {
+            var latch = L.FirstOrDefault(b => b.idx >= h && b.succ.Contains(h)); if (latch is null || latch.term != "jcc") return true;
+            var front = L.Where(b => T <= b.idx && b.idx < h).SelectMany(b => range(b.start, b.end)).ToList();
+            if (front.Any(k => ins[(int)k].mn == "call")) return false;          // a call in front of the loop: its registers are the callee's (review 20, g18)
+            Set<string> inM = new(M.SelectMany(b => range(b.start, b.end)).Select(k => ins[(int)k]).Where(x => x.ops.Count > 0 && x.ops[0].k == "r" && x.mn is not ("cmp" or "test" or "push")).Select(x => full(x.ops[0].reg!)));
+            bool from(string r, int at, int depth) {
+                if (depth > 6) return false;
+                for (int q = at - 1; q >= 0; q--) {
+                    var x = ins[(int)front[q]];
+                    if (x.ops.Count == 0 || x.ops[0].k != "r" || full(x.ops[0].reg!) != r || x.mn is "cmp" or "test" or "push") continue;
+                    if (x.mn == "xor" && x.ops.Count == 2 && x.ops[1].k == "r" && full(x.ops[1].reg!) == r) return false;
+                    var src = x.ops.Skip(x.mn is "mov" or "movsxd" or "movzx" or "lea" ? 1 : 0).ToList();
+                    if (src.Any(o => o.k == "m" && x.mn != "lea")) return false;
+                    var regs = src.SelectMany(o => o.k == "r" ? new[] { o.reg! } : o.k == "m" ? new[] { o.@base, o.index }.Where(z => z is not null && z != "rip").Select(z => z!) : []).Select(full).Distinct().ToList();
+                    return regs.Any(z => from(z, q, depth + 1));          // the same register (`movsxd rcx, ecx`) is followed further back
+                }
+                return inM.Has(r);
+            }
+            // the flag producer of the latch's jump and the registers it reads
+            for (long k = latch.end - 2; k >= latch.start; k--) {
+                var x = ins[(int)k];
+                if (x.mn is "cmp" or "test" or "dec" or "inc" or "sub" or "add" or "and" or "or" or "xor" or "comiss" or "comisd" or "ucomiss" or "ucomisd") {
+                    var regs = x.ops.Where(o => o.k == "r").Select(o => full(o.reg!)).Distinct().ToList();
+                    // each register as it stands at the loop's entry: written inside the loop as a step of itself, so look in front of the loop
+                    return regs.Any(r => from(r, front.Count, 0));
+                }
+                if (x.mn is not ("mov" or "lea" or "movsxd" or "movzx" or "nop")) break;
+            }
+            return false;                                                        // no test read: no proof that the rest goes on (review 20)
         }
 
         // ---- stack pointer

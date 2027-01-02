@@ -205,7 +205,10 @@ public static partial class extbuild {
     public static Lst<(string name, long size, string? file, long? line)>? compile_one(string cl, Dict<string, string> cenv, string src, Lst<string> inc, Lst<string> defs, string obj) {
         if (Path.Exists(obj) && File.GetLastWriteTimeUtc(obj) > File.GetLastWriteTimeUtc(src)) return parse_obj(readBytes(obj));
         Directory.CreateDirectory(winpath.parent(obj));
-        Lst<string> args = [cl, "/nologo", "/c", .. FLAGS,
+        // RCEXT_FLAGS: another command line for the probes of readown as well, so that probe and text are compiled alike (a probe with /GS, review 20)
+        Lst<string> fl = Environment.GetEnvironmentVariable("RCEXT_FLAGS") is { Length: > 0 } ef ? new(ef.Split(' ').Where(x => x != "")) : FLAGS;
+        if (!fl.Contains("/Z7")) fl = [.. fl, "/Z7"];
+        Lst<string> args = [cl, "/nologo", "/c", .. fl,
             winpath.suffix(src) == ".c" ? "/TC" : "/TP", "/I", winpath.parent(src)];
         foreach (string d in inc) args.Extend(["/I", d]);
         args.Extend([.. defs.Select(d => "/D" + d), "/Fo" + obj, src]);

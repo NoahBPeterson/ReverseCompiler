@@ -29,6 +29,44 @@ public static partial class rcalt {
         } while (changed);
         if (o is null) return s; undeclare(o); return o;
     }
+    /// <summary>Row 08: a value loaded from an element and used in a sum of multiples of itself that the bytes leave unfolded (`v * 3 + v`, `v - v + v`: the lifter keeps such sums apart, rclow.cs products):
+    /// FactVar 100aec40 joins the multiples of one variable but not of a memory read, so the source read the element again at those places, and SsaAliasedRewrite 10158960 joined the reads
+    /// into one value after the expression optimizer.  Every mention of the value in such a sum but the first becomes the load, when no line between the load and the use may change memory.
+    /// Option lkr=0: not done.  Probe runs/low/claude/leafold/ss.cpp e1</summary>
+    public static Src likeread(Src s) {
+        var o = s; 
+        for (int i = 0; i < s.body.Count; i++) {
+            if (SETS.match(s.body[i]) is not { } m || !m.g(1).StartsWith('v') || !oneload(m.g(2)) || FNCALL.search(m.g(2)) is not null || names(m.g(2), m.g(1))) continue;
+            string v = m.g(1), e = m.g(2); var w = re.compile($@"\b{v}\b");
+            var inE = ANYNAME.finditer(e).Select(x => x.g(0)).ToHashSet();
+            if (s.body.Count(l => SETS.match(l) is { } q && q.g(1) == v) != 1 || s.body.Any(l => l.Contains("&" + v))) continue;
+            var like = re.compile($@"\b{v} \* \d+ [+-] {v}\b|(?<![*/] )\b{v} [+-] {v}\b");
+            for (int k = i + 1; k < s.body.Count; k++) {
+                string l = o.body[k];
+                if (like.search(l) is not null) {
+                    // nothing between the load and here writes memory (on any way: the text in between is looked at whole)
+                    if (Enumerable.Range(i + 1, k - i - 1).Any(q => writes(o.body[q]) || MEMBERSET.match(o.body[q]) is not null)) break;      // a member store writes memory too (review 22)
+                    // nor any variable the load's address reads (review 21: the index stepped between the load and the sum gave a[i + 3] for a[i + 1])
+                    if (Enumerable.Range(i + 1, k - i - 1).Any(q => ANYSET.match(o.body[q]) is { } sm && inE.Contains(sm.g(1)) || inE.Any(x => o.body[q].Contains("&" + x)))) break;
+                    int n = 0; string l2 = w.sub(_ => n++ == 0 ? v : "(" + e + ")", l);
+                    if (ReferenceEquals(o, s)) o = s.copy();
+                    o.body[k] = l2;
+                }
+            }
+        }
+        return o;
+    }
+    static readonly Rx MEMBERSET = re.compile(@"^[av]\d+(?:\.\w+|\[[^\]]*\])+ = ");
+    static readonly Rx ANYSET = re.compile(@"^([av]\d+|DAT_\w+) = ");
+    /// <summary>is e one load and nothing else: `*(T*)(..)` or `*(T*)v` with the parentheses closing at the end (review 21: `a[i] & 1023` started with a load)</summary>
+    static bool oneload(string e) {
+        if (ILOAD.match(e) is not { } m) return false;
+        string r = e[m.g().Length..];
+        if (re.match(@"^(?:\(s8\))?[av]\d+$", r) is not null) return true;
+        if (!r.StartsWith("(")) return false;
+        int d = 0; for (int i = 0; i < r.Length; i++) { if (r[i] == '(') d++; else if (r[i] == ')') { d--; if (d == 0) return i == r.Length - 1; } }
+        return false;
+    }
     static string put(string l, string v, string e) => re.compile($@"\b{v}\b").sub(e.Replace("\\", "\\\\"), l);
     /// <summary>the same as steps of the search: one variable, or all of a kind at once</summary>
     public static IEnumerable<(string kind, string name, Alt f)> againsteps(Src s) {

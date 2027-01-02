@@ -11,6 +11,9 @@ public static class readown {
         string name = winpath.name(file).RSplitBy(".", 1)[0], d = winpath.P(extbuild.BUILD, name), obj = d + "\\" + name + ".obj";
         var (cl, cenv) = extbuild.env();
         bool old = !File.Exists(obj) || File.GetLastWriteTimeUtc(obj) <= File.GetLastWriteTimeUtc(file);
+        // the image is made anew when the command line changed (review 21: a reused RCEXT_DIR kept the image of the earlier flags)
+        string stamp = d + "\\flags.txt", now = Environment.GetEnvironmentVariable("RCEXT_FLAGS") ?? "";
+        if (!File.Exists(stamp) || File.ReadAllText(stamp) != now) { if (File.Exists(obj)) File.Delete(obj); old = true; Directory.CreateDirectory(d); File.WriteAllText(stamp, now); }
         if (extbuild.compile_one(cl, cenv, file, [], [], obj) is null) {
             print((rccl.compile_text(read(file), new(rcext.FLAGS)).@out ?? "").Cut(-1500));
             throw new SystemExit(1);
@@ -34,7 +37,9 @@ public static class readown {
             string a = hex(va), t = "";
             try {
                 t = rcread.start(a, opts);
-                var x = rcbatch.run([(0, t, va, size)], fl)[0];
+                // the reader's own choice of the command line (the program's, /GS where the function tests the cookie): before, every text was compiled with the default line
+                var fa = rclow.cpp(rcbench.flag_sets_of(a, rccmp.game(va, size)))[0];
+                var x = rcbatch.run([(0, t, va, size)], fa)[0];
                 R.Add((nm, a, size, rcread.dist(x), t, x.err ?? "", x));
             }
             catch (Exception e) { R.Add((nm, a, size, null, t, $"{errname(e)}: {e.Message.Cut(0, 160)}", null)); }

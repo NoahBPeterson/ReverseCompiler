@@ -701,6 +701,12 @@ public static partial class rcloop {
         var inits = new Set<string>(sub.Where(v => W.Has(v) && W[v].ini is not null && !(v == iv && !made)).Select(v => W[v].ini!));
         foreach (var (d, _, _, _, _, _) in twin) inits.Add(q.all.First(y => rcalt.DEF.match(y)?[1] == d));
         bool drop = x.own && q.G is not null;
+        // the guard reads the 8-byte count itself (`n = (s8)limit; if (n > 0) { do .. n = n - 1; while (n != 0); }`: LoptCountedLoop 10157900 counts in 8 bytes, LurHoistConverts 10049d40 put the
+        // extension in front of the guard), and code in front of the loop may read it too: the new index starts where the count started, in front of all of them (review 19, runs/low/review19/p1.cpp p7:
+        // `if ((s8)v7 > 0)` in front of `v7 = a2`)
+        string? wini0 = x.wide is not null && x.wide != iv && W.Has(x.wide) ? W[x.wide].ini : null;
+        bool frontread = made && !drop && wini0 is not null && q.G is var (gl1, gi1) && word(x.wide!).Has(gl1[(int)gi1].h);
+        if (frontread) { inits.Remove(wini0!); foreach (var (l1, k1, _) in rcalt.walk(t).ToLst()) if (l1[k1].line && l1[k1].h == wini0) { l1[k1].h = $"{iv} = {x.a};"; break; } }
         Lst<Nd> front = [], top = [], tail = q.L.Cut(q.i + 1);
         var (GL, _) = q.G ?? (q.L, 0); long gx = q.G is null ? -1 : q.G.Value.i;
         // without its guard the starts run on the way that skips the loop too: a variable set in front of the loop inside the guard (the index's start among them) that the code behind the guard reads would lose the value
@@ -834,7 +840,7 @@ public static partial class rcloop {
         var node = drop || x.always ? new Nd(lead is null ? $"while ({test}) {{" : $"while (({test}) && ({lead})) {{", B, null, "}")
             : new Nd("do {", lead is null ? B : [new Nd($"if ({lead}) {{}} else break;"), .. B], null, $"}} while ({test});");
         var put = new Lst<Nd>(front.Concat(pre.Select(y => new Nd(y))));
-        if (made) put.Add(new Nd($"{iv} = {x.a};"));
+        if (made && !frontread) put.Add(new Nd($"{iv} = {x.a};"));
         else if (drop && pad.Has(q.iv[iv].ini)) { if (any(put, y => word(iv).Has(y.h))) put.Insert(0, new Nd(q.iv[iv].ini)); else put.Add(new Nd(q.iv[iv].ini)); }
         put.Add(node);
         foreach (var y in before.Concat(put)) if (y.line) foreach (var (old, now) in based) if (y.h == old) { y.h = now; break; }      // read where the start stood

@@ -127,7 +127,7 @@ public static partial class rcil2c {
         public Dict<string, string> cn = null!;
         public Set<string> used = null!, need = null!;
         public Set<long> tls = null!;
-        public bool vec, intr;
+        public bool vec, intr, sjmp;
         /// <summary>per object: member accesses (offset, class, size), number of volatile accesses; objects accessed without volatile</summary>
         public Dict<long, Set<(long, long, long)>> acc = null!;
         public Dict<long, long> vol = null!;
@@ -184,7 +184,7 @@ public static partial class rcil2c {
             syms = F.syms;
             (fdecl, gdecl, tdecl, vc) = (new(), new(), new(), new());
             (cn, used, need, tls) = (new(), [], [], new(F.tls ?? []));
-            vec = intr = false;
+            vec = intr = sjmp = false;
             collect();
         }
 
@@ -979,6 +979,7 @@ public static partial class rcil2c {
                 moving = wasMoving;
                 if (t.EndsWith("*") && al.Count > 0) a.Add($"({ALIGNED[al.Pop(0)!.Value]}*){wrap(x, 2)}");
                 else if (VTYPE.TryGet(t, out long v)) a.Add(x.T.c == v ? x.t : x.T.c == 5 ? vcast(v, $"{(x.T.n == 8 ? "_mm_set_sd" : "_mm_set_ss")}({x.t})", x.T.n == 8 ? 13 : 12) : $"{VCAST[(x.T.c, v)]}({x.t})");       // a scalar where a whole vector is read
+                else if (t == "jmp_buf") { a.Add($"(_JBTYPE*){wrap(x, 2)}"); sjmp = true; }        // setjmp.h: jmp_buf is an array of _JBTYPE
                 else a.Add(x.T.c == 5 ? x.t : $"({t}){wrap(x, 2)}");
             }
             if (r.intr is long ik && REVINTR.Has(ik) && a.Count == 2) (a[0], a[1]) = (a[1], a[0]);
@@ -2809,6 +2810,7 @@ public (Lst<string>, Set<long>) scoped(Lst<string> L, Lst<long> at) {
             foreach (string n in noret) if (!fdecl[n].Contains("noreturn")) fdecl[n] = fdecl[n].Replace("extern \"C\" ", "extern \"C\" __declspec(noreturn) ");
             var @out = new Lst<string>();
             if (vec || intr) @out.Add("#include <intrin.h>");
+            if (sjmp) @out.Add("#include <setjmp.h>");
             @out.Add(TYPES);
             foreach (var (k, h) in HELP.Items) if (need.Has(k)) @out.Add(h);
             foreach (string k in sorted(tdecl.Keys, k => (k[0] != 'B', k))) @out.Add(tdecl[k]);

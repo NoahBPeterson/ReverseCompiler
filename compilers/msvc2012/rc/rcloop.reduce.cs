@@ -84,7 +84,15 @@ public static partial class rcloop {
         }
     }
     static int pclose(string e, int open) { int d = 0; for (int i = open; i < e.Length; i++) { if (e[i] == '(') d++; else if (e[i] == ')' && --d == 0) return i; } return -1; }
+    /// <summary>The sum rules on the text as written; when none takes a loop, once more on the copy normalised by normmod (rcloop.fixed.cs: compares of two constants, code behind a return,
+    /// `s = e + s`, a copy of the counter), kept only when a rule then takes one (probe runs/low/review16/h1.cpp h3)</summary>
     public static Src sums(Src s) {
+        var r = sums0(s); if (!ReferenceEquals(r, s)) return r;
+        var n = normmod(s); if (ReferenceEquals(n, s)) return s;
+        var r2 = sums0(n); return ReferenceEquals(r2, n) ? s : r2;
+    }
+
+    static Src sums0(Src s) {
         var B = s.body;
         // is v set to 0 once in front of line at, with nothing else setting it before the line (the index's start)
         bool zeroAt(string v, int at) { var D = Enumerable.Range(0, at).Where(q => B[q].StartsWith(v + " = ")).ToList(); return D.Count == 1 && re.compile(@"^(?:\(\w+\))*0(?:u?i64)?$").Has(B[D[0]][(v.Length + 3)..^1]); } if (Environment.GetEnvironmentVariable("RC_WHY") == "red") { Console.Error.WriteLine(string.Join("\n", s.decl)); Console.Error.WriteLine(string.Join("\n", B)); }
@@ -134,7 +142,9 @@ public static partial class rcloop {
             bool viaTemp0 = !B[acc[0].k].Contains(acc[0].E);
             string unh(string x) { foreach (var (hv, he) in hoist) x = word(hv).sub("(" + he + ")", x); return x; }
             if (hoist.Keys.Any(hv => Enumerable.Range(0, B.Count).Any(k => (k < i + 2 || k >= h) && !(k > h && k < e) && word(hv).Has(B[k])))) continue;      // finding 5: its one set is its only mention outside the body
-            string e0 = sp(unh(acc[0].E)), e1 = sp(unh(acc[1].E)); var sz = re.compile($@"\b{I}\*(\d+)\)").search(e0);
+            // a load written out through a temporary stands in parentheses that change nothing (`(*(s4*)(..)) * 3`): taken away for the comparison
+            static string dp(string x) { for (string y = ""; y != x;) { y = x; x = re.sub(@"\((\*\(\w+\*\)\((?:[^()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*\))\)", m => m.g(1), x); } return x; }
+            string e0 = dp(sp(unh(acc[0].E))), e1 = dp(sp(unh(acc[1].E))); var sz = re.compile($@"\b{I}\*(\d+)\)").search(e0);
             bool byaddr = sz is not null && (e1 == e0.Replace($"{I}*{sz.g(1)})", $"{I}*{sz.g(1)}+{sz.g(1)}i64)") || e1 == e0.Replace($"{I}*{sz.g(1)})", $"{I}*{sz.g(1)}+{sz.g(1)})"));
             // the second copy is the first with the index one further, written out (the unroller copies the body with i + 1: 11.281): probe runs/low/claude/leafold/ul2.cpp k3
             string sub1 = word(I).sub("(" + I + " + " + one + ")", unh(acc[0].E));
@@ -159,12 +169,18 @@ public static partial class rcloop {
             // the second and third sum and the index start at 0, set once in front of the test (11.321 point 4: w0, w1 set to 0); the index has no other write (findings 1, 2)
             static bool zero(string x) => bare(x).TrimEnd('i', '6', '4', 'u').TrimEnd('u') == "0";
             bool zeroed(string v) { var D = Enumerable.Range(0, B.Count).Where(k => RDSET.match(B[k]) is { } q && q.g(1) == v).ToList(); var inside = D.Where(k => k > i && k <= rend).ToList(); var outside = D.Except(inside).ToList(); return outside.Count == 1 && outside[0] < i && zero(RDSET.match(B[outside[0]])!.g(2)); }
-            if (!zeroed(S2) || !zeroed(S3) || !zeroed(I)) continue;
-            // where the three meet: a return or an assignment whose value is the three added, nothing else
+            // the third sum may be the source's own sum, which the meet adds the two others to (LurRenameReductions 101ac130 renames the copies only, LurFinalReductionCode 101b1120 writes
+            // `s = s + (w1 + w0)`): then it has one more set, the meet, and is read behind it as the result (probes runs/low/review16/h1.cpp h3, runs/low/review19/p3.cpp t4)
             int meet = Enumerable.Range(rend + 1, B.Count - rend - 1).FirstOrDefault(k => w1.Has(B[k]) || w2.Has(B[k]) || w3.Has(B[k]), -1); if (meet < 0) continue;
+            bool own = RDSET.match(B[meet]) is { } om && om.g(1) == S3 && B[meet].StartsWith($"{S3} = {S3} + ");
+            // the source's sum: set to 0 once in front, nothing between the loop and the meet; what the source does with it behind the meet is its own
+            bool zeroedown(string v) { var D = Enumerable.Range(0, B.Count).Where(k => RDSET.match(B[k]) is { } q && q.g(1) == v).ToList(); var front = D.Where(k => k < i).ToList(); return front.Count == 1 && zero(RDSET.match(B[front[0]])!.g(2)) && !D.Any(k => k > rend && k < meet); }
+            if (!zeroed(S2) || !(zeroed(S3) || own && zeroedown(S3)) || !zeroed(I)) continue;
+            // where the three meet: a return or an assignment whose value is the three added, nothing else
             string ml = B[meet]; string head = ml.StartsWith("return ") ? "return " : RDSET.match(ml) is { } mm ? mm.g(1) + " = " : ""; if (head == "" || !ml.EndsWith(";")) continue;
             string X = ml[head.Length..^1]; string rest = bare(X).Replace("+", ""); foreach (var v in new[] { S1, S2, S3 }) { int at = rest.IndexOf(v, StringComparison.Ordinal); if (at < 0) { rest = "!"; break; } rest = rest.Remove(at, v.Length); }
-            if (rest.Trim('(', ')') != "" || new[] { S1, S2, S3 }.Any(v => Enumerable.Range(rend + 1, B.Count - rend - 1).Any(k => k != meet && word(v).Has(B[k])))) continue;
+            if (rest.Trim('(', ')') != "" || new[] { S1, S2, S3 }.Any(v => Enumerable.Range(rend + 1, B.Count - rend - 1).Any(k => k != meet && word(v).Has(B[k]) && !(own && v == S3 && k > meet)))) continue;
+            if (own && (RDLEAD.match(ml[head.Length..^1]) is not null || Enumerable.Range(meet + 1, B.Count - meet - 1).Any(k => RDSET.match(B[k]) is { } q && q.g(1) == S1))) continue;
             if (Enumerable.Range(rend + 1, B.Count - rend - 1).Any(k => word(I).Has(B[k])) || Enumerable.Range(0, B.Count).Any(k => (k < i || k > rend) && word(lim).Has(B[k]))) continue;
             // nothing reads the three sums in front of the test either (review 10, finding 2: inside an outer loop such a read sees the last pass's parts)
             if (new[] { S1, S2, S3 }.Any(v => Enumerable.Range(0, i).Any(k => word(v).Has(B[k]) && !(RDSET.match(B[k]) is { } q && q.g(1) == v && !word(v).Has(q.g(2)))))) continue;
@@ -178,8 +194,10 @@ public static partial class rcloop {
             string add0 = hoist.Count > 0 ? $"{S1} = {S1} + ({r3raw});" : viaTemp0 ? $"{S1} = {S1} + {(acc[0].E.Contains(' ') ? "(" + acc[0].E + ")" : acc[0].E)};" : B[acc[0].k];
             foreach (var hv in hoist.Keys) { o.decl = new(o.decl.Where(x => !re.compile($@"\b{hv};$").Has(x.Strip()))); }
             L[i] = outer ? $"do {{\n{add0}\n{step1}\n}} {test};" : $"if (0 < {Nt}) {{\ndo {{\n{add0}\n{step1}\n}} {test};\n}}";
-            L[meet] = head + lead + S1 + ";";
-            foreach (var v in new[] { S2, S3, lim }) { o.decl = new(o.decl.Where(x => !re.compile($@"\b{v};$").Has(x.Strip()))); for (int k = 0; k < L.Count; k++) if (RDSET.match(L[k]) is { } dm && dm.g(1) == v) L[k] = ""; }
+            L[meet] = own ? "" : head + lead + S1 + ";";
+            // the source's own sum is the one that stays: it holds the value on every way, also where the loop is not reached
+            if (own) L[i] = w1.sub(S3, L[i]);
+            foreach (var v in own ? new[] { S1, S2, lim } : new[] { S2, S3, lim }) { o.decl = new(o.decl.Where(x => !re.compile($@"\b{v};$").Has(x.Strip()))); for (int k = 0; k < L.Count; k++) if (RDSET.match(L[k]) is { } dm && dm.g(1) == v) L[k] = ""; }
             foreach (var t in body.Select(k => RDSET.match(B[k])?.g(1)).Where(t => t is not null && t != S1 && t != S2 && t != I).Concat(rtemps.Keys)) o.decl = new(o.decl.Where(x => !re.compile($@"\b{t};$").Has(x.Strip())));
             o.body = new(L.Where(l => l != "").SelectMany(l => l.Split("\n"))); return sums(o);
         }
