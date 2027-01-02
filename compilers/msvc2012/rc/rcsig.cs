@@ -32,6 +32,9 @@ public static partial class rcsig {
         } catch (Exception e) when (e is rcfn.Unsupported or ValueError or KeyError or IndexError) { return null; }
     }
 
+    /// <summary>RC_VARLIVE=0: the stores at the start of a variadic callee count as reads</summary>
+    static readonly bool VARLIVE = env("RC_VARLIVE") != "0";
+
     /// <summary>(set of argument registers read before written, number of stack parameters read, complete) for the code at
     /// va. complete is False when an indirect jump / call hides further reads.</summary>
     // rcsig.py:31
@@ -115,6 +118,8 @@ public static partial class rcsig {
                     // that later callee is not exact enough to name parameters of this function (c891: a function of 1,107 bytes got two made-up parameters); "@call" marks the way
                     if (on(ops) && ops[0].type == capstone.X86_OP_IMM && depth < 2) {
                         var (cr, _, _) = live_in(ops[0].imm, depth + 1);
+                        // a function with `...` stores all four registers at its start (va_start), whatever it was handed: only its fixed parameters are known to be read
+                        if (VARLIVE && rcdec.variadic().TryGet(ops[0].imm, out long fix)) cr = new(cr.Where(r => rcfn.ARG_G.Cut(0, fix).Contains(r)));
                         if (!written.Has("@call")) reads.Update(new Lst<string>(cr.Where(r => !written.Has(r))));
                     } else if (on(ops) && ops[0].type == capstone.X86_OP_IMM) complete = false;
                     else complete = false;                                                                             // an indirect call may take any register still unwritten
@@ -129,6 +134,9 @@ public static partial class rcsig {
                     if (on(ops) && ops[0].type == capstone.X86_OP_IMM) {
                         // a tail call (the frame is gone) or a jump inside the function: follow it either way.  Behind a call, the code of another function counts as a callee's (above)
                         if (written.Has("@call") && (ops[0].imm < va || rctruth.size_of(Fmt.F("0x%x", va)) is not long fsz || ops[0].imm >= va + fsz)) written.Update(_ARGS);
+                        if (VARLIVE && ops[0].imm != va && rcdec.variadic().TryGet(ops[0].imm, out long fix)) {
+                            reads.Update(new Lst<string>(rcfn.ARG_G.Cut(0, fix).Where(r => !written.Has(r)))); break;
+                        }
                         addr = ops[0].imm;
                         continue;
                     }
